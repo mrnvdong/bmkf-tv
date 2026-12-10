@@ -8,6 +8,8 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -265,6 +267,7 @@ fun BmkfTvRoot(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TvNavigationSidebar(
     currentTab: TvNavTab,
@@ -272,23 +275,23 @@ private fun TvNavigationSidebar(
 ) {
     Column(
         modifier = Modifier
-            .width(198.dp)
+            .width(204.dp)
             .fillMaxHeight()
             .background(CinemaSurface)
             .border(width = 1.dp, color = CinemaBorderSubtle.copy(alpha = 0.6f))
-            .padding(horizontal = 14.dp, vertical = 22.dp),
+            .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column {
             // Brand Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(32.dp)
                         .clip(RoundedCornerShape(9.dp))
                         .background(CinemaAccent)
                 ) {
@@ -296,7 +299,7 @@ private fun TvNavigationSidebar(
                         imageVector = Icons.Default.PlayArrow,
                         contentDescription = "BMKF TV",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 Spacer(Modifier.width(10.dp))
@@ -304,21 +307,23 @@ private fun TvNavigationSidebar(
                     Text(
                         text = "BMKF TV",
                         color = CinemaTextPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.ExtraBold
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
                     )
                     Text(
-                        text = "6 kho phim • Sport TV",
+                        text = "Phim HD • Sport TV",
                         color = CinemaGold,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                 }
             }
 
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(14.dp))
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 TvNavTab.entries.forEach { tab ->
                     SidebarNavItem(
                         tab = tab,
@@ -329,31 +334,28 @@ private fun TvNavigationSidebar(
             }
         }
 
-        // Source Legend Footer
+        // Source Legend Footer — fits comfortably inside 540dp Android TV viewport height
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(CinemaBackground.copy(alpha = 0.6f))
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 9.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Text(
                 text = "Nguồn tích hợp",
                 color = CinemaTextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                SourceId.entries.chunked(4).forEach { rowSources ->
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        rowSources.forEach { src ->
-                            SourceBadge(source = src, compact = true)
-                        }
-                    }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                SourceId.entries.forEach { src ->
+                    SourceBadge(source = src, compact = true)
                 }
             }
         }
@@ -399,7 +401,7 @@ private fun SidebarNavItem(
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         Icon(
             imageVector = tab.icon,
