@@ -2,7 +2,7 @@
 
 ## 1. Trạng thái hiện tại
 - **Phiên bản:** `v2.2.0` (`versionCode = 13`), `schemaVersion = 9`.
-- **Trạng thái build & test:** JUnit Unit Tests + R8 Minified Release APK (`app/build/outputs/apk/release/app-release.apk`) sạch lỗi.
+- **Trạng thái build, test & cài đặt TV:** `27/27` JUnit + Live E2E Smoke Tests PASS, R8 Minified Release APK (`app/build/outputs/apk/release/app-release.apk`, `3.7 MB`) đã cài đặt & chạy mượt trên **VINATV 4K** (`192.168.1.31:5555`, `0` lỗi `AndroidRuntime`).
 - **Môi trường máy Mac:** JDK 17 tại `/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`, Android SDK cục bộ tại `/Users/dongnv/.android-sdk` (API 34, Build-Tools 34.0.0/35.0.0, Platform-Tools).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (nhánh `main`).
 
@@ -29,7 +29,7 @@
 - **Không gọi `adb connect` không timeout tới TV đang tắt:** Luôn kiểm tra nhanh cổng TCP (`nc -z -G 1 <IP_TV> 5555`) trước khi `adb connect` để không bị treo 60 giây khi TV phòng khách (`192.168.1.31`) đang ở chế độ chờ.
 
 ## 4. Bước tiếp theo (nếu cần)
-- Khi TV phòng khách (`192.168.1.31`) bật nguồn, đẩy trực tiếp bản `v2.2.0` qua ADB (`adb install -r app/build/outputs/apk/release/app-release.apk`).
+- Đã cài đặt trực tiếp bản `v2.2.0` lên **VINATV 4K** (`192.168.1.31:5555`). Sẵn sàng theo dõi phản hồi sử dụng thực tế.
 
 ## 5. Lệnh build / test / cài nhanh
 ```bash
