@@ -33,7 +33,10 @@ interface MovieSourceProvider {
     suspend fun resolveStream(episode: EpisodeItem, detail: MovieDetail): List<StreamSource>
 }
 
+private val QUALITY_TOKEN_REGEX = Regex("""\b(?:2160p|1080p|720p|480p|360p|4k|2k|8k)\b""", RegexOption.IGNORE_CASE)
+
 internal fun extractEpisodeNumber(name: String, fallbackIndex: Int): Int {
-    val match = Regex("""\d+""").find(name)
+    val cleaned = QUALITY_TOKEN_REGEX.replace(name, " ")
+    val match = Regex("""\d+""").find(cleaned)
     return match?.value?.toIntOrNull() ?: fallbackIndex
 }

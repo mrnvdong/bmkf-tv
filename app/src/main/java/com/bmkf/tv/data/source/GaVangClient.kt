@@ -7,9 +7,16 @@ import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 
 /**
  * Client for Gà Vàng TV (`https://gavang69.com/` -> auto-follows 301/302 redirects to active mirror).
@@ -102,7 +109,159 @@ class GaVangClient(
         val activeOrigin = extractOrigin(finalWatchUrl) ?: origin
         lastResolvedOrigin = activeOrigin
 
+        // Gà Vàng v2 Runtime Streams API (`window.baRuntimeStreams` -> `/v2/match-streams`)
+        val runtimeCfg = extractRuntimeConfigJson(watchHtml)
+        if (!runtimeCfg.isNullOrBlank()) {
+            val runtimeStreams = runCatching {
+                fetchAndExpandRuntimeStreams(runtimeCfg, activeOrigin)
+            }.getOrDefault(emptyList())
+            if (runtimeStreams.isNotEmpty()) return runtimeStreams
+        }
+
         return parseWatchPageStreams(watchHtml, activeOrigin)
+    }
+
+    private suspend fun fetchAndExpandRuntimeStreams(
+        cfgRawJson: String,
+        activeOrigin: String
+    ): List<StreamSource> {
+        val cfg = HttpClient.json.parseToJsonElement(cfgRawJson).jsonObject
+        val apiBase = cfg["api"]?.jsonPrimitive?.contentOrNull?.trim()?.trimEnd('/').orEmpty()
+        val matchUuid = cfg["match"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (apiBase.isBlank() || matchUuid.isBlank()) return emptyList()
+
+        val sport = cfg["sport"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "football" }
+        val brand = cfg["b"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            .ifBlank { runCatching { URI(activeOrigin).host.orEmpty() }.getOrDefault("gavango.com") }
+
+        val apiUrl = "$apiBase/v2/match-streams?match=${URLEncoder.encode(matchUuid, "UTF-8")}" +
+            "&sport=${URLEncoder.encode(sport, "UTF-8")}&b=${URLEncoder.encode(brand, "UTF-8")}"
+        val apiHeaders = mapOf(
+            "User-Agent" to HttpClient.DEFAULT_USER_AGENT,
+            "Referer" to "${activeOrigin.trimEnd('/')}/",
+            "Origin" to activeOrigin.trimEnd('/')
+        )
+        val apiJson = HttpClient.getString(apiUrl, headers = apiHeaders)
+        return expandRuntimeStreams(cfgRawJson, apiJson, activeOrigin)
+    }
+
+    internal fun extractRuntimeConfigJson(watchHtml: String): String? {
+        return RUNTIME_CFG_REGEX.find(watchHtml)?.groupValues?.getOrNull(1)?.trim()
+    }
+
+    internal fun expandRuntimeStreams(
+        cfgRawJson: String,
+        apiRawJson: String,
+        activeOrigin: String
+    ): List<StreamSource> {
+        val cfg = runCatching { HttpClient.json.parseToJsonElement(cfgRawJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val apiRoot = runCatching { HttpClient.json.parseToJsonElement(apiRawJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val sources = apiRoot["sources"] as? JsonArray ?: return emptyList()
+        if (sources.isEmpty()) return emptyList()
+
+        data class RuntimeHost(
+            val provider: String,
+            val host: String,
+            val path: String,
+            val renditionSuffix: String,
+            val weight: Int
+        )
+
+        val hosts = (cfg["hosts"] as? JsonArray)?.mapNotNull { elem ->
+            val hObj = elem as? JsonObject ?: return@mapNotNull null
+            val host = hObj["host"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (host.isBlank()) return@mapNotNull null
+            RuntimeHost(
+                provider = hObj["provider"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                host = host,
+                path = hObj["path"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "/live" },
+                renditionSuffix = hObj["renditionSuffix"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                weight = hObj["weight"]?.jsonPrimitive?.intOrNull ?: 1
+            )
+        }?.sortedByDescending { it.weight }.orEmpty()
+
+        val playerOrigin = cfg["player"]?.jsonPrimitive?.contentOrNull?.trim()?.trimEnd('/')
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: activeOrigin.trimEnd('/')
+        val streamHeaders = mapOf(
+            "User-Agent" to HttpClient.DEFAULT_USER_AGENT,
+            "Referer" to "$playerOrigin/",
+            "Origin" to playerOrigin
+        )
+
+        val hlsOut = mutableListOf<StreamSource>()
+        val flvOut = mutableListOf<StreamSource>()
+
+        fun formatProvider(raw: String): String = when (raw.lowercase()) {
+            "alibaba" -> " • Alibaba"
+            "tencent" -> " • Tencent"
+            "" -> ""
+            else -> " • ${raw.replaceFirstChar { it.uppercase() }}"
+        }
+
+        sources.forEachIndexed { idx, sElem ->
+            val sObj = sElem as? JsonObject ?: return@forEachIndexed
+            val rawName = sObj["name"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() } ?: "Server ${idx + 1}"
+            val kind = sObj["kind"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val prefix = if (kind == "video") "🐔 HD $rawName" else "🐔 BLV $rawName"
+
+            val directHls = sObj["hls"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val directFlv = sObj["flv"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+            if (directHls.startsWith("http") || directFlv.startsWith("http")) {
+                val matchedHost = hosts.firstOrNull { h ->
+                    directHls.contains(h.host, true) || directFlv.contains(h.host, true)
+                }
+                val cdnSuffix = formatProvider(matchedHost?.provider.orEmpty())
+                if (directHls.startsWith("http")) {
+                    hlsOut += StreamSource(
+                        name = "$prefix (HLS$cdnSuffix)",
+                        url = directHls,
+                        isHls = true,
+                        isWebViewFallback = false,
+                        headers = streamHeaders
+                    )
+                }
+                if (directFlv.startsWith("http")) {
+                    flvOut += StreamSource(
+                        name = "$prefix (FLV$cdnSuffix)",
+                        url = directFlv,
+                        isHls = false,
+                        isWebViewFallback = false,
+                        headers = streamHeaders
+                    )
+                }
+            } else {
+                val streamId = sObj["streamId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (streamId.isNotBlank()) {
+                    val suffix = sObj["suffix"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    hosts.forEach { row ->
+                        val effectiveSuffix = suffix.ifBlank { row.renditionSuffix }
+                        val baseStream = "https://${row.host}${row.path}/$streamId$effectiveSuffix"
+                        val cdnSuffix = formatProvider(row.provider)
+                        hlsOut += StreamSource(
+                            name = "$prefix (HLS$cdnSuffix)",
+                            url = "$baseStream.m3u8",
+                            isHls = true,
+                            isWebViewFallback = false,
+                            headers = streamHeaders
+                        )
+                        flvOut += StreamSource(
+                            name = "$prefix (FLV$cdnSuffix)",
+                            url = "$baseStream.flv",
+                            isHls = false,
+                            isWebViewFallback = false,
+                            headers = streamHeaders
+                        )
+                    }
+                }
+            }
+        }
+
+        return (hlsOut + flvOut).distinctBy { it.url }
     }
 
     private suspend fun loadAllMatches(bypassCache: Boolean): List<ParsedMatch> {
@@ -385,6 +544,7 @@ class GaVangClient(
         private val COMP_LOGO_REGEX = Regex("""(https?://img\.thesports\.com/[^\s"'<>]+)""")
 
         private val COMMENTATOR_CARD_REGEX = Regex("""<div[^>]+class="[^"]*\bcommentator-card\b[^"]*"[^>]*>""")
+        private val RUNTIME_CFG_REGEX = Regex("""\bcfg\s*=\s*(\{"api"\s*:[\s\S]*?\})\s*,\s*own\s*=""")
         private val ATTR_STREAM_URL = Regex("""data-stream-url="([^"]+)"""")
         private val ATTR_STREAM_URL_FLV = Regex("""data-stream-url-flv="([^"]+)"""")
         private val ATTR_STREAM_NAME = Regex("""data-stream-name="([^"]+)"""")

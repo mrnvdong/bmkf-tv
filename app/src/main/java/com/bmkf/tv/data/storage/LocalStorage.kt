@@ -3,11 +3,13 @@ package com.bmkf.tv.data.storage
 import android.content.Context
 import android.content.SharedPreferences
 import com.bmkf.tv.data.model.AppSettings
+import com.bmkf.tv.data.model.DEFAULT_COBE_WEB_URL
 import com.bmkf.tv.data.model.DEFAULT_COLATV_URL
 import com.bmkf.tv.data.model.DEFAULT_GAVANG_URL
 import com.bmkf.tv.data.model.DEFAULT_HIGHFLY_SPORT_URL
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_API_BASE
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_WEB_BASE
+import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
 import com.bmkf.tv.data.model.DEFAULT_SHOWBOX_MANIFEST_URL
 import com.bmkf.tv.data.model.DEFAULT_SPORT_TV_URL
 import com.bmkf.tv.data.model.DEFAULT_XOICHE_URL
@@ -126,14 +128,44 @@ class LocalStorage(context: Context) {
             .getOrDefault(AppSettings())
         // Migrate older saved settings so newly added sources (ShowBox in v2, Sport TV in v3) enable automatically
         val savedVersion = if (raw.contains("schemaVersion")) decoded.schemaVersion else 1
-        return if (savedVersion < 8) {
+        val migrated = migrateSettings(decoded, savedVersion)
+        if (migrated != decoded) {
+            ioScope.launch {
+                prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(migrated)).apply()
+            }
+        }
+        return migrated
+    }
+
+    companion object {
+        private const val PREFS_NAME = "bmkf_tv_storage"
+        private const val KEY_FAVORITES = "favorites_v1"
+        private const val KEY_HISTORY = "history_v1"
+        private const val KEY_SETTINGS = "settings_v1"
+        private const val MAX_HISTORY = 40
+        private const val CURRENT_SCHEMA_VERSION = 9
+
+        internal fun migrateSettings(decoded: AppSettings, savedVersion: Int): AppSettings {
+            val coBeNeedsUpgrade = decoded.coBeWebBaseUrl.isBlank() ||
+                decoded.coBeWebBaseUrl.contains("cobephim.wiki", ignoreCase = true) ||
+                decoded.coBeWebBaseUrl.contains("cobephim.club", ignoreCase = true)
+            val k20NeedsUpgrade = decoded.k20ManifestUrl.isBlank() ||
+                decoded.k20ManifestUrl.contains("sc.k-20.xyz", ignoreCase = true)
+
+            if (savedVersion >= CURRENT_SCHEMA_VERSION && !coBeNeedsUpgrade && !k20NeedsUpgrade) {
+                return decoded
+            }
+
             var nextSources = decoded.enabledSources
             if (savedVersion < 2) nextSources = nextSources + SourceId.SHOWBOX
             if (savedVersion < 3) nextSources = nextSources + SourceId.SPORT_TV
             if (savedVersion < 8) nextSources = nextSources + SourceId.KHOPHIM
-            val migrated = decoded.copy(
-                schemaVersion = 8,
+
+            return decoded.copy(
+                schemaVersion = CURRENT_SCHEMA_VERSION,
                 enabledSources = nextSources,
+                coBeWebBaseUrl = if (coBeNeedsUpgrade) DEFAULT_COBE_WEB_URL else decoded.coBeWebBaseUrl,
+                k20ManifestUrl = if (k20NeedsUpgrade) DEFAULT_NGUONC_API_URL else decoded.k20ManifestUrl,
                 showBoxManifestUrl = decoded.showBoxManifestUrl.ifBlank { DEFAULT_SHOWBOX_MANIFEST_URL },
                 khoPhimApiBaseUrl = decoded.khoPhimApiBaseUrl.ifBlank { DEFAULT_KHOPHIM_API_BASE },
                 khoPhimWebBaseUrl = decoded.khoPhimWebBaseUrl.ifBlank { DEFAULT_KHOPHIM_WEB_BASE },
@@ -144,20 +176,6 @@ class LocalStorage(context: Context) {
                 xoiCheUrl = decoded.xoiCheUrl.ifBlank { DEFAULT_XOICHE_URL },
                 colaTvUrl = decoded.colaTvUrl.ifBlank { DEFAULT_COLATV_URL }
             )
-            ioScope.launch {
-                prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(migrated)).apply()
-            }
-            migrated
-        } else {
-            decoded
         }
-    }
-
-    companion object {
-        private const val PREFS_NAME = "bmkf_tv_storage"
-        private const val KEY_FAVORITES = "favorites_v1"
-        private const val KEY_HISTORY = "history_v1"
-        private const val KEY_SETTINGS = "settings_v1"
-        private const val MAX_HISTORY = 40
     }
 }

@@ -28,8 +28,8 @@ android {
         applicationId = "com.bmkf.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 12
-        versionName = "2.1.0"
+        versionCode = 13
+        versionName = "2.2.0"
 
         buildConfigField("String", "DEFAULT_SHOWBOX_MANIFEST_URL", "\"${localProp("bmkf.showbox.manifestUrl")}\"")
         buildConfigField("String", "DEFAULT_HIGHFLY_SPORT_URL", "\"${localProp("bmkf.highfly.manifestUrl")}\"")
@@ -75,6 +75,12 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/*.kotlin_module"
+        }
+    }
+
+    testOptions {
+        unitTests.all {
+            it.systemProperty("bmkf.liveSmoke", System.getProperty("bmkf.liveSmoke") ?: "false")
         }
     }
 }

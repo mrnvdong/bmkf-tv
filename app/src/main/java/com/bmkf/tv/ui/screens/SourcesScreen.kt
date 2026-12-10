@@ -55,7 +55,9 @@ fun SourcesScreen(
     onOpenDetail: (MovieItem) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var selectedSource by remember(initialSource) { mutableStateOf(initialSource) }
+    val movieSources = remember { SourceId.entries.filter { it != SourceId.SPORT_TV } }
+    val safeInitial = if (initialSource == SourceId.SPORT_TV) SourceId.KKPHIM else initialSource
+    var selectedSource by remember(safeInitial) { mutableStateOf(safeInitial) }
     var catalogTabs by remember { mutableStateOf<List<CatalogTab>>(emptyList()) }
     var selectedCatalogId by remember(initialSource, initialCatalogId) { mutableStateOf(initialCatalogId) }
     var selectedGenre by remember { mutableStateOf<String?>(null) }
@@ -149,9 +151,9 @@ fun SourcesScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // 4 Source Chips
+        // 6 Movie Source Chips (Sport TV has its own dedicated live 16:9 screen)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(SourceId.entries) { src ->
+            items(movieSources) { src ->
                 TvFilterChip(
                     label = src.displayName,
                     selected = src == selectedSource,

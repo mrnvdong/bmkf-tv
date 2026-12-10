@@ -136,7 +136,7 @@ fun SettingsScreen(storage: LocalStorage) {
                 )
                 SettingsToggleRow(
                     title = "Bật phụ đề mặc định",
-                    subtitle = "Tự động tải phụ đề Tiếng Việt (.vtt/.srt) từ VSMOV, K20 & ShowBox",
+                    subtitle = "Tự động tải phụ đề Tiếng Việt (.vtt/.srt) từ VSMOV, NguonC & ShowBox",
                     checked = settings.subtitleEnabled,
                     onToggle = {
                         storage.updateSettings { it.copy(subtitleEnabled = !it.subtitleEnabled) }
@@ -200,7 +200,7 @@ fun SettingsScreen(storage: LocalStorage) {
                 EndpointTextField("VSMOV API URL", vsUrl) { vsUrl = it }
                 EndpointTextField("CoBePhim API URL", cbApiUrl) { cbApiUrl = it }
                 EndpointTextField("CoBePhim Web URL", cbWebUrl) { cbWebUrl = it }
-                EndpointTextField("K20 Stremio Manifest URL", k20Url) { k20Url = it }
+                EndpointTextField("NguonC API URL (hoặc Custom Stremio manifest.json)", k20Url) { k20Url = it }
                 EndpointTextField("ShowBox Stremio Manifest URL", showBoxUrl) { showBoxUrl = it }
                 EndpointTextField("KhoPhim Publisher API URL", khoPhimApiUrl) { khoPhimApiUrl = it }
                 EndpointTextField("KhoPhim API Key (pk_live_... — để trống dùng bản Web)", khoPhimApiKey) { khoPhimApiKey = it }

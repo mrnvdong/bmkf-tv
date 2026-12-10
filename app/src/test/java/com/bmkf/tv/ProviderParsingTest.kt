@@ -1,7 +1,14 @@
 package com.bmkf.tv
 
+import com.bmkf.tv.data.model.AppSettings
+import com.bmkf.tv.data.model.DEFAULT_COBE_WEB_URL
+import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
+import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.MediaType
+import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.data.model.WatchHistoryEntry
+import com.bmkf.tv.data.network.StreamResolver
 import com.bmkf.tv.data.source.CoBePhimProvider
 import com.bmkf.tv.data.source.ColaTvClient
 import com.bmkf.tv.data.source.GaVangClient
@@ -13,6 +20,7 @@ import com.bmkf.tv.data.source.SportTvProvider
 import com.bmkf.tv.data.source.VsMovProvider
 import com.bmkf.tv.data.source.XoiCheClient
 import com.bmkf.tv.data.source.XoiLacClient
+import com.bmkf.tv.data.storage.LocalStorage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -115,6 +123,13 @@ class ProviderParsingTest {
         assertNotNull(extracted)
         assertEquals("m3u8", extracted!!.first)
         assertEquals("https://a.kvp726.com/20261121/Ofd1WUBG/index.m3u8", extracted.second)
+
+        // Regression test: large 60KB Next.js RSC chunk must decode in O(N) without Pattern StackOverflowError
+        val hugePayload = "a".repeat(60_000) + "\\\"episode\\\":{\\\"type\\\":\\\"m3u8\\\",\\\"link\\\":\\\"https://cdn.test/live.m3u8\\\"}"
+        val hugeHtml = "<script>self.__next_f.push([1,\"$hugePayload\"])</script>"
+        val decodedHuge = provider.decodeNextRsc(hugeHtml)
+        assertTrue(decodedHuge.length > 60_000)
+        assertEquals("https://cdn.test/live.m3u8", provider.extractEpisodeStreamFromRsc(decodedHuge)?.second)
     }
 
     @Test
@@ -728,5 +743,161 @@ class ProviderParsingTest {
             "https://a.khophim.top/embed/8/293787?ts=1795396354&sig=5d5d",
             detail.servers.first().episodes.first().embedUrl
         )
+    }
+
+    @Test
+    fun nguonCParsesListDetailAndLegacyIdStripping() {
+        val ncProvider = K20StremioProvider { DEFAULT_NGUONC_API_URL }
+        val legacyK20Provider = K20StremioProvider { "https://sc.k-20.xyz/manifest.json" }
+        val customAddonProvider = K20StremioProvider { "https://custom.stremio.example/manifest.json" }
+
+        assertTrue(ncProvider.isNguonCMode())
+        assertTrue(legacyK20Provider.isNguonCMode())
+        assertFalse(customAddonProvider.isNguonCMode())
+        assertEquals("luat-le-sau-nua-dem", ncProvider.stripLegacyPrefix("nguonc:luat-le-sau-nua-dem:tap-1"))
+
+        val listJson = """
+            {
+              "status": "success",
+              "paginate": {"current_page": 1, "total_page": 3386, "total_items": 33855, "items_per_page": 10},
+              "items": [
+                {
+                  "name": "Quy Tắc Nửa Đêm",
+                  "original_name": "The Rules",
+                  "slug": "quy-tac-nua-dem",
+                  "year": "2026",
+                  "thumb_url": "https://phim.nguonc.com/public/images/Film/thumb.jpg",
+                  "poster_url": "https://phim.nguonc.com/public/images/Film/backdrop.jpg",
+                  "current_episode": "Tập 8/12",
+                  "total_episodes": 12
+                }
+              ]
+            }
+        """.trimIndent()
+        val paged = ncProvider.parseNguonCListResponse(listJson, 1)
+        assertEquals(1, paged.items.size)
+        assertTrue(paged.hasMore)
+        assertEquals(MediaType.SERIES, paged.items.first().mediaType)
+        assertEquals("https://phim.nguonc.com/public/images/Film/thumb.jpg", paged.items.first().posterUrl)
+        assertEquals("https://phim.nguonc.com/public/images/Film/backdrop.jpg", paged.items.first().backdropUrl)
+
+        val detailJson = """
+            {
+              "status": "success",
+              "movie": {
+                "name": "Quy Tắc Nửa Đêm",
+                "original_name": "The Rules",
+                "slug": "quy-tac-nua-dem",
+                "description": "<p>Phim kinh dị Thái Lan</p>",
+                "total_episodes": 12,
+                "current_episode": "Tập 8",
+                "time": "45 phút",
+                "director": "Đạo diễn A",
+                "casts": "Diễn viên 1, Diễn viên 2",
+                "imdb": {"id": "tt12345678"},
+                "category": {
+                  "1": {"group": {"name": "Định dạng"}, "list": [{"name": "Phim bộ"}]},
+                  "2": {"group": {"name": "Thể loại"}, "list": [{"name": "Kinh Dị"}, {"name": "Bí Ẩn"}]},
+                  "3": {"group": {"name": "Quốc gia"}, "list": [{"name": "Thái Lan"}]},
+                  "4": {"group": {"name": "Năm"}, "list": [{"name": "2026"}]}
+                },
+                "episodes": [
+                  {
+                    "server_name": "Vietsub #1",
+                    "items": [
+                      {"name": "1", "slug": "tap-1", "embed": "https://embed13.streamc.xyz/embed.php?hash=12d539bc64fa8eb40b31a25b83363e90"}
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val detail = ncProvider.parseNguonCDetailResponse(detailJson, "quy-tac-nua-dem")
+        assertEquals("2026", detail.item.year)
+        assertEquals("tt12345678", detail.imdbId)
+        assertEquals(listOf("Kinh Dị", "Bí Ẩn"), detail.genres)
+        assertEquals(listOf("Thái Lan"), detail.countries)
+        assertEquals(1, detail.servers.size)
+        assertEquals("Tập 1", detail.servers.first().episodes.first().name)
+    }
+
+    @Test
+    fun gaVangExpandsV2RuntimeStreamsSortedByCdnWeight() {
+        val gv = GaVangClient { "https://gavang69.com/" }
+        val watchHtml = """
+            <script>/* nowprocket */(function(){
+            var w=window,d=document,cfg={"api":"https://seo.alpro-api-service.com","match":"8yomovtglnplq0j","sport":"basketball","b":"gavango.com","player":"https://playyyz5.cc","hosts":[{"provider":"tencent","host":"playback.livetl005.com","path":"/live","renditionSuffix":"","protocol":"hls","weight":20},{"provider":"alibaba","host":"playback.livetl004.com","path":"/live","renditionSuffix":"","protocol":"hls","weight":80}]},own=Object.prototype.hasOwnProperty;
+            window.baRuntimeStreams={};
+            })();</script>
+        """.trimIndent()
+
+        val cfgJson = gv.extractRuntimeConfigJson(watchHtml)
+        assertNotNull(cfgJson)
+
+        val apiJson = """
+            {"sources":[{"kind":"streamer","name":"WEM BY","weight":1,"protocol":"hls","streamId":"6ad310e0f72fb30b98548582","suffix":""}]}
+        """.trimIndent()
+        val streams = gv.expandRuntimeStreams(cfgJson!!, apiJson, "https://gavango.com")
+        // 2 hosts x (HLS + FLV) = 4 streams; Alibaba (weight 80) HLS first, Tencent (weight 20) HLS second, then FLVs
+        assertEquals(4, streams.size)
+        assertTrue(streams[0].isHls)
+        assertEquals("https://playback.livetl004.com/live/6ad310e0f72fb30b98548582.m3u8", streams[0].url)
+        assertTrue(streams[0].name.contains("Alibaba"))
+        assertEquals("https://playyyz5.cc/", streams[0].headers["Referer"])
+        assertTrue(streams[1].isHls)
+        assertEquals("https://playback.livetl005.com/live/6ad310e0f72fb30b98548582.m3u8", streams[1].url)
+        assertFalse(streams[2].isHls)
+        assertTrue(streams[2].url.endsWith(".flv"))
+    }
+
+    @Test
+    fun localStorageMigratesV8DeadDomainsAndStreamResolverSkipsDeadK20Proxy() {
+        val oldV8 = AppSettings(
+            schemaVersion = 8,
+            coBeWebBaseUrl = "https://cobephim.wiki",
+            k20ManifestUrl = "https://sc.k-20.xyz/manifest.json"
+        )
+        val migrated = LocalStorage.migrateSettings(oldV8, savedVersion = 8)
+        assertEquals(9, migrated.schemaVersion)
+        assertEquals(DEFAULT_COBE_WEB_URL, migrated.coBeWebBaseUrl)
+        assertEquals(DEFAULT_NGUONC_API_URL, migrated.k20ManifestUrl)
+
+        assertFalse(StreamResolver.canUseCustomK20StreamcProxy(""))
+        assertFalse(StreamResolver.canUseCustomK20StreamcProxy("https://sc.k-20.xyz"))
+        assertFalse(StreamResolver.canUseCustomK20StreamcProxy("https://phim.nguonc.com/api"))
+        assertTrue(StreamResolver.canUseCustomK20StreamcProxy("https://my-proxy.example.com"))
+    }
+
+    @Test
+    fun crossServerEpisodeMatcherPreservesEpisodeAndFullMovieAcrossServers() {
+        val showBoxSeriesEps = listOf(
+            EpisodeItem(id = "showbox_4k_tt1:1:1", name = "Tập 1: Pilot", slug = "showbox_4k", season = 1, episodeNumber = 1),
+            EpisodeItem(id = "showbox_4k_tt1:1:12", name = "Tập 12: Finale", slug = "showbox_4k", season = 1, episodeNumber = 12)
+        )
+        val savedSeries = WatchHistoryEntry(
+            movie = MovieItem(source = SourceId.KKPHIM, id = "test-series", title = "Test"),
+            episodeId = "Vietsub_tap-12",
+            episodeName = "Tập 12",
+            serverName = "Vietsub",
+            positionMs = 1_420_000L,
+            durationMs = 2_700_000L
+        )
+        assertEquals(1, savedSeries.findMatchingEpisodeIndex(showBoxSeriesEps))
+
+        val showBoxMovieEps = listOf(
+            EpisodeItem(id = "showbox_1080p_tt2", name = "Full (1080P)", slug = "showbox_1080p", season = 1, episodeNumber = 1)
+        )
+        val savedMovie = WatchHistoryEntry(
+            movie = MovieItem(source = SourceId.KKPHIM, id = "test-movie", title = "Movie"),
+            episodeId = "Vietsub_full",
+            episodeName = "Full",
+            serverName = "Vietsub",
+            positionMs = 3_600_000L,
+            durationMs = 7_200_000L
+        )
+        assertEquals(0, savedMovie.findMatchingEpisodeIndex(showBoxMovieEps))
+
+        val kkEp12 = EpisodeItem(id = "Vietsub_tap-12", name = "Tập 12", slug = "tap-12", season = 1, episodeNumber = 12)
+        assertEquals(1, kkEp12.findMatchingIndexIn(showBoxSeriesEps))
     }
 }

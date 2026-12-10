@@ -85,7 +85,7 @@ class CoBePhimProvider(
     ): PagedMovies {
         if (!genre.isNullOrBlank()) {
             val url = "${webBase()}/the-loai/$genre?page=$page"
-            val html = HttpClient.getString(url)
+            val html = HttpClient.getString(url, apiHeaders())
             val movies = parseMoviesFromNextRsc(html)
             return PagedMovies(items = movies, page = page, hasMore = movies.size >= 12)
         }
@@ -94,7 +94,7 @@ class CoBePhimProvider(
             "hot" -> PagedMovies(fetchApiList("${apiBase()}/movies/hot"), page = 1, hasMore = false)
             "view-weekly" -> PagedMovies(fetchApiList("${apiBase()}/movies/view-weekly"), page = 1, hasMore = false)
             "phim-le", "phim-bo" -> {
-                val html = HttpClient.getString("${webBase()}/$catalogId?page=$page")
+                val html = HttpClient.getString("${webBase()}/$catalogId?page=$page", apiHeaders())
                 val movies = parseMoviesFromNextRsc(html)
                 PagedMovies(items = movies, page = page, hasMore = movies.size >= 12)
             }
@@ -106,7 +106,7 @@ class CoBePhimProvider(
                 if (!fromCache.isNullOrEmpty()) {
                     PagedMovies(fromCache, page = 1, hasMore = false)
                 } else {
-                    val html = HttpClient.getString("${webBase()}/$catalogId?page=$page")
+                    val html = HttpClient.getString("${webBase()}/$catalogId?page=$page", apiHeaders())
                     val movies = parseMoviesFromNextRsc(html)
                     PagedMovies(items = movies, page = page, hasMore = movies.size >= 12)
                 }
@@ -194,7 +194,7 @@ class CoBePhimProvider(
             "${webBase()}/xem-phim/${detail.item.id}"
         }
 
-        val html = HttpClient.getString(watchUrl)
+        val html = HttpClient.getString(watchUrl, apiHeaders())
         val rsc = decodeNextRsc(html)
         val parsed = extractEpisodeStreamFromRsc(rsc)
         val results = mutableListOf<StreamSource>()
@@ -342,39 +342,55 @@ class CoBePhimProvider(
     }
 
     internal fun decodeNextRsc(html: String): String {
-        val regex = Regex("""self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)""")
-        val sb = StringBuilder()
-        regex.findAll(html).forEach { match ->
-            val raw = match.groupValues[1]
+        val marker = NEXT_RSC_PUSH_PREFIX
+        val sb = StringBuilder((html.length / 2).coerceAtLeast(64))
+        var searchFrom = 0
+        while (searchFrom < html.length) {
+            val markerIdx = html.indexOf(marker, searchFrom)
+            if (markerIdx < 0) break
+            val contentStart = markerIdx + marker.length
+            var i = contentStart
+            var escaped = false
+            var endQuote = -1
+            while (i < html.length) {
+                val ch = html[i]
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    endQuote = i
+                    break
+                }
+                i++
+            }
+            if (endQuote < 0) break
+            val quotedLiteral = html.substring(contentStart - 1, endQuote + 1)
             val decoded = runCatching {
-                HttpClient.json.decodeFromString<String>("\"$raw\"")
-            }.getOrDefault(raw)
+                HttpClient.json.decodeFromString<String>(quotedLiteral)
+            }.getOrElse { html.substring(contentStart, endQuote) }
             sb.append(decoded)
+            searchFrom = endQuote + 1
         }
         return sb.toString()
     }
 
     internal fun extractEpisodeStreamFromRsc(rsc: String): Pair<String, String>? {
-        val regex = Regex(""""episode":\{[^}]*"type":"([^"]+)"[^}]*"link":"([^"]+)"[^}]*\}""")
-        val match = regex.find(rsc)
+        val match = EPISODE_TYPE_LINK_REGEX.find(rsc)
         if (match != null) {
             return match.groupValues[1] to match.groupValues[2]
         }
         // Fallback if key order differs
-        val linkRegex = Regex(""""episode":\{([^}]+)\}""")
-        val epBlock = linkRegex.find(rsc)?.groupValues?.getOrNull(1) ?: return null
-        val link = Regex(""""link":"([^"]+)"""").find(epBlock)?.groupValues?.getOrNull(1) ?: return null
-        val type = Regex(""""type":"([^"]+)"""").find(epBlock)?.groupValues?.getOrNull(1) ?: "embed"
+        val epBlock = EPISODE_BLOCK_REGEX.find(rsc)?.groupValues?.getOrNull(1) ?: return null
+        val link = LINK_FIELD_REGEX.find(epBlock)?.groupValues?.getOrNull(1) ?: return null
+        val type = TYPE_FIELD_REGEX.find(epBlock)?.groupValues?.getOrNull(1) ?: "embed"
         return type to link
     }
 
     private fun parseMoviesFromNextRsc(html: String): List<MovieItem> {
         val rsc = decodeNextRsc(html)
         val movies = LinkedHashMap<String, MovieItem>()
-        val itemRegex = Regex(
-            """"id":\d+,"name":"([^"]+)","origin_name":"([^"]*)","slug":"([^"]+)"[^}]*?"thumbnail":"([^"]*)"(?:[^}]*?"poster":"([^"]*)")?"""
-        )
-        itemRegex.findAll(rsc).forEach { m ->
+        RSC_MOVIE_ITEM_REGEX.findAll(rsc).forEach { m ->
             val title = m.groupValues[1]
             val origin = m.groupValues[2]
             val slug = m.groupValues[3]
@@ -392,5 +408,16 @@ class CoBePhimProvider(
             }
         }
         return movies.values.toList()
+    }
+
+    companion object {
+        private const val NEXT_RSC_PUSH_PREFIX = "self.__next_f.push([1,\""
+        private val EPISODE_TYPE_LINK_REGEX = Regex(""""episode":\{[^}]*"type":"([^"]+)"[^}]*"link":"([^"]+)"[^}]*\}""")
+        private val EPISODE_BLOCK_REGEX = Regex(""""episode":\{([^}]+)\}""")
+        private val LINK_FIELD_REGEX = Regex(""""link":"([^"]+)"""")
+        private val TYPE_FIELD_REGEX = Regex(""""type":"([^"]+)"""")
+        private val RSC_MOVIE_ITEM_REGEX = Regex(
+            """"id":\d+,"name":"([^"]+)","origin_name":"([^"]*)","slug":"([^"]+)"[^}]*?"thumbnail":"([^"]*)"(?:[^}]*?"poster":"([^"]*)")?"""
+        )
     }
 }

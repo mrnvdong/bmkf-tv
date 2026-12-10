@@ -61,6 +61,8 @@ class WebViewPlayerActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.setSupportMultipleWindows(false)
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.loadWithOverviewMode = true
             settings.useWideViewPort = true
@@ -90,7 +92,7 @@ class WebViewPlayerActivity : AppCompatActivity() {
                             (function(){
                               var v = document.querySelector('video');
                               if (v) { v.style.objectFit = 'contain'; v.muted = false; }
-                              var btn = document.querySelector('#play-btn, #play-overlay, .vjs-big-play-button, button[aria-label*="Play"]');
+                              var btn = document.querySelector('#play-btn, #play-overlay, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .art-state, button[aria-label*="Play"]');
                               if (btn && btn.offsetParent !== null) { btn.click(); }
                               if (v && v.paused) { v.play().catch(function(){}); }
                             })();
@@ -151,12 +153,15 @@ class WebViewPlayerActivity : AppCompatActivity() {
                         """
                         (function(){
                           var overlay = document.querySelector('#play-overlay');
-                          var btn = document.querySelector('#play-btn');
+                          var btn = document.querySelector('#play-btn, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .art-state');
                           if (overlay && !overlay.classList.contains('hidden') && btn) {
                             btn.click(); return 'Đang phát...';
                           }
                           var v = document.querySelector('video');
-                          if (!v) return '';
+                          if (!v) {
+                            if (btn && btn.offsetParent !== null) { btn.click(); return 'Đang phát...'; }
+                            return '';
+                          }
                           if (v.paused) { v.play().catch(function(){}); return '▶ Đang phát'; }
                           else { v.pause(); return '⏸ Tạm dừng'; }
                         })();

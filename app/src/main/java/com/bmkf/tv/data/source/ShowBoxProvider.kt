@@ -13,6 +13,7 @@ import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.model.SubtitleTrack
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.StreamResolver
 import com.bmkf.tv.player.VideoColorGuard
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -155,7 +156,7 @@ class ShowBoxProvider(
             }
         }
 
-        if (tiered.isNotEmpty() || !allowK20Fallback) {
+        if (tiered.isNotEmpty() || !allowK20Fallback || !StreamResolver.canUseCustomK20StreamcProxy(k20BaseUrlProvider())) {
             tiered
         } else {
             runCatching {

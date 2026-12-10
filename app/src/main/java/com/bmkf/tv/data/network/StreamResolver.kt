@@ -18,15 +18,23 @@ object StreamResolver {
     private val VSMOV_SIGNED_ENABLED_REGEX = Regex("""enableSignedUrl\s*:\s*(true|false)""")
     private val VSMOV_BASE_URL_REGEX = Regex("""const\s+baseUrl\s*=\s*["']([^"']+)["']""")
     private val VSMOV_HASH_REGEX = Regex("""const\s+videoHash\s*=\s*["']([^"']+)["']""")
-    private val VSMOV_SUBTITLES_REGEX = Regex("""subtitles\s*:\s*(\[[^\n\r]*])""")
+    private val VSMOV_SUBTITLES_REGEX = Regex("""subtitles\s*:\s*(\[[\s\S]*?])\s*(?:,|\})""")
     private val STREAMC_EMBED_REGEX = Regex("""https?://([^/]*streamc\.xyz)/embed\.php\?[^"']*hash=([a-fA-F0-9]+)""")
+
+    internal fun canUseCustomK20StreamcProxy(k20BaseUrl: String): Boolean {
+        val clean = k20BaseUrl.trim().lowercase()
+        if (clean.isBlank()) return false
+        if (clean.contains("sc.k-20.xyz")) return false
+        if (clean.contains("phim.nguonc.com")) return false
+        return clean.startsWith("http://") || clean.startsWith("https://")
+    }
 
     suspend fun resolveDirectOrEmbed(
         label: String,
         streamUrl: String,
         embedUrl: String,
         defaultHeaders: Map<String, String> = emptyMap(),
-        k20BaseUrl: String = "https://sc.k-20.xyz"
+        k20BaseUrl: String = ""
     ): List<StreamSource> {
         val results = mutableListOf<StreamSource>()
 
@@ -62,7 +70,7 @@ object StreamResolver {
                     results.addAll(resolved)
                 }
 
-                streamcMatch != null -> {
+                streamcMatch != null && canUseCustomK20StreamcProxy(k20BaseUrl) -> {
                     val host = streamcMatch.groupValues[1]
                     val hash = streamcMatch.groupValues[2]
                     val cleanK20 = k20BaseUrl.trimEnd('/')

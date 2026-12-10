@@ -101,7 +101,7 @@ fun SearchScreen(
             fontWeight = FontWeight.ExtraBold
         )
         Text(
-            text = "Tìm song song trên KKPhim, VSMOV, CoBePhim, K20, ShowBox 4K & Sport TV",
+            text = "Tìm song song trên KKPhim, KhoPhim, VSMOV, CoBePhim, NguonC, ShowBox 4K & Sport TV",
             color = CinemaTextMuted,
             fontSize = 13.sp
         )
@@ -159,7 +159,7 @@ fun SearchScreen(
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item(key = "src_all") {
                 TvFilterChip(
-                    label = "Tất cả 6 nguồn",
+                    label = "Tất cả (${SourceId.entries.size})",
                     selected = filterSource == null,
                     onClick = {
                         filterSource = null
@@ -208,7 +208,7 @@ fun SearchScreen(
             )
             nonEmptyGroups.isEmpty() -> EmptyState(
                 title = "Không tìm thấy kết quả cho \"$query\"",
-                subtitle = "Thử rút gọn từ khóa hoặc chuyển sang tìm trên Tất cả 4 nguồn."
+                subtitle = "Thử rút gọn từ khóa hoặc chọn tìm trên Tất cả nguồn."
             )
             else -> {
                 LazyColumn(

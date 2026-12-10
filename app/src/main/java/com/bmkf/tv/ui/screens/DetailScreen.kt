@@ -112,12 +112,15 @@ fun DetailScreen(
         runCatching { repository.getMovieDetail(movie) }
             .onSuccess { d ->
                 detail = d
-                val savedServerIdx = savedProgress?.let { prog ->
+                val exactSrvIdx = savedProgress?.let { prog ->
                     d.servers.indexOfFirst { s -> s.episodes.any { it.id == prog.episodeId } }
+                }?.takeIf { it >= 0 }
+                val savedServerIdx = exactSrvIdx ?: savedProgress?.let { prog ->
+                    d.servers.indexOfFirst { s -> prog.findMatchingEpisodeIndex(s.episodes) >= 0 }
                 }?.takeIf { it >= 0 } ?: 0
                 selectedServerIdx = savedServerIdx
                 val savedEpIdx = savedProgress?.let { prog ->
-                    d.servers.getOrNull(savedServerIdx)?.episodes?.indexOfFirst { it.id == prog.episodeId }
+                    d.servers.getOrNull(savedServerIdx)?.episodes?.let { prog.findMatchingEpisodeIndex(it) }
                 }?.takeIf { it >= 0 } ?: 0
                 selectedChunkIdx = savedEpIdx / EPISODE_CHUNK_SIZE
                 isLoading = false
@@ -170,11 +173,10 @@ fun DetailScreen(
                 val episodes = activeServer?.episodes.orEmpty()
                 val posterRequest = rememberPosterRequest(d.item.posterUrl.ifBlank { d.item.backdropUrl })
 
-                val resumeEpIndex = remember(savedProgress, episodes) {
-                    savedProgress?.let { prog ->
-                        episodes.indexOfFirst { it.id == prog.episodeId }
-                    }?.takeIf { it >= 0 } ?: 0
+                val matchedResumeIdx = remember(savedProgress, episodes) {
+                    savedProgress?.findMatchingEpisodeIndex(episodes) ?: -1
                 }
+                val resumeEpIndex = if (matchedResumeIdx >= 0) matchedResumeIdx else 0
 
                 // Chunk episodes in slices of 40 so 1000-episode series never lag Compose layout!
                 val totalChunks = ((episodes.size + EPISODE_CHUNK_SIZE - 1) / EPISODE_CHUNK_SIZE).coerceAtLeast(1)
@@ -319,7 +321,9 @@ fun DetailScreen(
                                 Spacer(Modifier.height(16.dp))
 
                                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    val watchLabel = if (savedProgress != null) {
+                                    val watchLabel = if (savedProgress != null && matchedResumeIdx >= 0) {
+                                        "Tiếp tục • ${episodes[matchedResumeIdx].name}"
+                                    } else if (savedProgress != null) {
                                         "Tiếp tục • ${savedProgress.episodeName}"
                                     } else if (episodes.isNotEmpty()) {
                                         "Xem ngay • ${episodes.first().name}"
@@ -334,9 +338,7 @@ fun DetailScreen(
                                         modifier = Modifier.focusRequester(watchFocusRequester),
                                         onClick = {
                                             if (servers.isNotEmpty()) {
-                                                val resumeMs = if (savedProgress != null &&
-                                                    episodes.getOrNull(resumeEpIndex)?.id == savedProgress.episodeId
-                                                ) {
+                                                val resumeMs = if (savedProgress != null && matchedResumeIdx >= 0) {
                                                     savedProgress.positionMs
                                                 } else {
                                                     0L
@@ -391,7 +393,8 @@ fun DetailScreen(
                                             accentColor = Color(d.item.source.accentHex),
                                             onClick = {
                                                 selectedServerIdx = idx
-                                                selectedChunkIdx = 0
+                                                val targetMatched = savedProgress?.findMatchingEpisodeIndex(srv.episodes) ?: -1
+                                                selectedChunkIdx = if (targetMatched >= 0) targetMatched / EPISODE_CHUNK_SIZE else 0
                                             }
                                         )
                                     }
@@ -432,7 +435,7 @@ fun DetailScreen(
                                 ) {
                                     visibleEpisodes.forEachIndexed { localIdx, ep ->
                                         val globalIdx = chunkStart + localIdx
-                                        val isLastWatched = savedProgress?.episodeId == ep.id
+                                        val isLastWatched = matchedResumeIdx == globalIdx
                                         EpisodeTile(
                                             label = ep.name,
                                             watched = isLastWatched,

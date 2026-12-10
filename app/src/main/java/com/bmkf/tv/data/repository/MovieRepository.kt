@@ -24,6 +24,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.Normalizer
+import kotlin.math.abs
 
 class MovieRepository(
     val storage: LocalStorage
@@ -122,9 +125,9 @@ class MovieRepository(
             SourceId.KKPHIM,
             SourceId.KHOPHIM,
             SourceId.VSMOV,
+            SourceId.K20,
             SourceId.SHOWBOX,
-            SourceId.SPORT_TV,
-            SourceId.K20
+            SourceId.SPORT_TV
         ).filter { it in enabled }
 
         val collectedBySource = LinkedHashMap<SourceId, List<HomeSection>>()
@@ -226,14 +229,70 @@ class MovieRepository(
         }.awaitAll().toMap()
     }
 
-    suspend fun getMovieDetail(movie: MovieItem): MovieDetail {
+    suspend fun getMovieDetail(movie: MovieItem): MovieDetail = coroutineScope {
         val key = movie.uniqueKey
-        synchronized(this) {
+        synchronized(this@MovieRepository) {
             val cached = detailCache[key]
-            if (cached != null && !isExpired(cached.timestampMs)) return cached.value
+            if (cached != null && !isExpired(cached.timestampMs)) return@coroutineScope cached.value
         }
-        val rawDetail = provider(movie.source).getMovieDetail(movie.id, movie.mediaType)
-        // Attach explicit ShowBox 4K & ShowBox 1080P servers on KKPhim/VSMOV/CoBePhim movies with IMDb ID
+
+        val rawDetail = when {
+            // Rescue legacy K20 saved Favorites / Watch History IDs (`kkphim:<slug>`, `vsmov:<slug>`) seamlessly
+            movie.source == SourceId.K20 && movie.id.startsWith("kkphim:") -> {
+                val slug = movie.id.removePrefix("kkphim:").substringBefore(':')
+                val kk = kkPhimProvider.getMovieDetail(slug, movie.mediaType)
+                kk.copy(item = kk.item.copy(source = SourceId.K20, id = movie.id))
+            }
+            movie.source == SourceId.K20 && movie.id.startsWith("vsmov:") -> {
+                val slug = movie.id.removePrefix("vsmov:").substringBefore(':')
+                val vs = vsMovProvider.getMovieDetail(slug, movie.mediaType)
+                vs.copy(item = vs.item.copy(source = SourceId.K20, id = movie.id))
+            }
+            movie.source == SourceId.K20 && k20Provider.isNguonCMode() -> {
+                val cleanSlug = k20Provider.stripLegacyPrefix(movie.id)
+                val ncDeferred = async { k20Provider.getMovieDetail(cleanSlug, movie.mediaType) }
+                val kkDeferred = async {
+                    withTimeoutOrNull(2_500L) {
+                        runCatching { kkPhimProvider.getMovieDetail(cleanSlug, movie.mediaType) }.getOrNull()
+                    }
+                }
+                val vsDeferred = async {
+                    withTimeoutOrNull(2_500L) {
+                        runCatching { vsMovProvider.getMovieDetail(cleanSlug, movie.mediaType) }.getOrNull()
+                    }
+                }
+                val nc = ncDeferred.await()
+                val kk = kkDeferred.await()?.takeIf { isSameMovieForCrossUpgrade(nc, it) }
+                val vs = vsDeferred.await()?.takeIf { isSameMovieForCrossUpgrade(nc, it) }
+
+                val directServers = buildList {
+                    kk?.servers?.forEach { srv ->
+                        val prefix = if (srv.serverName.contains("KKPhim", true)) srv.serverName else "KKPhim HLS • ${srv.serverName}"
+                        add(srv.copy(serverName = prefix))
+                    }
+                    vs?.servers?.forEach { srv ->
+                        val prefix = if (srv.serverName.contains("VSMOV", true)) srv.serverName else "VSMOV HLS • ${srv.serverName}"
+                        add(srv.copy(serverName = prefix))
+                    }
+                }
+                val enrichedImdb = nc.imdbId
+                    .ifBlank { kk?.imdbId.orEmpty() }
+                    .ifBlank { vs?.imdbId.orEmpty() }
+                val enrichedTmdb = nc.tmdbId
+                    .ifBlank { kk?.tmdbId.orEmpty() }
+                    .ifBlank { vs?.tmdbId.orEmpty() }
+
+                nc.copy(
+                    item = nc.item.copy(id = movie.id),
+                    servers = directServers + nc.servers,
+                    imdbId = enrichedImdb,
+                    tmdbId = enrichedTmdb
+                )
+            }
+            else -> provider(movie.source).getMovieDetail(movie.id, movie.mediaType)
+        }
+
+        // Attach explicit ShowBox 4K & ShowBox 1080P servers on KKPhim/VSMOV/CoBePhim/NguonC movies with IMDb ID
         val detail = if (movie.source != SourceId.SHOWBOX &&
             movie.source != SourceId.SPORT_TV &&
             SourceId.SHOWBOX in storage.settings.value.enabledSources &&
@@ -245,13 +304,13 @@ class MovieRepository(
             rawDetail
         }
 
-        synchronized(this) {
+        synchronized(this@MovieRepository) {
             if (detailCache.size >= MAX_DETAIL_CACHE) {
                 detailCache.entries.firstOrNull()?.let { detailCache.remove(it.key) }
             }
             detailCache[key] = CacheEntry(detail, System.currentTimeMillis())
         }
-        return detail
+        detail
     }
 
     suspend fun resolveStreams(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
@@ -286,7 +345,38 @@ class MovieRepository(
 
     private fun homeCacheKey(): String {
         val s = storage.settings.value
-        return "${s.enabledSources.joinToString(",")}|${s.k20ManifestUrl}|${s.showBoxManifestUrl}|${s.khoPhimApiBaseUrl}|${s.khoPhimApiKey}|${s.khoPhimWebBaseUrl}|${s.sportTvUrl}|${s.highFlySportUrl}|${s.xoiLacUrl}|${s.gaVangUrl}|${s.xoiCheUrl}|${s.colaTvUrl}|${s.kkPhimBaseUrl}|${s.vsMovBaseUrl}|${s.coBeApiBaseUrl}"
+        return "${s.enabledSources.joinToString(",")}|${s.k20ManifestUrl}|${s.showBoxManifestUrl}|${s.khoPhimApiBaseUrl}|${s.khoPhimApiKey}|${s.khoPhimWebBaseUrl}|${s.sportTvUrl}|${s.highFlySportUrl}|${s.xoiLacUrl}|${s.gaVangUrl}|${s.xoiCheUrl}|${s.colaTvUrl}|${s.kkPhimBaseUrl}|${s.vsMovBaseUrl}|${s.coBeApiBaseUrl}|${s.coBeWebBaseUrl}"
+    }
+
+    internal fun isSameMovieForCrossUpgrade(primary: MovieDetail, candidate: MovieDetail): Boolean {
+        if (candidate.servers.isEmpty()) return false
+        if (primary.imdbId.isNotBlank() && candidate.imdbId.isNotBlank()) {
+            return primary.imdbId.equals(candidate.imdbId, ignoreCase = true)
+        }
+        val y1 = primary.item.year.toIntOrNull()
+        val y2 = candidate.item.year.toIntOrNull()
+        if (y1 != null && y2 != null && abs(y1 - y2) > 1) return false
+
+        val pTitle = normalizeCompareText(primary.item.title)
+        val pOrigin = normalizeCompareText(primary.item.originTitle)
+        val cTitle = normalizeCompareText(candidate.item.title)
+        val cOrigin = normalizeCompareText(candidate.item.originTitle)
+
+        fun matches(a: String, b: String): Boolean =
+            a.length >= 2 && b.length >= 2 && (a == b || a.contains(b) || b.contains(a))
+
+        return matches(pTitle, cTitle) ||
+            matches(pOrigin, cOrigin) ||
+            matches(pTitle, cOrigin) ||
+            matches(pOrigin, cTitle)
+    }
+
+    private fun normalizeCompareText(raw: String): String {
+        if (raw.isBlank()) return ""
+        return Normalizer.normalize(raw.lowercase(), Normalizer.Form.NFD)
+            .replace(DIACRITICS_COMPARE_REGEX, "")
+            .replace('đ', 'd')
+            .replace(NON_ALNUM_REGEX, "")
     }
 
     private fun isExpired(timestampMs: Long, ttlMs: Long = CACHE_TTL_MS): Boolean {
@@ -294,6 +384,8 @@ class MovieRepository(
     }
 
     companion object {
+        private val DIACRITICS_COMPARE_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
         private const val CACHE_TTL_MS = 5 * 60 * 1000L
         private const val SPORT_CACHE_TTL_MS = 30 * 1000L
         private const val MAX_SECTIONS_PER_SOURCE_ON_HOME = 2

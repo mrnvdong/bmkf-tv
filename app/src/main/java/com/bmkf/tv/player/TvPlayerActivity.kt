@@ -1188,11 +1188,24 @@ private fun TvPlayerHudOverlay(
                     selectedSubtitleIdx = selectedSubtitleIdx,
                     playbackSpeed = playbackSpeed,
                     onSelectServer = { idx ->
+                        val targetServer = payload.servers.getOrNull(idx)
+                        val targetEps = targetServer?.episodes.orEmpty()
+                        val currentPos = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val prevEp = currentEpisode
                         persistProgress()
-                        serverIndex = idx
-                        episodeIndex = episodeIndex
-                            .coerceAtMost((payload.servers.getOrNull(idx)?.episodes?.size ?: 1) - 1)
-                            .coerceAtLeast(0)
+                        if (idx != serverIndex && targetEps.isNotEmpty()) {
+                            val matchedIdx = prevEp?.findMatchingIndexIn(targetEps) ?: -1
+                            if (matchedIdx >= 0) {
+                                pendingResumeMs = currentPos
+                                episodeIndex = matchedIdx
+                            } else {
+                                pendingResumeMs = 0L
+                                episodeIndex = episodeIndex.coerceIn(0, targetEps.lastIndex)
+                            }
+                            serverIndex = idx
+                            activeDrawer = PlayerDrawer.NONE
+                            toastBadgeText = "Đổi sang ${targetServer?.serverName.orEmpty()}"
+                        }
                     },
                     onSelectEpisode = { idx ->
                         persistProgress()
@@ -1340,7 +1353,7 @@ private fun PlayerSideDrawer(
                                 title = srv.serverName,
                                 subtitle = "${srv.episodes.size} tập",
                                 selected = idx == serverIndex,
-                                modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                                modifier = if (idx == serverIndex) Modifier.focusRequester(firstFocus) else Modifier,
                                 onClick = { onSelectServer(idx) }
                             )
                         }

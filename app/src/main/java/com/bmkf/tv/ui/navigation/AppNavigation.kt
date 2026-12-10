@@ -51,6 +51,7 @@ import com.bmkf.tv.BmkfTvApp
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.screens.DetailScreen
 import com.bmkf.tv.ui.screens.HomeScreen
 import com.bmkf.tv.ui.screens.LibraryScreen
@@ -118,14 +119,16 @@ fun BmkfTvRoot(
             isQuickLoading = false
             if (detail != null && detail.servers.isNotEmpty() && detail.servers.first().episodes.isNotEmpty()) {
                 val saved = app.storage.getWatchProgress(movie.uniqueKey)
-                val srvIdx = saved?.let { prog ->
+                val exactSrvIdx = saved?.let { prog ->
                     detail.servers.indexOfFirst { s -> s.episodes.any { it.id == prog.episodeId } }
+                }?.takeIf { it >= 0 }
+                val srvIdx = exactSrvIdx ?: saved?.let { prog ->
+                    detail.servers.indexOfFirst { s -> prog.findMatchingEpisodeIndex(s.episodes) >= 0 }
                 }?.takeIf { it >= 0 } ?: 0
                 val eps = detail.servers[srvIdx].episodes
-                val epIdx = saved?.let { prog ->
-                    eps.indexOfFirst { it.id == prog.episodeId }
-                }?.takeIf { it >= 0 } ?: 0
-                val resumeMs = if (saved != null && eps[epIdx].id == saved.episodeId) saved.positionMs else 0L
+                val matchedEpIdx = saved?.findMatchingEpisodeIndex(eps) ?: -1
+                val epIdx = matchedEpIdx.takeIf { it >= 0 } ?: 0
+                val resumeMs = if (saved != null && matchedEpIdx >= 0) saved.positionMs else 0L
 
                 onLaunchPlayer(
                     PlayerLaunchPayload(
@@ -216,12 +219,24 @@ fun BmkfTvRoot(
                         TvNavTab.SEARCH -> SearchScreen(
                             repository = app.repository,
                             initialQuery = searchInitialQuery,
-                            onOpenDetail = { activeDetailMovie = it }
+                            onOpenDetail = { movie ->
+                                if (movie.source == SourceId.SPORT_TV) {
+                                    handleQuickPlay(movie)
+                                } else {
+                                    activeDetailMovie = movie
+                                }
+                            }
                         )
 
                         TvNavTab.LIBRARY -> LibraryScreen(
                             storage = app.storage,
-                            onOpenDetail = { activeDetailMovie = it }
+                            onOpenDetail = { movie ->
+                                if (movie.source == SourceId.SPORT_TV) {
+                                    handleQuickPlay(movie)
+                                } else {
+                                    activeDetailMovie = movie
+                                }
+                            }
                         )
 
                         TvNavTab.SETTINGS -> SettingsScreen(
@@ -290,15 +305,13 @@ private fun TvNavigationSidebar(
                         text = "BMKF TV",
                         color = CinemaTextPrimary,
                         fontSize = 18.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.6.sp
+                        fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = "6 NGUỒN • SPORT",
+                        text = "6 kho phim • Sport TV",
                         color = CinemaGold,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.0.sp
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -323,37 +336,22 @@ private fun TvNavigationSidebar(
                 .clip(RoundedCornerShape(10.dp))
                 .background(CinemaBackground.copy(alpha = 0.6f))
                 .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "NGUỒN TÍCH HỢP",
+                text = "Nguồn tích hợp",
                 color = CinemaTextMuted,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
             )
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                SourceId.entries.chunked(3).forEach { rowSources ->
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                SourceId.entries.chunked(4).forEach { rowSources ->
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         rowSources.forEach { src ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(src.accentHex))
-                                )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    text = src.shortLabel,
-                                    color = CinemaTextMuted,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
+                            SourceBadge(source = src, compact = true)
                         }
                     }
                 }

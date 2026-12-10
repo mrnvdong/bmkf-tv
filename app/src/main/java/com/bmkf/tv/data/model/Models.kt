@@ -28,13 +28,13 @@ enum class SourceId(
         displayName = "CoBePhim",
         shortLabel = "CB",
         accentHex = 0xFFF5C518,
-        description = "Nguồn cobephim.wiki — Đa server, Song ngữ, Thuyết minh"
+        description = "Nguồn cobephim.rest — Đa server, Song ngữ, Thuyết minh"
     ),
     K20(
-        displayName = "K20 Addon",
-        shortLabel = "K20",
+        displayName = "NguonC",
+        shortLabel = "NC",
         accentHex = 0xFF10B981,
-        description = "Stremio Addon sc.k-20.xyz — NguonC, STP, CLBPX, 4K & Live"
+        description = "API phim.nguonc.com — 33.800+ phim Bộ/Lẻ HD & Tự ghép HLS KK/VS"
     ),
     SHOWBOX(
         displayName = "ShowBox",
@@ -128,7 +128,32 @@ data class EpisodeItem(
     val embedUrl: String = "",
     val k20VideoId: String = "",
     val coBeEpisodeId: Long = 0L
-)
+) {
+    /**
+     * Finds the best matching episode index when the user switches servers (e.g. Vietsub -> Thuyết Minh or ShowBox 4K).
+     */
+    fun findMatchingIndexIn(targetEpisodes: List<EpisodeItem>): Int {
+        if (targetEpisodes.isEmpty()) return -1
+        targetEpisodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { return it }
+        if (targetEpisodes.size == 1 && isFullMovieEpisodeLabel(name) && isFullMovieEpisodeLabel(targetEpisodes[0].name)) {
+            return 0
+        }
+        if (slug.isNotBlank() && slug != "showbox_4k" && slug != "showbox_1080p") {
+            targetEpisodes.indexOfFirst { it.slug.equals(slug, ignoreCase = true) }.takeIf { it >= 0 }?.let { return it }
+        }
+        if (episodeNumber > 0) {
+            targetEpisodes.indexOfFirst { it.season == season && it.episodeNumber == episodeNumber }
+                .takeIf { it >= 0 }?.let { return it }
+        }
+        val cleanNum = extractCleanEpisodeNumber(name)
+        if (cleanNum != null) {
+            targetEpisodes.indexOfFirst {
+                it.episodeNumber == cleanNum || extractCleanEpisodeNumber(it.name) == cleanNum
+            }.takeIf { it >= 0 }?.let { return it }
+        }
+        return -1
+    }
+}
 
 @Immutable
 @Serializable
@@ -189,6 +214,47 @@ data class WatchHistoryEntry(
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+    /**
+     * Resolves the matching episode index in [episodes], preserving progress even across different servers.
+     */
+    fun findMatchingEpisodeIndex(episodes: List<EpisodeItem>): Int {
+        if (episodes.isEmpty()) return -1
+        episodes.indexOfFirst { it.id == episodeId }.takeIf { it >= 0 }?.let { return it }
+        val cleanSaved = episodeName.trim()
+        if (cleanSaved.isNotBlank()) {
+            episodes.indexOfFirst { it.name.trim().equals(cleanSaved, ignoreCase = true) }
+                .takeIf { it >= 0 }?.let { return it }
+        }
+        if (episodes.size == 1 && isFullMovieEpisodeLabel(cleanSaved) && isFullMovieEpisodeLabel(episodes[0].name)) {
+            return 0
+        }
+        val targetNum = extractCleanEpisodeNumber(cleanSaved)
+        if (targetNum != null && targetNum > 0) {
+            episodes.indexOfFirst {
+                it.episodeNumber == targetNum || extractCleanEpisodeNumber(it.name) == targetNum
+            }.takeIf { it >= 0 }?.let { return it }
+        }
+        return -1
+    }
+}
+
+private val MODEL_QUALITY_REGEX = Regex("""\b(?:2160p|1080p|720p|480p|360p|4k|2k|8k)\b""", RegexOption.IGNORE_CASE)
+private val MODEL_DIGIT_REGEX = Regex("""\d+""")
+
+internal fun extractCleanEpisodeNumber(label: String): Int? {
+    val stripped = MODEL_QUALITY_REGEX.replace(label, " ")
+    return MODEL_DIGIT_REGEX.find(stripped)?.value?.toIntOrNull()
+}
+
+internal fun isFullMovieEpisodeLabel(label: String): Boolean {
+    val lower = label.trim().lowercase()
+    return lower.isBlank() ||
+        lower.contains("full") ||
+        lower == "hd" ||
+        lower == "fhd" ||
+        lower == "vietsub" ||
+        lower == "thuyết minh"
 }
 
 @Immutable
@@ -221,6 +287,10 @@ const val DEFAULT_XOICHE_URL = "https://xoiche.live/"
 
 const val DEFAULT_COLATV_URL = "https://colatv111.live/"
 
+const val DEFAULT_COBE_WEB_URL = "https://cobephim.rest"
+
+const val DEFAULT_NGUONC_API_URL = "https://phim.nguonc.com/api"
+
 const val DEFAULT_KHOPHIM_API_BASE = "https://kp.streamhub.solutions/publisher"
 
 const val DEFAULT_KHOPHIM_WEB_BASE = "https://khophim.top"
@@ -230,7 +300,7 @@ val DEFAULT_KHOPHIM_API_KEY: String = BuildConfig.DEFAULT_KHOPHIM_API_KEY
 @Immutable
 @Serializable
 data class AppSettings(
-    val schemaVersion: Int = 8,
+    val schemaVersion: Int = 9,
     val enabledSources: Set<SourceId> = setOf(
         SourceId.KKPHIM,
         SourceId.VSMOV,
@@ -243,8 +313,8 @@ data class AppSettings(
     val kkPhimBaseUrl: String = "https://phimapi.com",
     val vsMovBaseUrl: String = "https://vsmov.com/api",
     val coBeApiBaseUrl: String = "https://egluy2hhb21vaw5ndw9pbmhl.darkbytes.xyz/api/v1",
-    val coBeWebBaseUrl: String = "https://cobephim.wiki",
-    val k20ManifestUrl: String = "https://sc.k-20.xyz/manifest.json",
+    val coBeWebBaseUrl: String = DEFAULT_COBE_WEB_URL,
+    val k20ManifestUrl: String = DEFAULT_NGUONC_API_URL,
     val showBoxManifestUrl: String = DEFAULT_SHOWBOX_MANIFEST_URL,
     val khoPhimApiBaseUrl: String = DEFAULT_KHOPHIM_API_BASE,
     val khoPhimApiKey: String = DEFAULT_KHOPHIM_API_KEY,

@@ -62,6 +62,10 @@ fun HomeScreen(
     LaunchedEffect(
         reloadKey,
         settings.enabledSources,
+        settings.kkPhimBaseUrl,
+        settings.vsMovBaseUrl,
+        settings.coBeApiBaseUrl,
+        settings.coBeWebBaseUrl,
         settings.k20ManifestUrl,
         settings.showBoxManifestUrl,
         settings.khoPhimApiBaseUrl,

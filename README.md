@@ -6,14 +6,14 @@
 
 ### Nguồn phim (6 nguồn)
 1. **KKPhim** (`phimapi.com`): Phim mới cập nhật, phim lẻ, phim bộ, hoạt hình, TV Shows, lọc thể loại, tìm kiếm và phát trực tiếp HLS (`.m3u8`).
-2. **VSMOV** (`vsmov.com/api`): Phim mới, Subteam, giải mã `streamvsmov.com` lấy `master.m3u8` + phụ đề rời `.vtt`, tự bóc lớp PNG giả dạng trên segment MPEG-TS (`TsDisguiseStrippingDataSource`).
-3. **CoBePhim** (`cobephim.wiki`): Phim Hot, Top tuần, bộ sưu tập Song ngữ / Trung Quốc / Âu Mỹ, đa server và giải mã link phát từng tập.
-4. **K20 Stremio Addon** (`sc.k-20.xyz/manifest.json`): Tải động catalog chuẩn Stremio, phụ đề `.vtt` và truyền đủ `proxyHeaders`.
-5. **ShowBox 4K / 1080P** (Stremio Addon + Cinemeta + OpenSubtitles v3 Tiếng Việt): Tách riêng server **ShowBox 4K** và **ShowBox 1080P**, tích hợp thêm cho các phim có IMDb ID từ KKPhim/VSMOV/CoBePhim. *(Cấu hình URL manifest cá nhân qua `local.properties` hoặc trực tiếp trong màn hình Cài đặt của app.)*
+2. **VSMOV** (`vsmov.com/api`): Phim mới, Subteam, giải mã `streamvsmov.com` lấy `master.m3u8` + phụ đề rời `.vtt` (hỗ trợ cả mảng nhiều dòng), tự bóc lớp PNG giả dạng trên segment MPEG-TS (`TsDisguiseStrippingDataSource`).
+3. **CoBePhim** (`cobephim.rest`): Phim Hot, Top tuần, bộ sưu tập Song ngữ / Trung Quốc / Âu Mỹ, đa server và giải mã link phát từng tập.
+4. **NguonC / Custom Stremio** (`phim.nguonc.com/api`): Chạy kép 2 chế độ — mặc định kết nối kho **NguonC** (33.800+ phim Bộ/Lẻ, 5 danh mục, 18 thể loại) kèm **tự động ghép song song server Direct HLS từ KKPhim & VSMOV** (và tự nối IMDb ID mở khóa **ShowBox 4K / 1080P**), đồng thời tương thích ngược các phim đã lưu từ K20 cũ hoặc dùng custom Stremio `manifest.json` nếu người dùng nhập trong Cài đặt.
+5. **ShowBox 4K / 1080P** (Stremio Addon + Cinemeta + OpenSubtitles v3 Tiếng Việt): Tách riêng server **ShowBox 4K** và **ShowBox 1080P**, tích hợp thêm cho các phim có IMDb ID từ KKPhim/VSMOV/CoBePhim/NguonC. *(Cấu hình URL manifest cá nhân qua `local.properties` hoặc trực tiếp trong màn hình Cài đặt của app.)*
 6. **KhoPhim** (`khophim.top` & Publisher API `kp.streamhub.solutions/publisher`): Chạy kép 2 chế độ — dùng ngay không cần key qua Web công khai, hoặc nhập API Key (`pk_live_...`) trong Cài đặt để dùng Publisher REST API chính thức.
 
 ### Nguồn Sport TV (6 nguồn thể thao trực tiếp)
-- **Gà Vàng TV** (`gavang69.com`) — Bóng đá & Bóng rổ NBA BLV Việt (Tencent/Alibaba CDN HLS + HTTP-FLV).
+- **Gà Vàng TV** (`gavang69.com` → `gavango.com`) — Bóng đá & Bóng rổ NBA BLV Việt (hỗ trợ chuẩn API mới `baRuntimeStreams` `/v2/match-streams` đa CDN Alibaba/Tencent HLS + HTTP-FLV).
 - **Xôi Chè TV** (`xoiche.live`) — REST API bóng đá trực tiếp BLV Việt.
 - **Cola TV** (`colatv111.live`) — Bóng đá & bóng rổ đa CDN BLV Việt + luồng HD gốc.
 - **Xôi Lạc TV** (`xoilacz.ca`) — Bóng đá & đa môn thể thao BLV Việt (tự động cập nhật tên miền redirect).
@@ -25,6 +25,7 @@
 - **Tự động căn tỉ lệ màn hình TV (`VideoAspectController`)**: Khắc phục lỗi phim bị co/méo tỉ lệ anamorphic, hỗ trợ chuyển nhanh các chế độ (`Tự động`, `Vừa màn hình`, `Zoom`, `Đầy màn hình`, `16:9`).
 - **Chống tím/xanh màu Dolby Vision (`VideoColorGuard`)**: Tự phát hiện TV không có bộ giải mã Dolby Vision phần cứng để tránh luồng DV Profile 5 gây tím hình, kèm nút chuyển nhanh giải mã `HW / SW`.
 - **Tối ưu CPU & RAM cho TV**: Bản Release R8 nhẹ (~3.7 MB), giải mã ảnh `RGB_565` đúng kích thước thẻ, giới hạn bộ đệm video 24 MB, không recomposition khi ẩn thanh điều khiển player.
+- **Nhớ tập & giây phát xuyên Server**: Chuyển đổi qua lại giữa các server (`Vietsub` ↔ `Thuyết Minh` ↔ `ShowBox 4K` ↔ `NguonC`) ngay trong lúc xem hoặc ở màn hình Chi tiết vẫn giữ nguyên đúng tập và đúng giây đang xem.
 - **Trình phát Media3 ExoPlayer + WebView tối ưu Remote TV**:
   - `OK / Enter`: Phát / Tạm dừng hoặc mở thanh điều khiển.
   - `Trái / Phải`: Tua nhanh ±10 giây.
@@ -47,7 +48,7 @@ Build & cài đặt lên Android TV:
 
 ```bash
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-export ANDROID_HOME=~/Library/Android/sdk
+export ANDROID_HOME=~/.android-sdk
 
 # Chạy toàn bộ unit test
 ./gradlew testDebugUnitTest

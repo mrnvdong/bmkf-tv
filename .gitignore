@@ -11,3 +11,8 @@
 .cxx/
 *.jks
 *.keystore
+*.p12
+*.key
+*.pem
+*.apk
+.env*
