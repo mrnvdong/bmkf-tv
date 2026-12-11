@@ -43,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -58,6 +57,7 @@ import com.bmkf.tv.data.storage.LocalStorage
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.onLeftOpenMenu
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
@@ -71,8 +71,8 @@ import com.bmkf.tv.ui.theme.CinemaTextPrimary
 @Composable
 fun SettingsScreen(
     storage: LocalStorage,
-    leftRailFocusRequester: FocusRequester,
-    contentFocusRequester: FocusRequester
+    contentFocusRequester: FocusRequester,
+    onRequestOpenMenu: () -> Unit
 ) {
     val context = LocalContext.current
     val settings by storage.settings.collectAsState()
@@ -131,7 +131,7 @@ fun SettingsScreen(
                             label = "Xóa cache ảnh",
                             icon = Icons.Rounded.CleaningServices,
                             primary = false,
-                            modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                             onClick = {
                                 val loader = Coil.imageLoader(context)
                                 loader.memoryCache?.clear()
@@ -160,28 +160,28 @@ fun SettingsScreen(
                         checked = settings.autoPlayNext,
                         modifier = Modifier
                             .focusRequester(contentFocusRequester)
-                            .focusProperties { left = leftRailFocusRequester },
+                            .onLeftOpenMenu(onRequestOpenMenu),
                         onToggle = { storage.updateSettings { it.copy(autoPlayNext = !it.autoPlayNext) } }
                     )
                     SettingsToggleRow(
                         title = "Bật phụ đề Tiếng Việt mặc định",
                         subtitle = "Tự tải phụ đề (.vtt/.srt) từ VSMOV, NguonC & ShowBox",
                         checked = settings.subtitleEnabled,
-                        modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                         onToggle = { storage.updateSettings { it.copy(subtitleEnabled = !it.subtitleEnabled) } }
                     )
                     SettingsToggleRow(
                         title = "Chống tím màu (Tự tránh Dolby Vision)",
                         subtitle = "Bỏ qua luồng Dolby Vision Profile 5 trên TV không hỗ trợ DV",
                         checked = settings.safeColorMode,
-                        modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                         onToggle = { storage.updateSettings { it.copy(safeColorMode = !it.safeColorMode) } }
                     )
                     SettingsToggleRow(
                         title = "Tự chuyển server khi giật / đứng hình",
                         subtitle = "Đo tốc độ song song và tự chuyển server mượt hơn nếu mạng nghẽn",
                         checked = settings.autoSwitchOnLag,
-                        modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                         onToggle = { storage.updateSettings { it.copy(autoSwitchOnLag = !it.autoSwitchOnLag) } }
                     )
 
@@ -195,7 +195,7 @@ fun SettingsScreen(
                             TvFilterChip(
                                 label = label,
                                 selected = settings.subtitleTextScale == scale,
-                                modifier = if (idx == 0) Modifier.focusProperties { left = leftRailFocusRequester } else Modifier,
+                                modifier = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
                                 onClick = { storage.updateSettings { it.copy(subtitleTextScale = scale) } }
                             )
                         }
@@ -211,7 +211,7 @@ fun SettingsScreen(
                             TvFilterChip(
                                 label = mode.label,
                                 selected = settings.defaultScaleMode == mode,
-                                modifier = if (idx == 0) Modifier.focusProperties { left = leftRailFocusRequester } else Modifier,
+                                modifier = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
                                 onClick = { storage.updateSettings { it.copy(defaultScaleMode = mode) } }
                             )
                         }
@@ -233,7 +233,7 @@ fun SettingsScreen(
                             subtitle = source.description,
                             badge = { SourceBadge(source = source, compact = true) },
                             checked = enabled,
-                            modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                             onToggle = {
                                 storage.updateSettings { current ->
                                     val next = current.enabledSources.toMutableSet()
@@ -256,7 +256,7 @@ fun SettingsScreen(
                             label = if (showAdvancedUrls) "Ẩn cấu hình URL nâng cao" else "Cấu hình URL API nâng cao",
                             icon = if (showAdvancedUrls) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                             primary = false,
-                            modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                             onClick = { showAdvancedUrls = !showAdvancedUrls }
                         )
                         TvActionButton(

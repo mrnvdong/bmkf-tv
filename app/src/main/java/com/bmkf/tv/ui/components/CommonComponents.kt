@@ -243,57 +243,40 @@ fun HomeSkeletonLoading(modifier: Modifier = Modifier) {
     )
     val shimmerColor = CinemaSurface.copy(alpha = alpha)
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(CinemaBackground)
     ) {
-        // Upper 16:9 billboard skeleton
+        // Full-screen Apple TV Hero placeholder
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(276.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .height(276.dp)
-                    .aspectRatio(16f / 9f)
-                    .background(shimmerColor)
-            )
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Box(Modifier.width(120.dp).height(14.dp).clip(RoundedCornerShape(4.dp)).background(shimmerColor))
-                Box(Modifier.width(300.dp).height(30.dp).clip(RoundedCornerShape(6.dp)).background(shimmerColor))
-                Box(Modifier.width(220.dp).height(16.dp).clip(RoundedCornerShape(4.dp)).background(shimmerColor))
-                Box(Modifier.width(320.dp).height(36.dp).clip(RoundedCornerShape(6.dp)).background(shimmerColor))
-            }
-        }
+                .fillMaxSize()
+                .background(shimmerColor.copy(alpha = alpha * 0.45f))
+        )
 
-        Spacer(Modifier.height(10.dp))
-
-        // Lower poster shelf skeleton
+        // Bottom floating 4-card 16:9 Apple TV shelf skeleton
         Column(
             modifier = Modifier
+                .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .padding(horizontal = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 40.dp, vertical = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Box(Modifier.width(170.dp).height(18.dp).clip(RoundedCornerShape(5.dp)).background(shimmerColor))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.width(320.dp).height(32.dp).clip(RoundedCornerShape(8.dp)).background(shimmerColor))
+                Box(Modifier.width(240.dp).height(15.dp).clip(RoundedCornerShape(4.dp)).background(shimmerColor))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                repeat(6) {
+                repeat(4) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .aspectRatio(2f / 3f)
-                            .clip(SkeletonCardShape)
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(14.dp))
                             .background(shimmerColor)
                     )
                 }

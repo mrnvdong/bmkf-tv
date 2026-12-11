@@ -21,14 +21,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -37,12 +38,14 @@ import com.bmkf.tv.data.model.HomeSection
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.repository.MovieRepository
+import com.bmkf.tv.ui.components.AppleTvHeroOverlay
 import com.bmkf.tv.ui.components.ContinueWatchingCard
 import com.bmkf.tv.ui.components.ErrorRetryState
+import com.bmkf.tv.ui.components.FullBleedAppleBackdrop
 import com.bmkf.tv.ui.components.HomeSkeletonLoading
-import com.bmkf.tv.ui.components.NetflixHomeBillboard
-import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.WideFeatureCard
+import com.bmkf.tv.ui.components.onLeftOpenMenu
+import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
@@ -52,15 +55,15 @@ import kotlinx.coroutines.delay
 @Composable
 fun HomeScreen(
     repository: MovieRepository,
-    leftRailFocusRequester: FocusRequester,
+    sidebarOpen: Boolean = false,
     contentFocusRequester: FocusRequester,
+    onRequestOpenMenu: () -> Unit,
     onOpenDetail: (MovieItem) -> Unit,
     onQuickPlay: (MovieItem) -> Unit
 ) {
     val rawHistory by repository.storage.history.collectAsState()
     val settings by repository.storage.settings.collectAsState()
 
-    // Keep Continue Watching focused on real VOD movies/series (never stale live sport channels with 0 duration)
     val vodHistory = remember(rawHistory) {
         rawHistory.filter { it.movie.source != SourceId.SPORT_TV || it.durationMs > 0L }
     }
@@ -73,6 +76,10 @@ fun HomeScreen(
 
     val listState = rememberLazyListState()
     var initialFocused by remember { mutableStateOf(false) }
+
+    val isScrolledDown by remember {
+        derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 56 }
+    }
 
     LaunchedEffect(
         reloadKey,
@@ -128,119 +135,138 @@ fun HomeScreen(
         }
 
         else -> {
-            val defaultMovie = remember(vodHistory, sections) {
-                vodHistory.firstOrNull()?.movie
-                    ?: sections.firstOrNull { it.source != SourceId.SPORT_TV }?.movies?.firstOrNull()
-                    ?: sections.firstOrNull()?.movies?.firstOrNull()
+            val hasContinueRow = vodHistory.isNotEmpty()
+            val primaryRowMovies = remember(hasContinueRow, vodHistory, sections) {
+                if (hasContinueRow) vodHistory.take(8).map { it.movie }
+                else sections.firstOrNull { it.source != SourceId.SPORT_TV }?.movies?.take(8).orEmpty()
             }
+            val lowerSections = remember(hasContinueRow, sections) {
+                if (hasContinueRow) sections else sections.drop(1)
+            }
+
+            val defaultHero = primaryRowMovies.firstOrNull()
+                ?: sections.firstOrNull { it.source != SourceId.SPORT_TV }?.movies?.firstOrNull()
+                ?: sections.firstOrNull()?.movies?.firstOrNull()
 
             var hoveredMovie by remember { mutableStateOf<MovieItem?>(null) }
-            var hoveredContext by remember { mutableStateOf("") }
-            var hoveredHint by remember { mutableStateOf("Nhấn OK để xem chi tiết") }
+            var activeDotIdx by remember { mutableIntStateOf(0) }
+            var heroMovie by remember(defaultHero) { mutableStateOf(defaultHero) }
 
-            var billboardMovie by remember(defaultMovie) { mutableStateOf(defaultMovie) }
-            var billboardContext by remember(vodHistory, sections) {
-                mutableStateOf(
-                    if (vodHistory.isNotEmpty()) "Tiếp tục xem"
-                    else sections.firstOrNull()?.title.orEmpty()
-                )
-            }
-            var billboardHint by remember(vodHistory) {
-                mutableStateOf(
-                    if (vodHistory.isNotEmpty()) "Nhấn OK để tiếp tục phát ngay"
-                    else "Nhấn OK để xem chi tiết"
-                )
-            }
-
-            // Lightweight 160ms debounce so rapid D-pad tapping stays silky 60fps
-            LaunchedEffect(hoveredMovie, hoveredContext, hoveredHint) {
+            // Smooth 140ms debounce for full-screen 16:9 backdrop updates during rapid D-pad taps
+            LaunchedEffect(hoveredMovie) {
                 val target = hoveredMovie ?: return@LaunchedEffect
-                delay(160L)
-                billboardMovie = target
-                billboardContext = hoveredContext
-                billboardHint = hoveredHint
+                delay(140L)
+                heroMovie = target
             }
 
-            // Land initial focus directly onto Row 1 Card 1 (pure Netflix TV launch ergonomics!)
-            LaunchedEffect(sections.isNotEmpty(), vodHistory.isNotEmpty()) {
-                if ((sections.isNotEmpty() || vodHistory.isNotEmpty()) && !initialFocused) {
+            // Land initial focus directly on Card #1 of the Apple TV bottom floating 16:9 shelf
+            LaunchedEffect(primaryRowMovies.isNotEmpty()) {
+                if (primaryRowMovies.isNotEmpty() && !initialFocused) {
                     initialFocused = true
                     delay(80L)
                     runCatching { contentFocusRequester.requestFocus() }
                 }
             }
 
-            val verticalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 4.dp)
-            val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 28.dp)
+            val gentleVertSpec = rememberGentleBringIntoViewSpec(topMargin = 20.dp, bottomMargin = 28.dp)
+            val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 40.dp)
 
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(CinemaBackground)
             ) {
-                // 1. Fixed Exact-16:9 Netflix Cinema Billboard (NEVER scrolls, NEVER cuts heads!)
-                val displayMovie = billboardMovie ?: defaultMovie
-                if (displayMovie != null) {
-                    NetflixHomeBillboard(
-                        movie = displayMovie,
-                        shelfContextLabel = billboardContext,
-                        actionHint = billboardHint
+                // Layer 0: 100% FULL-SCREEN EDGE-TO-EDGE 16:9 APPLE TV CINEMA BACKDROP!
+                val displayHero = heroMovie ?: defaultHero
+                if (displayHero != null) {
+                    FullBleedAppleBackdrop(
+                        imageUrl = displayHero.backdropUrl.ifBlank { displayHero.posterUrl },
+                        contentDescription = displayHero.title,
+                        darkenForContent = isScrolledDown
                     )
                 }
 
-                // 2. Deterministic Netflix Scrolling Rows (ONLY cards are focusable — zero stray buttons!)
-                CompositionLocalProvider(LocalBringIntoViewSpec provides verticalSpec) {
+                // Layer 1: Scrolling Apple TV Cinema Content
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gentleVertSpec) {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentPadding = PaddingValues(top = 4.dp, bottom = 44.dp),
-                        verticalArrangement = Arrangement.spacedBy(38.dp)
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 44.dp),
+                        verticalArrangement = Arrangement.spacedBy(26.dp)
                     ) {
-                        // Row 0: Continue Watching (if VOD history exists)
-                        if (vodHistory.isNotEmpty()) {
-                            item(key = "home_continue_watching", contentType = "cw_row") {
-                                Column {
-                                    Text(
-                                        text = "Tiếp tục xem",
-                                        color = CinemaTextPrimary,
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 28.dp)
-                                    )
-                                    Spacer(Modifier.height(8.dp))
+                        // ITEM 0: Full 540dp tvOS 18 Hero Stage + Floating Bottom 16:9 Apple TV Row!
+                        item(key = "apple_tv_stage", contentType = "stage") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(532.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth()
+                                        .padding(bottom = 14.dp)
+                                ) {
+                                    // Editorial title + metadata + centered translucent dot-pill indicator
+                                    // Smoothly hides when Floating Sidebar opens OR user scrolls into lower shelves!
+                                    if (displayHero != null) {
+                                        AppleTvHeroOverlay(
+                                            movie = displayHero,
+                                            totalDots = primaryRowMovies.size,
+                                            activeDotIndex = activeDotIdx,
+                                            textVisible = !sidebarOpen && !isScrolledDown
+                                        )
+                                    }
+
+                                    Spacer(Modifier.height(6.dp))
+
+                                    // Floating 16:9 pure Apple TV shelf (4 full cards + 5th peeking on right!)
                                     CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
                                         LazyRow(
-                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                            contentPadding = PaddingValues(horizontal = 40.dp, vertical = 6.dp)
                                         ) {
-                                            itemsIndexed(
-                                                items = vodHistory.take(12),
-                                                key = { _, e -> "cw_${e.movie.uniqueKey}" },
-                                                contentType = { _, _ -> "cw_card" }
-                                            ) { idx, entry ->
-                                                val cardMod = Modifier
-                                                    .let { if (idx == 0) it.focusRequester(contentFocusRequester) else it }
-                                                    .let { if (idx == 0) it.focusProperties { left = leftRailFocusRequester } else it }
-                                                val remMin = if (entry.durationMs > 0L) {
-                                                    ((entry.durationMs - entry.positionMs).coerceAtLeast(0L) / 60_000L)
-                                                } else 0L
-                                                val hint = if (remMin > 0L) {
-                                                    "Nhấn OK để tiếp tục xem • Còn ${remMin} phút"
-                                                } else {
-                                                    "Nhấn OK để tiếp tục phát ngay"
+                                            if (hasContinueRow) {
+                                                itemsIndexed(
+                                                    items = vodHistory.take(12),
+                                                    key = { _, e -> "stage_cw_${e.movie.uniqueKey}" },
+                                                    contentType = { _, _ -> "apple_cw" }
+                                                ) { idx, entry ->
+                                                    val cardMod = Modifier
+                                                        .let { if (idx == 0) it.focusRequester(contentFocusRequester) else it }
+                                                        .let { if (idx == 0) it.onLeftOpenMenu(onRequestOpenMenu) else it }
+                                                    ContinueWatchingCard(
+                                                        entry = entry,
+                                                        cardWidth = 208.dp,
+                                                        modifier = cardMod,
+                                                        onFocused = {
+                                                            hoveredMovie = entry.movie
+                                                            activeDotIdx = idx % primaryRowMovies.size.coerceAtLeast(1)
+                                                        },
+                                                        onClick = { onQuickPlay(entry.movie) }
+                                                    )
                                                 }
-                                                ContinueWatchingCard(
-                                                    entry = entry,
-                                                    modifier = cardMod,
-                                                    onFocused = {
-                                                        hoveredMovie = entry.movie
-                                                        hoveredContext = "Tiếp tục xem • ${entry.episodeName}"
-                                                        hoveredHint = hint
-                                                    },
-                                                    onClick = { onQuickPlay(entry.movie) }
-                                                )
+                                            } else {
+                                                val firstSec = sections.firstOrNull()
+                                                itemsIndexed(
+                                                    items = firstSec?.movies.orEmpty(),
+                                                    key = { _, m -> "stage_m_${m.uniqueKey}" },
+                                                    contentType = { _, _ -> "apple_wide" }
+                                                ) { idx, movie ->
+                                                    val cardMod = Modifier
+                                                        .let { if (idx == 0) it.focusRequester(contentFocusRequester) else it }
+                                                        .let { if (idx == 0) it.onLeftOpenMenu(onRequestOpenMenu) else it }
+                                                    WideFeatureCard(
+                                                        movie = movie,
+                                                        cardWidth = 208.dp,
+                                                        modifier = cardMod,
+                                                        onFocused = {
+                                                            hoveredMovie = movie
+                                                            activeDotIdx = idx % primaryRowMovies.size.coerceAtLeast(1)
+                                                        },
+                                                        onClick = { onOpenDetail(movie) }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -248,73 +274,43 @@ fun HomeScreen(
                             }
                         }
 
-                        // Rows 1..N: Curated Content-First Movie Shelves (Sport TV strictly last!)
+                        // LOWER SHELVES: Clean Apple TV 16:9 Cinema Rows (Sport TV strictly at bottom!)
                         itemsIndexed(
-                            items = sections,
+                            items = lowerSections,
                             key = { _, sec -> sec.id },
-                            contentType = { _, sec -> if (sec.source == SourceId.SPORT_TV) "sport_row" else "poster_row" }
-                        ) { secIdx, section ->
-                            val isFirstFocusRow = vodHistory.isEmpty() && secIdx == 0
-                            Column {
+                            contentType = { _, _ -> "apple_shelf" }
+                        ) { _, section ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                            ) {
                                 Text(
                                     text = section.title,
                                     color = CinemaTextPrimary,
-                                    fontSize = 17.sp,
+                                    fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 28.dp)
+                                    modifier = Modifier.padding(horizontal = 40.dp)
                                 )
-                                Spacer(Modifier.height(8.dp))
+                                Spacer(Modifier.height(10.dp))
                                 CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
-                                    if (section.source == SourceId.SPORT_TV) {
-                                        LazyRow(
-                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 6.dp)
-                                        ) {
-                                            itemsIndexed(
-                                                items = section.movies,
-                                                key = { _, m -> "${section.id}_${m.uniqueKey}" },
-                                                contentType = { _, _ -> "sport_card" }
-                                            ) { idx, match ->
-                                                val cardMod = Modifier
-                                                    .let { if (isFirstFocusRow && idx == 0) it.focusRequester(contentFocusRequester) else it }
-                                                    .let { if (idx == 0) it.focusProperties { left = leftRailFocusRequester } else it }
-                                                WideFeatureCard(
-                                                    movie = match,
-                                                    modifier = cardMod,
-                                                    onFocused = {
-                                                        hoveredMovie = match
-                                                        hoveredContext = section.title
-                                                        hoveredHint = "Nhấn OK để xem trực tiếp"
-                                                    },
-                                                    onClick = { onOpenDetail(match) }
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        LazyRow(
-                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 6.dp)
-                                        ) {
-                                            itemsIndexed(
-                                                items = section.movies,
-                                                key = { _, m -> "${section.id}_${m.uniqueKey}" },
-                                                contentType = { _, _ -> "poster_card" }
-                                            ) { idx, movie ->
-                                                val cardMod = Modifier
-                                                    .let { if (isFirstFocusRow && idx == 0) it.focusRequester(contentFocusRequester) else it }
-                                                    .let { if (idx == 0) it.focusProperties { left = leftRailFocusRequester } else it }
-                                                PosterMovieCard(
-                                                    movie = movie,
-                                                    cardWidth = 122.dp,
-                                                    modifier = cardMod,
-                                                    onFocused = {
-                                                        hoveredMovie = movie
-                                                        hoveredContext = section.title
-                                                        hoveredHint = "Nhấn OK để xem chi tiết"
-                                                    },
-                                                    onClick = { onOpenDetail(movie) }
-                                                )
-                                            }
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                        contentPadding = PaddingValues(horizontal = 40.dp, vertical = 6.dp)
+                                    ) {
+                                        itemsIndexed(
+                                            items = section.movies,
+                                            key = { _, m -> "${section.id}_${m.uniqueKey}" },
+                                            contentType = { _, _ -> "apple_wide" }
+                                        ) { idx, movie ->
+                                            val cardMod = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier
+                                            WideFeatureCard(
+                                                movie = movie,
+                                                cardWidth = 208.dp,
+                                                modifier = cardMod,
+                                                onFocused = { hoveredMovie = movie },
+                                                onClick = { onOpenDetail(movie) }
+                                            )
                                         }
                                     }
                                 }

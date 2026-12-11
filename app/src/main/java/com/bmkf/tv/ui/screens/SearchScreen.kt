@@ -49,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -68,6 +67,7 @@ import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
 import com.bmkf.tv.ui.components.WideFeatureCard
+import com.bmkf.tv.ui.components.onLeftOpenMenu
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaBackground
@@ -91,8 +91,8 @@ private val SearchTriggerShape = RoundedCornerShape(10.dp)
 fun SearchScreen(
     repository: MovieRepository,
     initialQuery: String = "",
-    leftRailFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
+    onRequestOpenMenu: () -> Unit,
     onOpenDetail: (MovieItem) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -157,21 +157,21 @@ fun SearchScreen(
         }
     }
 
-    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 28.dp)
+    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 40.dp)
     val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 16.dp, bottomMargin = 24.dp)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaBackground)
-            .padding(top = 22.dp)
+            .padding(top = 24.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 28.dp)
+                .padding(horizontal = 40.dp)
         ) {
             if (isEditingQuery) {
                 OutlinedTextField(
@@ -202,7 +202,7 @@ fun SearchScreen(
                     modifier = Modifier
                         .weight(1f)
                         .focusRequester(contentFocusRequester)
-                        .focusProperties { left = leftRailFocusRequester },
+                        .onLeftOpenMenu(onRequestOpenMenu),
                     onClick = { isEditingQuery = true }
                 )
             }
@@ -237,14 +237,14 @@ fun SearchScreen(
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 28.dp),
+                contentPadding = PaddingValues(horizontal = 40.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 itemsIndexed(QUICK_SEARCH_TAGS) { idx, tag ->
                     TvFilterChip(
                         label = tag,
                         selected = query.equals(tag, ignoreCase = true),
-                        modifier = if (idx == 0) Modifier.focusProperties { left = leftRailFocusRequester } else Modifier,
+                        modifier = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
                         onClick = {
                             query = tag
                             executeSearch(tag)
@@ -265,7 +265,7 @@ fun SearchScreen(
                         color = CinemaTextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 28.dp)
+                        modifier = Modifier.padding(horizontal = 40.dp)
                     )
                     Spacer(Modifier.height(10.dp))
                     CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
@@ -273,7 +273,7 @@ fun SearchScreen(
                             columns = GridCells.Fixed(SEARCH_GRID_COLUMNS),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
-                            contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 4.dp, bottom = 36.dp),
+                            contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 4.dp, bottom = 36.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             itemsIndexed(
@@ -282,9 +282,9 @@ fun SearchScreen(
                             ) { idx, movie ->
                                 PosterMovieCard(
                                     movie = movie,
-                                    cardWidth = 128.dp,
+                                    cardWidth = 134.dp,
                                     modifier = if (idx % SEARCH_GRID_COLUMNS == 0) {
-                                        Modifier.focusProperties { left = leftRailFocusRequester }
+                                        Modifier.onLeftOpenMenu(onRequestOpenMenu)
                                     } else Modifier,
                                     onClick = { onOpenDetail(movie) }
                                 )
@@ -308,7 +308,7 @@ fun SearchScreen(
                         columns = GridCells.Fixed(SEARCH_GRID_COLUMNS),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
-                        contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 6.dp, bottom = 36.dp),
+                        contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 6.dp, bottom = 36.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         itemsIndexed(
@@ -318,9 +318,9 @@ fun SearchScreen(
                         ) { idx, movie ->
                             PosterMovieCard(
                                 movie = movie,
-                                cardWidth = 128.dp,
+                                cardWidth = 134.dp,
                                 modifier = if (idx % SEARCH_GRID_COLUMNS == 0) {
-                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                    Modifier.onLeftOpenMenu(onRequestOpenMenu)
                                 } else Modifier,
                                 onClick = { onOpenDetail(movie) }
                             )
@@ -343,7 +343,7 @@ fun SearchScreen(
                                         itemsIndexed(sportResults, key = { _, s -> "ss_${s.uniqueKey}" }) { idx, match ->
                                             WideFeatureCard(
                                                 movie = match,
-                                                modifier = if (idx == 0) Modifier.focusProperties { left = leftRailFocusRequester } else Modifier,
+                                                modifier = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
                                                 onClick = { onOpenDetail(match) }
                                             )
                                         }

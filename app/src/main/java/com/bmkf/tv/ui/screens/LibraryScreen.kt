@@ -28,7 +28,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -42,19 +41,20 @@ import com.bmkf.tv.ui.components.EmptyState
 import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.onLeftOpenMenu
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 
-private const val CW_COLUMNS = 3
+private const val CW_COLUMNS = 4
 private const val FAV_COLUMNS = 6
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     storage: LocalStorage,
-    leftRailFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
+    onRequestOpenMenu: () -> Unit,
     onOpenDetail: (MovieItem) -> Unit,
     onQuickPlay: (MovieItem) -> Unit = onOpenDetail
 ) {
@@ -70,7 +70,7 @@ fun LibraryScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaBackground)
-            .padding(top = 22.dp, start = 28.dp, end = 28.dp)
+            .padding(top = 24.dp, start = 40.dp, end = 40.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -108,7 +108,7 @@ fun LibraryScreen(
                 selected = activeTab == 0,
                 modifier = Modifier
                     .focusRequester(contentFocusRequester)
-                    .focusProperties { left = leftRailFocusRequester },
+                    .onLeftOpenMenu(onRequestOpenMenu),
                 onClick = { activeTab = 0 }
             )
             TvFilterChip(
@@ -138,9 +138,9 @@ fun LibraryScreen(
                         itemsIndexed(history, key = { _, e -> "hist_${e.movie.uniqueKey}" }) { idx, entry ->
                             ContinueWatchingCard(
                                 entry = entry,
-                                cardWidth = 272.dp,
+                                cardWidth = 208.dp,
                                 modifier = if (idx % CW_COLUMNS == 0) {
-                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                    Modifier.onLeftOpenMenu(onRequestOpenMenu)
                                 } else Modifier,
                                 onClick = { onQuickPlay(entry.movie) }
                             )
@@ -166,9 +166,9 @@ fun LibraryScreen(
                         itemsIndexed(favorites, key = { _, m -> "fav_${m.uniqueKey}" }) { idx, movie ->
                             PosterMovieCard(
                                 movie = movie,
-                                cardWidth = 128.dp,
+                                cardWidth = 134.dp,
                                 modifier = if (idx % FAV_COLUMNS == 0) {
-                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                    Modifier.onLeftOpenMenu(onRequestOpenMenu)
                                 } else Modifier,
                                 onClick = { onOpenDetail(movie) }
                             )

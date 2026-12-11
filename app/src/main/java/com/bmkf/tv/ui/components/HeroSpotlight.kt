@@ -1,17 +1,21 @@
 package com.bmkf.tv.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -20,12 +24,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -33,39 +38,40 @@ import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaGold
-import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
 
-// Feathered left & bottom vignettes melting the exact 16:9 cinema frame into pure obsidian black
-private val StageLeftFeather = Brush.horizontalGradient(
-    0.0f to CinemaBackground,
-    0.18f to CinemaBackground.copy(alpha = 0.86f),
-    0.42f to CinemaBackground.copy(alpha = 0.30f),
+// True tvOS 18 Apple TV bottom-weighted cinema vignette:
+// Top 50% stays 100% pure, luminous full-screen artwork; bottom 50% melts gracefully into dark obsidian!
+private val AppleHeroBottomScrim = Brush.verticalGradient(
+    0.00f to Color.Transparent,
+    0.42f to Color.Transparent,
+    0.66f to Color(0x8808090C),
+    0.84f to Color(0xDC08090C),
+    1.00f to CinemaBackground
+)
+
+private val AppleHeroLeftSoftScrim = Brush.horizontalGradient(
+    0.00f to Color(0xA808090C),
+    0.40f to Color(0x5A08090C),
     0.66f to Color.Transparent
 )
 
-private val StageBottomFeather = Brush.verticalGradient(
-    0.0f to Color.Transparent,
-    0.62f to Color.Transparent,
-    0.86f to CinemaBackground.copy(alpha = 0.72f),
-    1.0f to CinemaBackground
-)
+private val DotCapsuleShape = RoundedCornerShape(50)
 
 /**
- * Zero-crop 16:9 right-anchored Netflix TV cinema backdrop stage.
+ * True tvOS 18 Full-Screen Edge-to-Edge 16:9 Cinema Backdrop (`960 x 540 dp = exact 16:9`).
  *
- * Why this NEVER cuts off actors' heads or movie art:
- * - Container uses exact 16:9 (`aspectRatio(16f / 9f)`), matching real 16:9 backdrops with 0% crop!
- * - Uses `Alignment.TopCenter` so even slightly taller stills preserve faces & eyes cleanly.
- * - Automatically detects portrait-only source images (`intrinsicHeight > intrinsicWidth * 1.05`)
- *   and switches to `ContentScale.Fit` (aligned right) so portrait posters are NEVER zoomed 300%!
+ * Because the entire TV viewport IS 16:9, full-screen 16:9 backdrops render 1:1 with ZERO cropping!
+ * If a provider supplies a portrait/tall image (`w/h < 1.35`), automatically displays an ambient
+ * dimmed full-screen layer behind a crisp right-aligned uncropped `ContentScale.Fit` frame so
+ * heads and faces are NEVER sliced!
  */
 @Composable
-fun CinemaStageBackdrop(
+fun FullBleedAppleBackdrop(
     imageUrl: String,
     contentDescription: String,
-    stageHeight: Dp,
+    darkenForContent: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var isPortraitImage by remember(imageUrl) { mutableStateOf(false) }
@@ -73,113 +79,119 @@ fun CinemaStageBackdrop(
 
     Box(
         modifier = modifier
-            .fillMaxWidth()
-            .height(stageHeight)
+            .fillMaxSize()
             .background(CinemaBackground)
     ) {
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .fillMaxHeight()
-                .aspectRatio(16f / 9f)
-                .background(CinemaBackground)
-        ) {
-            if (imageUrl.isNotBlank()) {
+        if (imageUrl.isNotBlank()) {
+            if (isPortraitImage) {
+                // Soft ambient backdrop + crisp uncropped portrait frame on the right
+                AsyncImage(
+                    model = request,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.Center,
+                    alpha = 0.24f,
+                    modifier = Modifier.fillMaxSize()
+                )
                 AsyncImage(
                     model = request,
                     contentDescription = contentDescription,
-                    contentScale = if (isPortraitImage) ContentScale.Fit else ContentScale.Crop,
-                    alignment = if (isPortraitImage) Alignment.CenterEnd else Alignment.TopCenter,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.TopEnd,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(end = 36.dp)
+                )
+            } else {
+                AsyncImage(
+                    model = request,
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopCenter,
                     onSuccess = { state ->
                         val d = state.result.drawable
                         val w = d.intrinsicWidth
                         val h = d.intrinsicHeight
                         if (w > 0 && h > 0) {
-                            // Switch to Fit for portrait or tall 4:3 posters so heads are NEVER clipped off top edge!
-                            isPortraitImage = (w.toFloat() / h.toFloat()) < 1.50f
+                            isPortraitImage = (w.toFloat() / h.toFloat()) < 1.35f
                         }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
             }
+        }
 
-            // Seamless left & bottom fade into theater black (keeps right/top image 100% pure & vibrant)
+        // Gentle lower-left reading cushion + deep tvOS bottom fade
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AppleHeroLeftSoftScrim)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AppleHeroBottomScrim)
+        )
+
+        val dimAlpha by animateFloatAsState(
+            targetValue = if (darkenForContent) 0.86f else 0f,
+            animationSpec = tween(durationMillis = 220),
+            label = "appleBackdropDim"
+        )
+        if (dimAlpha > 0.01f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(StageLeftFeather)
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(StageBottomFeather)
+                    .background(CinemaBackground.copy(alpha = dimAlpha))
             )
         }
     }
 }
 
 /**
- * True Netflix TV fixed upper Billboard Stage:
- * Updates effortlessly as the user browses any row below — zero competing focus buttons,
- * zero cropped faces, zero pill-box clutter, pure cinema typography on obsidian black.
+ * True tvOS 18 Apple TV Hero Editorial Overlay + Centered Translucent Dot-Pill Indicator.
+ * Sits gracefully in the middle-left above the bottom floating 16:9 card shelf (exact Apple TV layout!).
  */
 @Composable
-fun NetflixHomeBillboard(
+fun AppleTvHeroOverlay(
     movie: MovieItem,
-    shelfContextLabel: String,
-    actionHint: String,
+    totalDots: Int,
+    activeDotIndex: Int,
+    textVisible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    val backdropUrl = movie.backdropUrl.ifBlank { movie.posterUrl }
     val cleanTitle = remember(movie.title) { prettifyCardTitle(movie.title) }
+    val overlayAlpha by animateFloatAsState(
+        targetValue = if (textVisible) 1f else 0f,
+        animationSpec = tween(durationMillis = 150),
+        label = "appleHeroTextAlpha"
+    )
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(276.dp)
-            .background(CinemaBackground)
+            .padding(horizontal = 40.dp)
+            .alpha(overlayAlpha)
     ) {
-        // 1. Exact 16:9 right-anchored backdrop (491 x 276 dp = 16:9 exact — ZERO cropping!)
-        CinemaStageBackdrop(
-            imageUrl = backdropUrl,
-            contentDescription = cleanTitle,
-            stageHeight = 276.dp
-        )
-
-        // 2. Pure unobstructed editorial info column on left theater black
+        // Editorial Title & Concise Metadata (capped at 45% width so line 2 stays clear of centered dot-pill!)
         Column(
-            verticalArrangement = Arrangement.Center,
             modifier = Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxWidth(0.52f)
-                .fillMaxHeight()
-                .padding(start = 28.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)
+                .align(Alignment.BottomStart)
+                .fillMaxWidth(0.45f)
+                .padding(bottom = 28.dp)
         ) {
-            if (shelfContextLabel.isNotBlank()) {
-                Text(
-                    text = shelfContextLabel,
-                    color = CinemaTextMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(6.dp))
-            }
-
             Text(
                 text = cleanTitle,
                 color = Color.White,
-                fontSize = 27.sp,
+                fontSize = 31.sp,
                 fontWeight = FontWeight.ExtraBold,
-                lineHeight = 32.sp,
+                lineHeight = 36.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
-            // Clean Netflix-style typographic metadata line (NO pill-box soup!)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -192,18 +204,19 @@ fun NetflixHomeBillboard(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                val metaText = remember(movie) {
+                val meta = remember(movie) {
                     listOfNotNull(
                         movie.year.takeIf { it.isNotBlank() },
                         movie.quality.takeIf { it.isNotBlank() && movie.source != SourceId.SPORT_TV },
-                        movie.episodeCurrent.takeIf { it.isNotBlank() && it != movie.title },
+                        movie.episodeCurrent.takeIf { it.isNotBlank() && it != movie.title }
+                            ?.replace(Regex("""Hoàn\s+Tất""", RegexOption.IGNORE_CASE), "Hoàn tất"),
                         movie.lang.takeIf { it.isNotBlank() }
-                    ).take(3).joinToString("   •   ")
+                    ).take(3).joinToString("  •  ")
                 }
-                if (metaText.isNotBlank()) {
+                if (meta.isNotBlank()) {
                     Text(
-                        text = if (movie.rating.isNotBlank()) "•   $metaText" else metaText,
-                        color = CinemaTextPrimary.copy(alpha = 0.85f),
+                        text = if (movie.rating.isNotBlank()) "•  $meta" else meta,
+                        color = CinemaTextPrimary.copy(alpha = 0.88f),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -220,26 +233,42 @@ fun NetflixHomeBillboard(
                 }
             }
             if (blurb.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = blurb,
-                    color = CinemaTextSecondary,
+                    color = CinemaTextSecondary.copy(alpha = 0.90f),
                     fontSize = 13.sp,
-                    lineHeight = 18.5.sp,
+                    lineHeight = 18.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+        }
 
-            if (actionHint.isNotBlank()) {
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = actionHint,
-                    color = CinemaTextMuted,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1
-                )
+        // Apple TV centered translucent dot-pill indicator right above the bottom shelf!
+        if (totalDots > 1) {
+            val dotCount = totalDots.coerceAtMost(8)
+            val safeIdx = activeDotIndex.coerceIn(0, dotCount - 1)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp)
+                    .clip(DotCapsuleShape)
+                    .background(Color(0x8814151A))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            ) {
+                for (i in 0 until dotCount) {
+                    val active = i == safeIdx
+                    Box(
+                        modifier = Modifier
+                            .height(5.dp)
+                            .width(if (active) 16.dp else 5.dp)
+                            .clip(CircleShape)
+                            .background(if (active) Color.White else Color.White.copy(alpha = 0.34f))
+                    )
+                }
             }
         }
     }

@@ -1,31 +1,27 @@
 # HANDOFF — BMKF TV (Android TV)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-11` — **Phiên bản:** `v3.1.0` (`versionCode = 15`), `schemaVersion = 9`.
-- **Trạng thái build, test & cài đặt TV:** 100% JUnit unit tests PASS + `0` cảnh báo `unslop-anything` (`detect.js`), biên dịch trên **Google Colab Pro** (`GDrive:ColabCache/android-cache.tar.zst`, đã dọn sạch file tạm & tắt VM). R8 Minified Release APK (`3.71 MB`, ký khớp `~/.android/debug.keystore`) đã cài sẵn tại `/Users/dongnv/Downloads/BMKF-TV.apk` và chạy trực tiếp trên **VINATV 4K** (`192.168.1.31:5555`), kiểm định thực tế **SHIP / 100% PASS** mọi màn hình, `0` crash.
+- **Ngày cập nhật:** `2026-12-11` — **Phiên bản:** `v3.2.0` (`versionCode = 16`), `schemaVersion = 9`.
+- **Trạng thái build, test & cài đặt TV:** 100% JUnit unit tests PASS + `0` cảnh báo `unslop-anything` (`detect.js`), biên dịch trên **Google Colab Pro** (`GDrive:ColabCache/android-cache.tar.zst`, đã dọn sạch file tạm & tắt VM). R8 Minified Release APK (`3.71 MB`, ký khớp `~/.android/debug.keystore`) đã lưu tại `/Users/dongnv/Downloads/BMKF-TV.apk` và cài sẵn trên **VINATV 4K** (`192.168.1.31:5555`), kiểm định đối chiếu trực tiếp với ảnh mẫu **Apple TV (tvOS 18)** đạt **SHIP — 100% PASS** mọi màn hình, `0` crash.
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
-## 2. Đã hoàn thành (Thiết kế lại luồng Netflix TV + Apple TV+ v3.1.0)
-- **Điều hướng Left Icon Rail chuẩn Netflix TV (`AppNavigation.kt`, `TvFocusSpec.kt`):**
-  - Bỏ thanh pill trên cùng (từng cắt ngang mặt ảnh Hero và gây cụt phím khi unmount); thay bằng **Left Icon Rail luôn mount (`56dp` thu gọn → `220dp` nền đen đặc `#08090C` + lớp dim 68% toàn màn hình khi bung)** — đứng ở bất kỳ hàng nào bấm `Trái` hoặc `Back` là mở menu tức thì, không xô lệch bố cục.
-  - Thứ tự điều hướng theo nội dung: **Tìm kiếm → Trang chủ → Phim lẻ → Phim bộ → Thư viện** — gạch phân cách — **Sport TV** (đẩy xuống cuối) → **Cài đặt**.
-  - Dùng `LocalBringIntoViewSpec` (`rememberNetflixBringIntoViewSpec` / `rememberGentleBringIntoViewSpec`) neo cuộn dọc/ngang mượt chuẩn Netflix TV; tối ưu focus `100ms` bỏ `shadowElevation` nặng giúp điều khiển remote mượt trên box RAM 2 GB.
-- **Sân khấu Cinema `16:9` không cắt đầu/mặt (`HeroSpotlight.kt`, `HomeScreen.kt`, `DetailScreen.kt`):**
-  - `CinemaStageBackdrop` dùng khung đúng tỉ lệ `16:9` neo góc phải trên (`Alignment.TopCenter`, tự chuyển `ContentScale.Fit` khi nguồn trả ảnh dọc/4:3 `< 1.50`), phai mượt sang nền đen rạp `#08090C` bên trái — **0% cắt đầu/mặt**, bỏ hộp poster đè nền và bỏ kiểu xếp 5–6 khung pill thừa.
-  - Trang chủ giữ cố định Billboard `16:9` phía trên (cập nhật mượt theo thẻ đang chọn bên dưới, debounce `160ms`), focus rơi thẳng vào thẻ đầu tiên hàng đầu (bỏ nút `"Xem thêm ›"` & `< >` gây nhảy zic-zắc).
-  - Màn hình Chi tiết đưa **Danh sách tập** lên ngay sau nút *Phát ngay*, khử sạch ký hiệu scraper `(NC)/(KK)/(VS)/ShowBox` khỏi hàng *Âm thanh & Chất lượng* (`Phụ đề #1`, `Thuyết minh 1080p`, `Quốc tế 4K`).
-- **Hợp nhất kho phim & Đẩy Sport TV xuống đáy (`MovieRepository.kt`, `BrowseCategoryScreen.kt`, `SearchScreen.kt`, `MovieCard.kt`, `SportTvScreen.kt`, `LibraryScreen.kt`, `SettingsScreen.kt`):**
-  - `buildCuratedHome()` gộp & khử trùng lặp thành 5 kệ phim sạch theo nội dung (*Thịnh hành hôm nay*, *Mới cập nhật*, *Phim bộ đáng xem*, *Phim lẻ chọn lọc*, *Chiếu rạp Quốc tế 4K*) và đẩy *Thể thao trực tiếp* xuống **hàng cuối cùng** (không bao giờ chiếm Hero).
-  - Bỏ màn hình `SourcesScreen` 3 tầng chọn nguồn rườm rà; thay bằng `BrowseCategoryScreen` cho **Phim lẻ** và **Phim bộ** (`getUnifiedBrowse()` hợp nhất đa nguồn tự động với **1 hàng lọc thể loại duy nhất**, lưới 6 cột sạch).
-  - `SearchScreen` dùng thanh trigger không mở bàn phím ảo trước (hết bẫy phím `Trái`), hiện sẵn phim thịnh hành khi chưa gõ và gộp kết quả bằng `searchUnified()`.
-  - `PosterMovieCard` thêm viền đệm tối `2.5dp` trong khung focus trắng (nổi rõ trên poster trắng), chuẩn hóa nhãn tập (`6 → Tập 6`), ẩn nhãn `Full / Hoàn tất 1/1` thừa trên Phim lẻ và hiện thẻ chữ fallback khi ảnh lỗi.
+## 2. Đã hoàn thành (Chuẩn kiến trúc Apple TV tvOS 18 — v3.2.0)
+- **Full-Bleed 100% 16:9 Cinema Hero & Detail (`HeroSpotlight.kt`, `HomeScreen.kt`, `DetailScreen.kt`):**
+  - Ảnh nền phim tràn kín toàn bộ màn hình `1920×1080` (`16:9` thực, `Alignment.TopCenter`, tự chuyển `Fit` + nền ambient nếu nguồn chỉ có ảnh dọc `< 1.35`) — **0% cắt đầu/mặt**, không còn cột đen cố định ăn mép trái hay hộp poster đè nền.
+  - Phủ chuyển sắc tối mượt nửa dưới kiểu tvOS 18; cụm tiêu đề + mô tả ngắn (rộng `45%` không đè cụm chấm tròn giữa) tự mờ đi (`alpha = 0`) khi bung sidebar hoặc cuộn xuống kệ dưới; nền tự hạ sáng `86%` obsidian khi cuộn xuống để toàn bộ phụ đề các kệ phim sắc nét tuyệt đối.
+  - Màn hình Chi tiết tràn viền 100%, đưa **Danh sách tập** lên ngay sau nút *Phát ngay*, khử sạch ký hiệu scraper `(NC)/(KK)/(VS)/ShowBox` thành `Phụ đề #1`, `Thuyết minh 1080p`, `Quốc tế 4K`.
+- **Floating Rounded Frosted-Glass Sidebar chuẩn tvOS 18 (`AppNavigation.kt`, `TvFocusSpec.kt`):**
+  - Ẩn hoàn toàn (`0dp`) khi duyệt phim để TV tràn điện ảnh 4 cạnh; bấm `Trái` ở cột đầu tiên bất kỳ (`onLeftOpenMenu`) hoặc bấm `Back` sẽ trượt thẻ kính mờ bo tròn `24dp` lơ lửng (`97%` nền obsidian mịn, header `BMKF TV + đồng hồ`, pill focus trắng tinh, **Sport TV** đẩy xuống nhóm dưới ngay trên *Cài đặt*); bấm `Phải` (`onRightCloseMenu`) đóng mượt ngay về nội dung.
+- **Thẻ Apple TV 16:9 & Lưới Phim lẻ/Phim bộ tức thì (`MovieCard.kt`, `MovieRepository.kt`, `BrowseCategoryScreen.kt`, `SearchScreen.kt`, `SportTvScreen.kt`, `LibraryScreen.kt`, `SettingsScreen.kt`):**
+  - `AppleTvWideCard` (`208dp`, `16:9`, 4 thẻ + thẻ thứ 5 ló mép phải) giữ **100% ảnh thuần sạch** (chỉ thanh tiến độ trắng mảnh kiểu `CODA` cho *Tiếp tục xem*), 2 dòng Tiêu đề & Phụ đề gọn gàng nằm hẳn **bên dưới ảnh**; `PosterMovieCard` (lưới 6 cột) cũng sạch tuyệt đối bên trong ảnh kèm viền đệm tối `2.5dp` trong khung trắng focus và thẻ chữ fallback khi ảnh lỗi.
+  - `streamUnifiedBrowse()` trả ngay cache Home tức thì (`0ms`) rồi đổ dần từng nguồn nhanh nhất (timeout `3.8s`/nguồn) giúp **Phim lẻ** & **Phim bộ** bung lưới đầy đủ dưới `2.5s` thay vì treo chờ nguồn chậm; **Sport TV** tô đỏ Apple Red cho huy hiệu `HOT`/LIVE và nằm ở cuối Trang chủ & cuối Sidebar; **Tìm kiếm** dùng nút trigger không bung bàn phím ảo trước (hết bẫy phím `Trái`).
 - **Trình phát Netflix (`TvPlayerActivity.kt`, `SeekAccelerator.kt`):**
-  - Giữ toàn bộ nâng cấp từ v3.0.0: tua nhanh thích ứng `±10s/±30s/±60s`, thanh quick-scrub tối giản + nút chấm trắng + đếm ngược `-MM:SS`, HUD/Drawer kính mờ, tự ẩn nút VOD thừa khi xem `● LIVE`, không lưu kênh live tạm vào *Tiếp tục xem*.
+  - Tua nhanh thích ứng `±10s/±30s/±60s`, thanh quick-scrub tối giản đáy màn hình + chấm tua trắng + đếm ngược `-MM:SS`, HUD/Drawer kính mờ, tự ẩn nút VOD thừa trên luồng `● LIVE`.
 
 ## 3. Quyết định đã chốt & Không làm ngược lại
-- **Build nặng BẮT BUỘC chạy trên Google Colab Pro:** Không chạy `./gradlew` trên MacBook Air 8 GB RAM; truyền tạm `~/.android/debug.keystore` để ký khớp key nâng cấp giữ dữ liệu TV, sau đó xóa sạch file tạm (`local.properties`, keystore, `rclone.conf`) và `colab stop`.
+- **Build nặng BẮT BUỘC chạy trên Google Colab Pro:** Không chạy `./gradlew` trên MacBook Air 8 GB RAM; truyền tạm `~/.android/debug.keystore` để ký khớp key nâng cấp giữ dữ liệu TV, rồi xóa sạch file tạm và `colab stop`.
 - **Không đổi tên enum `SourceId.K20` hay khóa JSON `k20ManifestUrl`:** Giữ tương thích 100% `favorites_v1`, `history_v1`, `settings_v1`.
-- **Không đặt `OutlinedTextField` làm điểm focus mặc định trên Android TV:** Luôn dùng nút trigger để tránh Gboard TV nuốt phím điều hướng `Trái/Phải`.
+- **Dùng `onLeftOpenMenu` / `onRightCloseMenu` (`onPreviewKeyEvent`)** cho Floating Sidebar và nút trigger cho `SearchScreen` để remote Android TV không bao giờ bị cụt focus hay bị Gboard TV nuốt phím.
 - **Không đọc/ghi/commit `local.properties` hay `.apk`**, luôn kiểm tra `nc -z -G 2 192.168.1.31 5555` trước khi `adb connect`.
 
 ## 4. Lệnh cài nhanh lên TV

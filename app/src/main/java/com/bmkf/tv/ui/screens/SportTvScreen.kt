@@ -44,7 +44,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -68,6 +67,7 @@ import com.bmkf.tv.ui.components.ErrorRetryState
 import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.onLeftOpenMenu
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberThumbRequest
@@ -101,8 +101,8 @@ private fun cleanSportTabLabel(raw: String): String {
 @Composable
 fun SportTvScreen(
     repository: MovieRepository,
-    leftRailFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
+    onRequestOpenMenu: () -> Unit,
     onPlayLive: (PlayerLaunchPayload) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -212,19 +212,19 @@ fun SportTvScreen(
 
     val activeTab = tabs.firstOrNull { it.id == selectedTabId }
     val genres = activeTab?.genres.orEmpty()
-    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 28.dp)
+    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 40.dp)
     val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 16.dp, bottomMargin = 24.dp)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaBackground)
-            .padding(top = 22.dp)
+            .padding(top = 24.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 28.dp),
+                .padding(horizontal = 40.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -232,7 +232,7 @@ fun SportTvScreen(
                 Text(
                     text = "Sport TV Trực tiếp",
                     color = Color.White,
-                    fontSize = 24.sp,
+                    fontSize = 26.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
                 Text(
@@ -247,7 +247,7 @@ fun SportTvScreen(
                 primary = false,
                 modifier = Modifier
                     .let { if (tabs.isEmpty()) it.focusRequester(contentFocusRequester) else it }
-                    .focusProperties { left = leftRailFocusRequester },
+                    .onLeftOpenMenu(onRequestOpenMenu),
                 onClick = { refreshTick++ }
             )
         }
@@ -258,13 +258,13 @@ fun SportTvScreen(
             CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    contentPadding = PaddingValues(horizontal = 40.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     itemsIndexed(tabs, key = { _, t -> t.id }) { idx, tab ->
                         val chipMod = Modifier
                             .let { if (idx == 0) it.focusRequester(contentFocusRequester) else it }
-                            .let { if (idx == 0) it.focusProperties { left = leftRailFocusRequester } else it }
+                            .let { if (idx == 0) it.onLeftOpenMenu(onRequestOpenMenu) else it }
                         TvFilterChip(
                             label = cleanSportTabLabel(tab.title),
                             selected = tab.id == selectedTabId,
@@ -286,14 +286,14 @@ fun SportTvScreen(
             CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    contentPadding = PaddingValues(horizontal = 40.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     item(key = "sport_genre_all") {
                         TvFilterChip(
                             label = "Tất cả môn",
                             selected = selectedGenre == null,
-                            modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                             onClick = { selectedGenre = null }
                         )
                     }
@@ -326,7 +326,7 @@ fun SportTvScreen(
                         columns = GridCells.Fixed(SPORT_COLUMNS),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp, start = 28.dp, end = 28.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp, start = 40.dp, end = 40.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         itemsIndexed(
@@ -337,7 +337,7 @@ fun SportTvScreen(
                             SportMatchCard(
                                 match = match,
                                 modifier = if (index % SPORT_COLUMNS == 0) {
-                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                    Modifier.onLeftOpenMenu(onRequestOpenMenu)
                                 } else Modifier,
                                 onClick = { launchMatchDirectly(index) }
                             )
@@ -424,8 +424,9 @@ private fun SportMatchCard(
             }
         result.take(3).joinToString(" • ")
     }
+    val isHot = cleanBadge.equals("HOT", ignoreCase = true)
     val badgeBg = when {
-        isLive -> CinemaAccent
+        isLive || isHot -> CinemaAccent
         match.quality == "24/7 TV" -> CinemaLiveGreen.copy(alpha = 0.85f)
         else -> CinemaBackground.copy(alpha = 0.84f)
     }

@@ -32,7 +32,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +46,7 @@ import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.onLeftOpenMenu
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaBackground
@@ -84,19 +84,13 @@ private val SERIES_FILTERS = listOf(
 
 private const val GRID_COLUMNS = 6
 
-/**
- * Effortless Netflix-style unified Movies / Series screen:
- * - Zero technical source-picking rows (merges & deduplicates all enabled movie sources automatically)
- * - ONE clean edge-bleeding genre row
- * - Crisp 6-column cinema poster grid with deterministic Left-Rail escape on every first column!
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BrowseCategoryScreen(
     mediaType: MediaType,
     repository: MovieRepository,
-    leftRailFocusRequester: FocusRequester,
     contentFocusRequester: FocusRequester,
+    onRequestOpenMenu: () -> Unit,
     onOpenDetail: (MovieItem) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -117,19 +111,24 @@ fun BrowseCategoryScreen(
         isLoading = true
         errorMessage = null
         currentPage = 1
-        val result = runCatching {
-            repository.getUnifiedBrowse(mediaType, selectedFilter, page = 1)
-        }
-        result.onSuccess { paged ->
-            movies = paged.items
-            hasMore = paged.hasMore
-            isLoading = false
+        var gotAny = false
+        runCatching {
+            repository.streamUnifiedBrowse(mediaType, selectedFilter, page = 1).collect { paged ->
+                if (paged.items.isNotEmpty()) {
+                    movies = paged.items
+                    hasMore = paged.hasMore
+                    isLoading = false
+                    gotAny = true
+                }
+            }
         }.onFailure { err ->
-            movies = emptyList()
-            hasMore = false
-            isLoading = false
-            errorMessage = "Không tải được danh sách phim: ${err.message.orEmpty()}"
+            if (!gotAny) {
+                movies = emptyList()
+                hasMore = false
+                errorMessage = "Không tải được danh sách phim: ${err.message.orEmpty()}"
+            }
         }
+        isLoading = false
     }
 
     fun loadNextPage() {
@@ -150,36 +149,35 @@ fun BrowseCategoryScreen(
         }
     }
 
-    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 28.dp)
+    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 40.dp)
     val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 16.dp, bottomMargin = 24.dp)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaBackground)
-            .padding(top = 22.dp)
+            .padding(top = 24.dp)
     ) {
         Text(
             text = if (mediaType == MediaType.SERIES) "Phim bộ" else "Phim lẻ",
             color = Color.White,
-            fontSize = 24.sp,
+            fontSize = 26.sp,
             fontWeight = FontWeight.ExtraBold,
-            modifier = Modifier.padding(horizontal = 28.dp)
+            modifier = Modifier.padding(horizontal = 40.dp)
         )
 
         Spacer(Modifier.height(12.dp))
 
-        // ONE clean edge-bleeding genre row — zero scraper-source noise!
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 28.dp),
+                contentPadding = PaddingValues(horizontal = 40.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 itemsIndexed(filters, key = { _, f -> f.slug ?: "all" }) { idx, f ->
                     val chipMod = Modifier
                         .let { if (idx == 0) it.focusRequester(contentFocusRequester) else it }
-                        .let { if (idx == 0) it.focusProperties { left = leftRailFocusRequester } else it }
+                        .let { if (idx == 0) it.onLeftOpenMenu(onRequestOpenMenu) else it }
                     TvFilterChip(
                         label = f.label,
                         selected = selectedFilter == f.slug,
@@ -208,7 +206,7 @@ fun BrowseCategoryScreen(
                         columns = GridCells.Fixed(GRID_COLUMNS),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
-                        contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 6.dp, bottom = 36.dp),
+                        contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 6.dp, bottom = 36.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         itemsIndexed(
@@ -217,13 +215,11 @@ fun BrowseCategoryScreen(
                             contentType = { _, _ -> "browse_poster" }
                         ) { idx, movie ->
                             val leftMod = if (idx % GRID_COLUMNS == 0) {
-                                Modifier.focusProperties { left = leftRailFocusRequester }
-                            } else {
-                                Modifier
-                            }
+                                Modifier.onLeftOpenMenu(onRequestOpenMenu)
+                            } else Modifier
                             PosterMovieCard(
                                 movie = movie,
-                                cardWidth = 128.dp,
+                                cardWidth = 134.dp,
                                 modifier = leftMod,
                                 onClick = { onOpenDetail(movie) }
                             )
@@ -238,7 +234,10 @@ fun BrowseCategoryScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (isLoadingMore) {
-                                        CircularProgressIndicator(color = Color.White)
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            trackColor = Color.White.copy(alpha = 0.16f)
+                                        )
                                     } else {
                                         TvActionButton(
                                             label = "Xem thêm phim",

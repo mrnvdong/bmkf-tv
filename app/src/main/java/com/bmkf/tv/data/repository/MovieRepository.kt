@@ -165,15 +165,31 @@ class MovieRepository(
     }
 
     /**
-     * Unified Netflix-style category browsing: merges & deduplicates movies across enabled movie
-     * sources so users browse by content/genre instead of juggling 6 technical scraper sources.
+     * Progressive Netflix/Apple TV category streaming:
+     * - Emits matching cached Home movies INSTANTLY (0ms) when browsing "Tất cả" on page 1
+     * - Streams merged results progressively as soon as the fastest provider responds (~0.4s)
+     *   instead of blocking 7 seconds on `awaitAll` waiting for the slowest server!
      */
-    suspend fun getUnifiedBrowse(
+    fun streamUnifiedBrowse(
         mediaType: MediaType,
         filterSlug: String? = null,
         page: Int = 1
-    ): PagedMovies = coroutineScope {
+    ): Flow<PagedMovies> = channelFlow {
         val enabled = storage.settings.value.enabledSources
+
+        // Instant seed from cached Home when viewing page 1 "Tất cả"
+        if (page == 1 && filterSlug == null) {
+            val seeded = getCachedHomeIfValid()
+                .orEmpty()
+                .filter { it.source != SourceId.SPORT_TV }
+                .flatMap { it.movies }
+                .filter { it.mediaType == mediaType }
+                .let { list -> interleaveMoviesDeduplicated(listOf(list), maxTotal = 24) }
+            if (seeded.size >= 6) {
+                send(PagedMovies(items = seeded, page = 1, hasMore = true))
+            }
+        }
+
         val calls: List<Pair<SourceId, suspend () -> PagedMovies>> = when {
             filterSlug == "4k" -> buildList {
                 if (SourceId.SHOWBOX in enabled) {
@@ -198,8 +214,8 @@ class MovieRepository(
             else -> {
                 val cat = if (mediaType == MediaType.SERIES) "phim-bo" else "phim-le"
                 buildList {
-                    if (SourceId.COBEPHIM in enabled) add(SourceId.COBEPHIM to { getCatalog(SourceId.COBEPHIM, cat, page, genre = filterSlug) })
                     if (SourceId.KKPHIM in enabled) add(SourceId.KKPHIM to { getCatalog(SourceId.KKPHIM, cat, page, genre = filterSlug) })
+                    if (SourceId.COBEPHIM in enabled) add(SourceId.COBEPHIM to { getCatalog(SourceId.COBEPHIM, cat, page, genre = filterSlug) })
                     if (SourceId.K20 in enabled) add(SourceId.K20 to { getCatalog(SourceId.K20, cat, page, genre = filterSlug) })
                     if (filterSlug == null) {
                         if (SourceId.VSMOV in enabled && mediaType == MediaType.MOVIE) {
@@ -213,15 +229,51 @@ class MovieRepository(
             }
         }
 
-        val fetched = calls.map { (_, loader) ->
-            async {
-                withTimeoutOrNull(7_000L) { runCatching { loader() }.getOrNull() }
-            }
-        }.awaitAll().filterNotNull()
+        val collected = LinkedHashMap<SourceId, PagedMovies>()
+        val lock = Any()
+        val orderedSources = calls.map { it.first }
 
-        val interleaved = interleaveMoviesDeduplicated(fetched.map { it.items }, maxTotal = 36)
-        val hasMore = fetched.any { it.hasMore }
-        PagedMovies(items = interleaved, page = page, hasMore = hasMore)
+        coroutineScope {
+            calls.forEach { (src, loader) ->
+                launch {
+                    val paged = withTimeoutOrNull(3_800L) {
+                        runCatching { loader() }.getOrNull()
+                    }
+                    if (paged != null && paged.items.isNotEmpty()) {
+                        val snapshot = synchronized(lock) {
+                            collected[src] = paged
+                            val lists = orderedSources.mapNotNull { collected[it]?.items }
+                            PagedMovies(
+                                items = interleaveMoviesDeduplicated(lists, maxTotal = 36),
+                                page = page,
+                                hasMore = collected.values.any { it.hasMore }
+                            )
+                        }
+                        send(snapshot)
+                    }
+                }
+            }
+        }
+
+        val finalPaged = synchronized(lock) {
+            val lists = orderedSources.mapNotNull { collected[it]?.items }
+            PagedMovies(
+                items = interleaveMoviesDeduplicated(lists, maxTotal = 36),
+                page = page,
+                hasMore = collected.values.any { it.hasMore }
+            )
+        }
+        send(finalPaged)
+    }
+
+    suspend fun getUnifiedBrowse(
+        mediaType: MediaType,
+        filterSlug: String? = null,
+        page: Int = 1
+    ): PagedMovies {
+        var latest = PagedMovies(emptyList(), page, false)
+        streamUnifiedBrowse(mediaType, filterSlug, page).collect { latest = it }
+        return latest
     }
 
     /**

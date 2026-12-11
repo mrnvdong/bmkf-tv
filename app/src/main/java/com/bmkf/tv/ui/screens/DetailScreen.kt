@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,8 +56,8 @@ import com.bmkf.tv.data.model.MovieDetail
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.repository.MovieRepository
-import com.bmkf.tv.ui.components.CinemaStageBackdrop
 import com.bmkf.tv.ui.components.ErrorRetryState
+import com.bmkf.tv.ui.components.FullBleedAppleBackdrop
 import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
@@ -71,7 +72,6 @@ import kotlinx.coroutines.delay
 
 private fun cleanUserFacingServerName(raw: String): String {
     var s = raw.trim()
-    // Strip internal scraper tags / upstream provider names so living-room users see clean audio/quality options
     s = s.replace(Regex("""^(?:KKPhim|VSMOV|NguonC|CoBePhim|KhoPhim)\s*(?:HLS)?\s*[•\-:]\s*""", RegexOption.IGNORE_CASE), "")
     s = s.replace(Regex("""\s*\((?:KK|VS|NC|OP|CB|KP|SB|Vietsub\s*KK)\)\s*""", RegexOption.IGNORE_CASE), " ")
     s = s.replace(Regex("""ShowBox\s+4K""", RegexOption.IGNORE_CASE), "Quốc tế 4K")
@@ -82,7 +82,7 @@ private fun cleanUserFacingServerName(raw: String): String {
 }
 
 private const val EPISODE_CHUNK_SIZE = 40
-private val EpisodeTileShape = RoundedCornerShape(8.dp)
+private val EpisodeTileShape = RoundedCornerShape(10.dp)
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -108,6 +108,9 @@ fun DetailScreen(
 
     val detailListState = rememberLazyListState()
     val watchFocusRequester = remember { FocusRequester() }
+    val isScrolledDown by remember {
+        derivedStateOf { detailListState.firstVisibleItemIndex > 0 || detailListState.firstVisibleItemScrollOffset > 90 }
+    }
 
     LaunchedEffect(movie.uniqueKey, reloadKey) {
         isLoading = true
@@ -142,7 +145,7 @@ fun DetailScreen(
     }
 
     val backdropUrl = (detail?.item?.backdropUrl ?: movie.backdropUrl).ifBlank { movie.posterUrl }
-    val gentleSpec = rememberGentleBringIntoViewSpec(topMargin = 20.dp, bottomMargin = 32.dp)
+    val gentleSpec = rememberGentleBringIntoViewSpec(topMargin = 24.dp, bottomMargin = 32.dp)
     val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 44.dp)
 
     Box(
@@ -150,11 +153,11 @@ fun DetailScreen(
             .fillMaxSize()
             .background(CinemaBackground)
     ) {
-        // Exact 16:9 right-anchored cinema backdrop (540 x 304 dp — ZERO cropped heads, ZERO poster box slap!)
-        CinemaStageBackdrop(
+        // 100% Full-Screen Edge-to-Edge 16:9 Apple TV Backdrop (ZERO cropped heads, ZERO poster box slap!)
+        FullBleedAppleBackdrop(
             imageUrl = backdropUrl,
             contentDescription = movie.title,
-            stageHeight = 304.dp
+            darkenForContent = isScrolledDown
         )
 
         when {
@@ -182,15 +185,14 @@ fun DetailScreen(
                     if (episodes.isEmpty()) emptyList() else episodes.subList(chunkStart, chunkEnd)
                 }
 
-                // Gentle BringIntoViewSpec NEVER pulls title off y=0 when Xem ngay receives initial focus!
                 CompositionLocalProvider(LocalBringIntoViewSpec provides gentleSpec) {
                     LazyColumn(
                         state = detailListState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 28.dp, bottom = 40.dp),
+                        contentPadding = PaddingValues(top = 128.dp, bottom = 44.dp),
                         verticalArrangement = Arrangement.spacedBy(22.dp)
                     ) {
-                        // 1. Clean Netflix/Apple TV Editorial Hero Block (sits cleanly on left theater black!)
+                        // 1. Clean Apple TV Editorial Hero Block floating cleanly over lower-left of full-bleed backdrop
                         item(key = "detail_hero") {
                             Column(
                                 modifier = Modifier
@@ -200,7 +202,7 @@ fun DetailScreen(
                                 if (d.genres.isNotEmpty()) {
                                     Text(
                                         text = d.genres.take(3).joinToString("  •  "),
-                                        color = CinemaTextMuted,
+                                        color = CinemaTextSecondary.copy(alpha = 0.78f),
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
@@ -212,9 +214,9 @@ fun DetailScreen(
                                 Text(
                                     text = d.item.title,
                                     color = Color.White,
-                                    fontSize = 31.sp,
+                                    fontSize = 33.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    lineHeight = 36.sp,
+                                    lineHeight = 38.sp,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -223,7 +225,7 @@ fun DetailScreen(
                                     Spacer(Modifier.height(4.dp))
                                     Text(
                                         text = d.item.originTitle,
-                                        color = CinemaTextMuted,
+                                        color = CinemaTextSecondary.copy(alpha = 0.72f),
                                         fontSize = 13.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -232,7 +234,6 @@ fun DetailScreen(
 
                                 Spacer(Modifier.height(10.dp))
 
-                                // Clean typographic metadata (NO 6-pill clutter!)
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -249,7 +250,8 @@ fun DetailScreen(
                                         listOfNotNull(
                                             d.item.year.takeIf { it.isNotBlank() },
                                             d.runtime.takeIf { it.isNotBlank() },
-                                            d.status.takeIf { it.isNotBlank() },
+                                            d.status.takeIf { it.isNotBlank() }
+                                                ?.replace(Regex("""Hoàn\s+Tất""", RegexOption.IGNORE_CASE), "Hoàn tất"),
                                             d.item.quality.takeIf { it.isNotBlank() },
                                             d.item.lang.takeIf { it.isNotBlank() }
                                         ).joinToString("  •  ")
@@ -257,7 +259,7 @@ fun DetailScreen(
                                     if (metaLine.isNotBlank()) {
                                         Text(
                                             text = if (d.item.rating.isNotBlank()) "•  $metaLine" else metaLine,
-                                            color = CinemaTextPrimary.copy(alpha = 0.85f),
+                                            color = CinemaTextPrimary.copy(alpha = 0.88f),
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
@@ -343,7 +345,7 @@ fun DetailScreen(
                             }
                         }
 
-                        // 2. Episodes FIRST (1 tap DOWN from Play — effortless Netflix flow!)
+                        // 2. Episodes FIRST
                         if (episodes.size > 1) {
                             if (totalChunks > 1) {
                                 item(key = "detail_ep_chunks") {
@@ -405,13 +407,13 @@ fun DetailScreen(
                             }
                         }
 
-                        // 3. Optional Audio / Quality Server Picker cleanly tucked below (only when >1 server!)
+                        // 3. Clean user-facing Audio / Quality selector (zero scraper tags!)
                         if (servers.size > 1) {
                             item(key = "detail_servers") {
                                 Column {
                                     Text(
                                         text = "Âm thanh & Chất lượng",
-                                        color = CinemaTextMuted,
+                                        color = CinemaTextSecondary.copy(alpha = 0.78f),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 44.dp)
@@ -478,8 +480,8 @@ private fun EpisodeTile(
 
     val bg = when {
         focused -> Color.White
-        watched -> Color.White.copy(alpha = 0.20f)
-        else -> Color.White.copy(alpha = 0.08f)
+        watched -> Color.White.copy(alpha = 0.22f)
+        else -> Color.White.copy(alpha = 0.10f)
     }
     val textColor = when {
         focused -> CinemaBackground
@@ -489,7 +491,7 @@ private fun EpisodeTile(
     val borderColor = when {
         focused -> Color.White
         watched -> Color.White.copy(alpha = 0.30f)
-        else -> Color.White.copy(alpha = 0.10f)
+        else -> Color.White.copy(alpha = 0.12f)
     }
 
     Box(
