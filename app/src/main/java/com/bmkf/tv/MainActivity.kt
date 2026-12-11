@@ -29,6 +29,7 @@ class MainActivity : AppCompatActivity() {
                 BmkfTvRoot(
                     app = app,
                     searchShortcutTick = searchShortcutTick,
+                    onExitApp = { finish() },
                     onLaunchPlayer = { payload ->
                         startActivity(TvPlayerActivity.createIntent(this, payload))
                     }

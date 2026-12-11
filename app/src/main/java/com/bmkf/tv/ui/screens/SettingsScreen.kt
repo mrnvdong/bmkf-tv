@@ -1,9 +1,13 @@
 package com.bmkf.tv.ui.screens
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,14 +17,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CleaningServices
-import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.ui.platform.LocalContext
-import coil.Coil
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -35,22 +40,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.Coil
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.VideoScaleMode
 import com.bmkf.tv.data.storage.LocalStorage
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
-import com.bmkf.tv.ui.theme.CinemaAccent
+import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGold
+import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaSurface
-import com.bmkf.tv.ui.theme.CinemaSurfaceElevated
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 
@@ -74,34 +81,129 @@ fun SettingsScreen(storage: LocalStorage) {
     var gaVangUrl by remember(settings.gaVangUrl) { mutableStateOf(settings.gaVangUrl) }
     var xoiCheUrl by remember(settings.xoiCheUrl) { mutableStateOf(settings.xoiCheUrl) }
     var colaTvUrl by remember(settings.colaTvUrl) { mutableStateOf(settings.colaTvUrl) }
+    var showAdvancedUrls by remember { mutableStateOf(false) }
     var savedBanner by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 24.dp, end = 28.dp, top = 20.dp),
-        contentPadding = PaddingValues(bottom = 42.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(horizontal = 42.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text(
-                text = "Cài đặt ứng dụng & Nguồn phim",
-                color = CinemaTextPrimary,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.ExtraBold
-            )
-            Text(
-                text = "Bật/tắt nguồn, tùy chỉnh URL API hoặc cấu hình trình phát TV",
-                color = CinemaTextMuted,
-                fontSize = 13.sp
-            )
+            Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text(
+                            text = "Cài đặt BMKF TV",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Trình phát phim, phụ đề, bảo vệ màu sắc và nguồn tích hợp",
+                            color = CinemaTextMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                    TvActionButton(
+                        label = "Xóa cache ảnh",
+                        icon = Icons.Rounded.CleaningServices,
+                        primary = false,
+                        onClick = {
+                            val loader = Coil.imageLoader(context)
+                            loader.memoryCache?.clear()
+                            loader.diskCache?.clear()
+                            savedBanner = "Đã giải phóng bộ nhớ đệm ảnh."
+                        }
+                    )
+                }
+                savedBanner?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, color = CinemaGold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
 
-        // Source Toggles
+        // Player & Playback Preferences (Most commonly used right at top — Apple TV ergonomics!)
         item {
-            SectionHeading("Nguồn phim đang hoạt động")
-            Spacer(Modifier.height(10.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                SectionHeading("Trình phát & Phụ đề")
+                Spacer(Modifier.height(1.dp))
+                SettingsToggleRow(
+                    title = "Tự động chuyển tập tiếp theo",
+                    subtitle = "Hiển thị thẻ đếm ngược 5 giây và tự phát tập kế tiếp khi hết phim",
+                    checked = settings.autoPlayNext,
+                    onToggle = { storage.updateSettings { it.copy(autoPlayNext = !it.autoPlayNext) } }
+                )
+                SettingsToggleRow(
+                    title = "Bật phụ đề Tiếng Việt mặc định",
+                    subtitle = "Tự tải phụ đề (.vtt/.srt) từ VSMOV, NguonC & ShowBox",
+                    checked = settings.subtitleEnabled,
+                    onToggle = { storage.updateSettings { it.copy(subtitleEnabled = !it.subtitleEnabled) } }
+                )
+                SettingsToggleRow(
+                    title = "Chống tím màu (Tự tránh Dolby Vision)",
+                    subtitle = "Bỏ qua luồng Dolby Vision Profile 5 trên TV không hỗ trợ DV",
+                    checked = settings.safeColorMode,
+                    onToggle = { storage.updateSettings { it.copy(safeColorMode = !it.safeColorMode) } }
+                )
+                SettingsToggleRow(
+                    title = "Tự chuyển server khi giật / đứng hình",
+                    subtitle = "Đo tốc độ song song và tự chuyển server mượt hơn nếu mạng nghẽn",
+                    checked = settings.autoSwitchOnLag,
+                    onToggle = { storage.updateSettings { it.copy(autoSwitchOnLag = !it.autoSwitchOnLag) } }
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 4.dp)
+                ) {
+                    Text("Cỡ chữ phụ đề:", color = CinemaTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    listOf(0.85f to "Nhỏ", 1.0f to "Chuẩn", 1.25f to "Lớn", 1.5f to "Rất lớn").forEach { (scale, label) ->
+                        TvFilterChip(
+                            label = label,
+                            selected = settings.subtitleTextScale == scale,
+                            onClick = { storage.updateSettings { it.copy(subtitleTextScale = scale) } }
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    Text("Tỉ lệ khung hình:", color = CinemaTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    VideoScaleMode.entries.forEach { mode ->
+                        TvFilterChip(
+                            label = mode.label,
+                            selected = settings.defaultScaleMode == mode,
+                            onClick = { storage.updateSettings { it.copy(defaultScaleMode = mode) } }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Active Movie & Sport Sources
+        item {
+            Column(
+                modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SectionHeading("Nguồn phim & Thể thao (${settings.enabledSources.size}/${SourceId.entries.size} đang bật)")
+                Spacer(Modifier.height(2.dp))
                 SourceId.entries.forEach { source ->
                     val enabled = source in settings.enabledSources
                     SettingsToggleRow(
@@ -121,156 +223,78 @@ fun SettingsScreen(storage: LocalStorage) {
             }
         }
 
-        // Player Preferences
+        // Collapsible Advanced API Endpoints (keeps Settings clean like Apple TV!)
         item {
-            SectionHeading("Trình phát & Phụ đề")
-            Spacer(Modifier.height(10.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SettingsToggleRow(
-                    title = "Tự động chuyển tập tiếp theo",
-                    subtitle = "Hiển thị đếm ngược 5 giây và phát tập kế tiếp khi hết phim",
-                    checked = settings.autoPlayNext,
-                    onToggle = {
-                        storage.updateSettings { it.copy(autoPlayNext = !it.autoPlayNext) }
-                    }
-                )
-                SettingsToggleRow(
-                    title = "Bật phụ đề mặc định",
-                    subtitle = "Tự động tải phụ đề Tiếng Việt (.vtt/.srt) từ VSMOV, NguonC & ShowBox",
-                    checked = settings.subtitleEnabled,
-                    onToggle = {
-                        storage.updateSettings { it.copy(subtitleEnabled = !it.subtitleEnabled) }
-                    }
-                )
-                SettingsToggleRow(
-                    title = "Chống tím màu (Tự tránh Dolby Vision)",
-                    subtitle = "Tự bỏ qua luồng Dolby Vision Profile 5 gây tím/xanh màu trên TV không hỗ trợ DV",
-                    checked = settings.safeColorMode,
-                    onToggle = {
-                        storage.updateSettings { it.copy(safeColorMode = !it.safeColorMode) }
-                    }
-                )
-                SettingsToggleRow(
-                    title = "Tự đổi server khi bị lag / đứng hình",
-                    subtitle = "Đo tốc độ song song và tự động chuyển server khác nếu Sport TV/phim bị giật liên tục",
-                    checked = settings.autoSwitchOnLag,
-                    onToggle = {
-                        storage.updateSettings { it.copy(autoSwitchOnLag = !it.autoSwitchOnLag) }
-                    }
-                )
-
+            Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(top = 4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Cỡ chữ phụ đề:", color = CinemaTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    listOf(0.85f to "Nhỏ", 1.0f to "Chuẩn", 1.25f to "Lớn", 1.5f to "Rất lớn").forEach { (scale, label) ->
-                        TvFilterChip(
-                            label = label,
-                            selected = settings.subtitleTextScale == scale,
-                            onClick = { storage.updateSettings { it.copy(subtitleTextScale = scale) } }
-                        )
-                    }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(top = 6.dp)
-                ) {
-                    Text("Tỉ lệ màn hình:", color = CinemaTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    VideoScaleMode.entries.forEach { mode ->
-                        TvFilterChip(
-                            label = mode.label,
-                            selected = settings.defaultScaleMode == mode,
-                            onClick = { storage.updateSettings { it.copy(defaultScaleMode = mode) } }
-                        )
-                    }
-                }
-            }
-        }
-
-        // Editable Endpoint URLs
-        item {
-            SectionHeading("Địa chỉ API / Manifest (Có thể đổi nếu domain thay đổi)")
-            Spacer(Modifier.height(10.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                EndpointTextField("KKPhim Base URL", kkUrl) { kkUrl = it }
-                EndpointTextField("VSMOV API URL", vsUrl) { vsUrl = it }
-                EndpointTextField("CoBePhim API URL", cbApiUrl) { cbApiUrl = it }
-                EndpointTextField("CoBePhim Web URL", cbWebUrl) { cbWebUrl = it }
-                EndpointTextField("NguonC API URL (hoặc Custom Stremio manifest.json)", k20Url) { k20Url = it }
-                EndpointTextField("ShowBox Stremio Manifest URL", showBoxUrl) { showBoxUrl = it }
-                EndpointTextField("KhoPhim Publisher API URL", khoPhimApiUrl) { khoPhimApiUrl = it }
-                EndpointTextField("KhoPhim API Key (pk_live_... — để trống dùng bản Web)", khoPhimApiKey) { khoPhimApiKey = it }
-                EndpointTextField("KhoPhim Web URL", khoPhimWebUrl) { khoPhimWebUrl = it }
-                EndpointTextField("Sport TV URL (Nuvio collections.json)", sportTvUrl) { sportTvUrl = it }
-                EndpointTextField("Sport TV URL (HighFly manifest.json)", highFlyUrl) { highFlyUrl = it }
-                EndpointTextField("Sport TV URL (Xôi Lạc TV)", xoiLacUrl) { xoiLacUrl = it }
-                EndpointTextField("Sport TV URL (Gà Vàng TV)", gaVangUrl) { gaVangUrl = it }
-                EndpointTextField("Sport TV URL (Xôi Chè TV)", xoiCheUrl) { xoiCheUrl = it }
-                EndpointTextField("Sport TV URL (Cola TV)", colaTvUrl) { colaTvUrl = it }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TvActionButton(
-                    label = "Lưu cấu hình",
-                    icon = Icons.Default.Save,
-                    primary = true,
-                    onClick = {
-                        storage.updateSettings {
-                            it.copy(
-                                kkPhimBaseUrl = kkUrl.trim().ifBlank { it.kkPhimBaseUrl },
-                                vsMovBaseUrl = vsUrl.trim().ifBlank { it.vsMovBaseUrl },
-                                coBeApiBaseUrl = cbApiUrl.trim().ifBlank { it.coBeApiBaseUrl },
-                                coBeWebBaseUrl = cbWebUrl.trim().ifBlank { it.coBeWebBaseUrl },
-                                k20ManifestUrl = k20Url.trim().ifBlank { it.k20ManifestUrl },
-                                showBoxManifestUrl = showBoxUrl.trim().ifBlank { it.showBoxManifestUrl },
-                                khoPhimApiBaseUrl = khoPhimApiUrl.trim().ifBlank { it.khoPhimApiBaseUrl },
-                                khoPhimApiKey = khoPhimApiKey.trim(),
-                                khoPhimWebBaseUrl = khoPhimWebUrl.trim().ifBlank { it.khoPhimWebBaseUrl },
-                                sportTvUrl = sportTvUrl.trim().ifBlank { it.sportTvUrl },
-                                highFlySportUrl = highFlyUrl.trim().ifBlank { it.highFlySportUrl },
-                                xoiLacUrl = xoiLacUrl.trim().ifBlank { it.xoiLacUrl },
-                                gaVangUrl = gaVangUrl.trim().ifBlank { it.gaVangUrl },
-                                xoiCheUrl = xoiCheUrl.trim().ifBlank { it.xoiCheUrl },
-                                colaTvUrl = colaTvUrl.trim().ifBlank { it.colaTvUrl }
-                            )
+                    TvActionButton(
+                        label = if (showAdvancedUrls) "Ẩn cấu hình URL nâng cao" else "Cấu hình URL API nâng cao",
+                        icon = if (showAdvancedUrls) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        primary = false,
+                        onClick = { showAdvancedUrls = !showAdvancedUrls }
+                    )
+                    TvActionButton(
+                        label = "Khôi phục mặc định",
+                        icon = Icons.Rounded.RestartAlt,
+                        primary = false,
+                        onClick = {
+                            storage.resetSettings()
+                            savedBanner = "Đã khôi phục cấu hình mặc định."
                         }
-                        savedBanner = "Đã lưu cấu hình nguồn phim thành công!"
-                    }
-                )
-                TvActionButton(
-                    label = "Khôi phục mặc định",
-                    icon = Icons.Default.RestartAlt,
-                    primary = false,
-                    onClick = {
-                        storage.resetSettings()
-                        savedBanner = "Đã khôi phục cấu hình mặc định."
-                    }
-                )
-                TvActionButton(
-                    label = "Xóa cache ảnh",
-                    icon = Icons.Default.CleaningServices,
-                    primary = false,
-                    onClick = {
-                        val loader = Coil.imageLoader(context)
-                        loader.memoryCache?.clear()
-                        loader.diskCache?.clear()
-                        savedBanner = "Đã giải phóng bộ nhớ đệm ảnh."
-                    }
-                )
-            }
+                    )
+                }
 
-            savedBanner?.let { msg ->
-                Spacer(Modifier.height(10.dp))
-                Text(msg, color = CinemaGold, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (showAdvancedUrls) {
+                    Spacer(Modifier.height(14.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        EndpointTextField("KKPhim Base URL", kkUrl) { kkUrl = it }
+                        EndpointTextField("VSMOV API URL", vsUrl) { vsUrl = it }
+                        EndpointTextField("CoBePhim API URL", cbApiUrl) { cbApiUrl = it }
+                        EndpointTextField("CoBePhim Web URL", cbWebUrl) { cbWebUrl = it }
+                        EndpointTextField("NguonC API URL (hoặc Custom Stremio manifest.json)", k20Url) { k20Url = it }
+                        EndpointTextField("ShowBox Stremio Manifest URL", showBoxUrl) { showBoxUrl = it }
+                        EndpointTextField("KhoPhim Publisher API URL", khoPhimApiUrl) { khoPhimApiUrl = it }
+                        EndpointTextField("KhoPhim API Key (để trống dùng bản Web)", khoPhimApiKey) { khoPhimApiKey = it }
+                        EndpointTextField("KhoPhim Web URL", khoPhimWebUrl) { khoPhimWebUrl = it }
+                        EndpointTextField("Sport TV URL (Nuvio collections.json)", sportTvUrl) { sportTvUrl = it }
+                        EndpointTextField("Sport TV URL (HighFly manifest.json)", highFlyUrl) { highFlyUrl = it }
+                        EndpointTextField("Sport TV URL (Xôi Lạc TV)", xoiLacUrl) { xoiLacUrl = it }
+                        EndpointTextField("Sport TV URL (Gà Vàng TV)", gaVangUrl) { gaVangUrl = it }
+                        EndpointTextField("Sport TV URL (Xôi Chè TV)", xoiCheUrl) { xoiCheUrl = it }
+                        EndpointTextField("Sport TV URL (Cola TV)", colaTvUrl) { colaTvUrl = it }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    TvActionButton(
+                        label = "Lưu cấu hình URL",
+                        icon = Icons.Rounded.Save,
+                        primary = true,
+                        onClick = {
+                            storage.updateSettings {
+                                it.copy(
+                                    kkPhimBaseUrl = kkUrl.trim().ifBlank { it.kkPhimBaseUrl },
+                                    vsMovBaseUrl = vsUrl.trim().ifBlank { it.vsMovBaseUrl },
+                                    coBeApiBaseUrl = cbApiUrl.trim().ifBlank { it.coBeApiBaseUrl },
+                                    coBeWebBaseUrl = cbWebUrl.trim().ifBlank { it.coBeWebBaseUrl },
+                                    k20ManifestUrl = k20Url.trim().ifBlank { it.k20ManifestUrl },
+                                    showBoxManifestUrl = showBoxUrl.trim().ifBlank { it.showBoxManifestUrl },
+                                    khoPhimApiBaseUrl = khoPhimApiUrl.trim().ifBlank { it.khoPhimApiBaseUrl },
+                                    khoPhimApiKey = khoPhimApiKey.trim(),
+                                    khoPhimWebBaseUrl = khoPhimWebUrl.trim().ifBlank { it.khoPhimWebBaseUrl },
+                                    sportTvUrl = sportTvUrl.trim().ifBlank { it.sportTvUrl },
+                                    highFlySportUrl = highFlyUrl.trim().ifBlank { it.highFlySportUrl },
+                                    xoiLacUrl = xoiLacUrl.trim().ifBlank { it.xoiLacUrl },
+                                    gaVangUrl = gaVangUrl.trim().ifBlank { it.gaVangUrl },
+                                    xoiCheUrl = xoiCheUrl.trim().ifBlank { it.xoiCheUrl },
+                                    colaTvUrl = colaTvUrl.trim().ifBlank { it.colaTvUrl }
+                                )
+                            }
+                            savedBanner = "Đã lưu cấu hình nguồn phim thành công!"
+                        }
+                    )
+                }
             }
         }
     }
@@ -280,9 +304,10 @@ fun SettingsScreen(storage: LocalStorage) {
 private fun SectionHeading(text: String) {
     Text(
         text = text,
-        color = CinemaGold,
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Bold
+        color = Color.White.copy(alpha = 0.72f),
+        fontSize = 14.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 0.3.sp
     )
 }
 
@@ -294,23 +319,37 @@ private fun SettingsToggleRow(
     badge: (@Composable () -> Unit)? = null,
     onToggle: () -> Unit
 ) {
-    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.018f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
+        label = "settingRowScale"
+    )
+    val shape = RoundedCornerShape(12.dp)
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (focused) CinemaSurfaceElevated else CinemaSurface)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(shape)
+            .background(if (focused) Color.White else CinemaSurface)
             .border(
                 width = if (focused) 2.dp else 1.dp,
-                color = if (focused) Color.White else CinemaBorderSubtle,
-                shape = RoundedCornerShape(12.dp)
+                color = if (focused) Color.White else Color.White.copy(alpha = 0.08f),
+                shape = shape
             )
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onToggle)
-            .padding(horizontal = 18.dp, vertical = 14.dp)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onToggle
+            )
+            .padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(
@@ -318,17 +357,26 @@ private fun SettingsToggleRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 badge?.invoke()
-                Text(title, color = CinemaTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = title,
+                    color = if (focused) CinemaBackground else CinemaTextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
-            Spacer(Modifier.height(3.dp))
-            Text(subtitle, color = CinemaTextMuted, fontSize = 12.sp)
+            Text(
+                text = subtitle,
+                color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
+                fontSize = 11.sp
+            )
         }
         Switch(
             checked = checked,
             onCheckedChange = null,
+            modifier = Modifier.height(28.dp),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
-                checkedTrackColor = CinemaAccent,
+                checkedTrackColor = CinemaLiveGreen,
                 uncheckedThumbColor = CinemaTextMuted,
                 uncheckedTrackColor = CinemaBorderSubtle
             )
@@ -355,7 +403,7 @@ private fun EndpointTextField(
             unfocusedTextColor = CinemaTextPrimary,
             focusedBorderColor = Color.White,
             unfocusedBorderColor = CinemaBorderSubtle,
-            cursorColor = CinemaAccent
+            cursorColor = Color.White
         ),
         modifier = Modifier.fillMaxWidth()
     )

@@ -17,8 +17,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -45,7 +45,6 @@ import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
-import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaTextMuted
@@ -92,23 +91,8 @@ fun SearchScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 24.dp, end = 28.dp, top = 20.dp)
+            .padding(horizontal = 42.dp)
     ) {
-        Text(
-            text = "Tìm kiếm đa nguồn",
-            color = CinemaTextPrimary,
-            fontSize = 24.sp,
-            fontWeight = FontWeight.ExtraBold
-        )
-        Text(
-            text = "Tìm song song trên KKPhim, KhoPhim, VSMOV, CoBePhim, NguonC, ShowBox 4K & Sport TV",
-            color = CinemaTextMuted,
-            fontSize = 13.sp
-        )
-
-        Spacer(Modifier.height(14.dp))
-
-        // Search input + action buttons
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -117,9 +101,9 @@ fun SearchScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("Nhập tên phim (VD: Avengers, One Piece...)", color = CinemaTextMuted) },
+                placeholder = { Text("Tìm phim, diễn viên, trận bóng...", color = CinemaTextMuted) },
                 singleLine = true,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(50),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = CinemaSurface,
                     unfocusedContainerColor = CinemaSurface,
@@ -127,22 +111,22 @@ fun SearchScreen(
                     unfocusedTextColor = CinemaTextPrimary,
                     focusedBorderColor = Color.White,
                     unfocusedBorderColor = CinemaBorderSubtle,
-                    cursorColor = CinemaAccent
+                    cursorColor = Color.White
                 ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { executeSearch(query) }),
                 modifier = Modifier.weight(1f)
             )
             TvActionButton(
-                label = "Tìm phim",
-                icon = Icons.Default.Search,
+                label = "Tìm",
+                icon = Icons.Rounded.Search,
                 primary = true,
                 onClick = { executeSearch(query) }
             )
             if (query.isNotEmpty()) {
                 TvActionButton(
                     label = "Xóa",
-                    icon = Icons.Default.Clear,
+                    icon = Icons.Rounded.Clear,
                     primary = false,
                     onClick = {
                         query = ""
@@ -155,7 +139,6 @@ fun SearchScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        // Source filter chips
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item(key = "src_all") {
                 TvFilterChip(
@@ -171,7 +154,6 @@ fun SearchScreen(
                 TvFilterChip(
                     label = src.displayName,
                     selected = filterSource == src,
-                    accentColor = Color(src.accentHex),
                     onClick = {
                         filterSource = src
                         if (query.trim().length >= 2) executeSearch(query, src)
@@ -180,9 +162,8 @@ fun SearchScreen(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // Quick suggestions for effortless TV remote testing
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(QUICK_SEARCH_TAGS) { tag ->
                 TvFilterChip(
@@ -201,10 +182,10 @@ fun SearchScreen(
         val nonEmptyGroups = resultsBySource.entries.filter { it.value.isNotEmpty() }
 
         when {
-            isSearching -> LoadingState("Đang tìm \"$query\" trên các nguồn phim...")
+            isSearching -> LoadingState("Đang tìm \"$query\" trên tất cả nguồn...")
             !hasSearched -> EmptyState(
-                title = "Nhập từ khóa hoặc chọn gợi ý phía trên",
-                subtitle = "Nhấn OK vào ô tìm kiếm hoặc chọn 1 từ khóa nhanh bằng điều khiển TV."
+                title = "Khám phá phim & thể thao đa nguồn",
+                subtitle = "Nhập tên phim hoặc chọn gợi ý nhanh phía trên bằng điều khiển TV."
             )
             nonEmptyGroups.isEmpty() -> EmptyState(
                 title = "Không tìm thấy kết quả cho \"$query\"",

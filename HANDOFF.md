@@ -1,51 +1,39 @@
 # HANDOFF — BMKF TV (Android TV)
 
 ## 1. Trạng thái hiện tại
-- **Phiên bản:** `v2.2.0` (`versionCode = 13`), `schemaVersion = 9`.
-- **Trạng thái build, test & cài đặt TV:** `27/27` JUnit + Live E2E Smoke Tests PASS, R8 Minified Release APK (`app/build/outputs/apk/release/app-release.apk`, `3.7 MB`) đã cài đặt & chạy mượt trên **VINATV 4K** (`192.168.1.31:5555`, `0` lỗi `AndroidRuntime`).
-- **Môi trường máy Mac:** JDK 17 tại `/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`, Android SDK cục bộ tại `/Users/dongnv/.android-sdk` (API 34, Build-Tools 34.0.0/35.0.0, Platform-Tools).
-- **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (nhánh `main`).
+- **Ngày cập nhật:** `2026-12-11` — **Phiên bản:** `v3.0.0` (`versionCode = 14`), `schemaVersion = 9`.
+- **Trạng thái build, test & cài đặt TV:** Toàn bộ JUnit unit tests (gồm cả `SeekAcceleratorTest`) PASS 100% trên **Google Colab Pro** (cache `GDrive:ColabCache/android-cache.tar.zst`), biên dịch R8 Minified Release APK (`3.71 MB`, ký khớp `~/.android/debug.keystore` của Mac để nâng cấp giữ nguyên Lịch sử xem & Yêu thích). Đã cài thực tế lên **VINATV 4K** (`192.168.1.31:5555`, Android 9, `1920×1080 @ 320dpi`), kiểm định hình ảnh thực tế **9/9 màn hình PASS**, RAM ổn định ~66.6 MB Total PSS, `0` crash.
+- **Bản APK cài sẵn:** `/Users/dongnv/Downloads/BMKF-TV.apk` (và `app/build/outputs/apk/release/app-release.apk`, gitignored).
+- **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
-## 2. Đã hoàn thành (Đợt rà soát toàn diện v2.2.0)
-- **Sửa đứt gãy nguồn CoBePhim, diệt lỗi `StackOverflowError` & tự nâng cấp cài đặt cũ (`Models.kt`, `LocalStorage.kt`, `CoBePhimProvider.kt`):**
-  - Chuyển tên miền Web mặc định từ `cobephim.wiki` sang `https://cobephim.rest` và truyền đầy đủ `Origin`/`Referer` cho mọi request SSR.
-  - Thay thế regex đệ quy `((?:[^"\\]|\\.)*)` trong `decodeNextRsc` (gây `java.lang.StackOverflowError` trên trang RSC > 60 KB của Java/Android) bằng bộ quét ký tự tuyến tính `O(N)` không đệ quy, đồng thời đưa toàn bộ `Regex` của `CoBePhimProvider` vào `companion object`.
-  - Tự động migrate `schemaVersion` `8 -> 9` trong `LocalStorage` để các TV đã cài bản cũ tự động cập nhật `cobephim.wiki`/`cobephim.club` → `cobephim.rest` và `sc.k-20.xyz` → `phim.nguonc.com/api`.
-- **Nâng cấp `SourceId.K20` thành Dual-Engine `NguonC` + Tự ghép Direct HLS (`K20StremioProvider.kt`, `MovieRepository.kt`, `StreamResolver.kt`, `ShowBoxProvider.kt`):**
-  - Giữ nguyên mã enum `SourceId.K20` để tương thích 100% dữ liệu JSON Lịch sử & Yêu thích cũ trên TV, đổi hiển thị thành **NguonC (`NC`)** kết nối trực tiếp `https://phim.nguonc.com/api` (33.800+ phim, 5 danh mục, 18 thể loại, gộp song song 2 trang API = 20 phim/lượt).
-  - Khi mở chi tiết phim NguonC, tự dò song song (timeout `2.5s`) trên **KKPhim** & **VSMOV** để gắn ưu tiên server **Direct HLS** (phát ExoPlayer gốc không quảng cáo, có phụ đề `.vtt`) và tự bù `imdbId` để mở khóa thêm server **ShowBox 4K / 1080P**.
-  - Gỡ bỏ việc chèn 2 luồng proxy chết `sc.k-20.xyz/nguonc-hls.m3u8` vào trước embed `streamc.xyz` trong `StreamResolver` & `ShowBoxProvider` (tránh treo timeout 2 lần trước khi phát).
-  - Mở rộng regex phụ đề `VSMOV_SUBTITLES_REGEX` hỗ trợ mảng `subtitles: [...]` nhiều dòng.
-- **Sửa lỗi 0 luồng phát trên Gà Vàng TV (`GaVangClient.kt`):**
-  - Cập nhật theo kiến trúc mới `window.baRuntimeStreams` của `gavango.com`: tách `cfg` JSON, gọi `${cfg.api}/v2/match-streams` và bung đa CDN (`Alibaba` / `Tencent` sắp theo `weight` giảm dần, ưu tiên HLS `.m3u8` trước HTTP-FLV `.flv`), vẫn giữ bộ đọc SSR cũ làm fallback.
-- **Nâng cấp UX Android TV D-Pad & Nhớ tiến độ xuyên Server (`Models.kt`, `TvPlayerActivity.kt`, `WebViewPlayerActivity.kt`, `DetailScreen.kt`, `AppNavigation.kt`, `SourcesScreen.kt`, `SearchScreen.kt`):**
-  - Khớp tập thông minh xuyên server (`findMatchingEpisodeIndex` / `findMatchingIndexIn`, loại bỏ nhầm hậu tố `1080P`/`4K` thành số tập): đổi server ngay trong Player hoặc màn hình Chi tiết vẫn giữ nguyên đúng tập và đúng giây đang xem, tự đóng ngăn kéo và focus đúng server hiện hành.
-  - Cứng hóa `WebViewPlayerActivity` chặn popup `window.open` và tự bấm nút Play cho cả JWPlayer / ArtPlayer / Plyr / Video.js khi điều khiển bằng Remote TV.
-  - Tách riêng `SPORT_TV` khỏi lưới poster dọc 2:3 của `SourcesScreen`, cho phép bấm phát trực tiếp trận đấu Sport TV ngay từ kết quả Tìm kiếm & Thư viện, đồng bộ lại nhãn nguồn và dọn sạch typography sidebar theo chuẩn TV.
+## 2. Đã hoàn thành (Đại tu giao diện Apple TV + trải nghiệm Netflix v3.0.0)
+- **Hệ thiết kế Apple TV (tvOS) Obsidian & Điều hướng Pill nổi (`Theme.kt`, `AppNavigation.kt`, `CommonComponents.kt`, `themes.xml`):**
+  - Chuyển toàn bộ canvas sang obsidian thuần `#050608`, bề mặt kính mờ (`CinemaGlass`, `CinemaGlassStrong`, `CinemaGlassRim`) chạy mượt 60fps trên Android 9 không dùng `Modifier.blur()`.
+  - Gỡ bỏ thanh sidebar 204dp cố định; thay bằng thanh **Top Pill Navigation Bar** kính mờ nổi phía trên (tự ẩn mượt khi cuộn xuống kệ phim trên Trang chủ, hiện lại khi lên đầu/focus, kèm đồng hồ góc phải).
+  - Siết chặt chuẩn **1 tiêu điểm trắng thuần (`#FFFFFF`) duy nhất** + hoạt ảnh lò xo GPU (`animateFloatAsState` + `graphicsLayer`), loại bỏ sạch `.focusable()` trùng sau `.clickable()` trên toàn bộ ứng dụng.
+  - Chuẩn hóa luồng phím `Back` kiểu Apple TV/Netflix: Chi tiết → cuộn Trang chủ về đầu → về Trang chủ → nhấn Back 2 lần để thoát.
+- **Màn hình Trang chủ, Chi tiết & Màn hình phụ chuẩn rạp (`HeroSpotlight.kt`, `MovieCard.kt`, `HomeScreen.kt`, `DetailScreen.kt`, `SportTvScreen.kt`, `SourcesScreen.kt`, `LibraryScreen.kt`, `SettingsScreen.kt`, `ImageRequests.kt`):**
+  - Full-bleed **Hero Showcase** `358dp` chuyển cảnh `Crossfade` (360ms) đồng bộ trực tiếp theo thẻ đang di chuột (debounce 140ms), khóa tọa độ `(0, 0)` chống cơ chế TV 30%-pivot tự cuộn cắt đầu Hero & tiêu đề `DetailScreen`.
+  - Nhịp kệ phim Apple TV/Netflix: hàng **Tiếp tục xem** 16:9 phát tiếp 1 chạm (thanh tiến trình đỏ thống nhất, nút phát góc trên phải không đè chữ, tự bảo vệ/làm đẹp tiêu đề), kệ đầu **16:9 WideFeatureCard**, các kệ sau **2:3 PosterMovieCard** sạch đẹp, skeleton loading tràn mép, nạp ảnh Coil `RGB_565` crossfade mượt.
+  - Mọi hàng chip lọc (`Kho phim`, `Sport TV`, `Server phát` trong Chi tiết) đều tràn mép ngang (`contentPadding`) không bị cắt giữa chữ; thẻ Sport TV khử sạch emoji thô/lặp giờ đá và tách rõ logo CLB khỏi tiêu đề 2 dòng; **Cài đặt** gom nhóm 760dp gọn gàng vừa khít 1080p, gập gọn 15 URL nâng cao.
+- **Trình phát video chuẩn Netflix (`TvPlayerActivity.kt`, `SeekAccelerator.kt`, `SeekAcceleratorTest.kt`):**
+  - Tối ưu `DefaultLoadControl` VOD khởi chạy & tua mượt hơn (`10s / 35s / 1s / 2s`, `28 MB`), giữ nguyên `FrameLayout` + `SurfaceView` gốc + `VideoColorGuard` + `VideoAspectController` + `StreamSpeedTester`.
+  - Thêm bộ gia tốc tua **SeekAccelerator** (`±10s → ±30s → ±60s` khi bấm `←/→` liên tiếp) kèm thanh quick-scrub tối giản đáy màn hình, nút chấm tua trắng, đồng hồ thời gian còn lại (`-MM:SS / HH:MM:SS`), huy hiệu tua neo trên timeline không đè vòng xoay tải.
+  - HUD/Drawer kính mờ trượt mượt (`AnimatedVisibility`), thẻ **Tập tiếp theo** tự focus nút *Phát ngay*, tự lược bỏ nút VOD thừa trên luồng `● LIVE` và không lưu kênh live tạm vào hàng *Tiếp tục xem* VOD.
 
 ## 3. Quyết định đã chốt & Không làm ngược lại
-- **Không đổi tên enum `SourceId.K20` hay khóa JSON `k20ManifestUrl`:** Đổi tên enum sẽ làm hỏng toàn bộ dữ liệu `SharedPreferences` (`favorites_v1`, `history_v1`, `settings_v1`) đã lưu trên TV của người dùng.
-- **Không đọc/ghi/commit `local.properties`:** File này chứa URL manifest/API key cá nhân bơm vào `BuildConfig` lúc build và đã được `.gitignore`.
-- **Không gọi `adb connect` không timeout tới TV đang tắt:** Luôn kiểm tra nhanh cổng TCP (`nc -z -G 1 <IP_TV> 5555`) trước khi `adb connect` để không bị treo 60 giây khi TV phòng khách (`192.168.1.31`) đang ở chế độ chờ.
+- **Build nặng BẮT BUỘC chạy trên Google Colab Pro:** Không chạy `./gradlew` trên MacBook Air 8 GB RAM; khi build trên Colab phải truyền tạm `~/.android/debug.keystore` để ký khớp key nâng cấp giữ dữ liệu TV, rồi xóa sạch file tạm (`local.properties`, keystore, `rclone.conf`) và `colab stop` ngay sau khi hoàn tất.
+- **Không đổi tên enum `SourceId.K20` hay khóa JSON `k20ManifestUrl`:** Đảm bảo tương thích 100% `favorites_v1`, `history_v1`, `settings_v1` đã lưu trên TV.
+- **Không đọc/ghi/commit `local.properties` hay `.apk`:** Bảo mật tuyệt đối manifest/API key cá nhân.
+- **Không gọi `adb connect` không timeout:** Luôn chạy `nc -z -G 2 192.168.1.31 5555` trước khi kết nối VINATV 4K.
 
 ## 4. Bước tiếp theo (nếu cần)
-- Đã cài đặt trực tiếp bản `v2.2.0` lên **VINATV 4K** (`192.168.1.31:5555`). Sẵn sàng theo dõi phản hồi sử dụng thực tế.
+- Bản `v3.0.0` đã cài sẵn trên **VINATV 4K** (`192.168.1.31:5555`) và mở sẵn ở màn hình Trang chủ. Sẵn sàng theo dõi trải nghiệm thực tế của người dùng.
 
-## 5. Lệnh build / test / cài nhanh
+## 5. Lệnh build / cài nhanh
 ```bash
-cd /Users/dongnv/Downloads/BMKF
-export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-export ANDROID_HOME=/Users/dongnv/.android-sdk
-
-# Chạy toàn bộ 26 JUnit unit tests offline
-./gradlew testDebugUnitTest
-
-# Chạy kiểm thử E2E trực tiếp với toàn bộ 11 server Phim & Sport TV thực tế
-./gradlew testDebugUnitTest -Dbmkf.liveSmoke=true --rerun-tasks
-
-# Build APK Release tối ưu R8
-./gradlew assembleRelease
-
-# Đẩy APK sang Android TV khi TV bật mạng LAN
-nc -z -G 1 192.168.1.31 5555 && adb connect 192.168.1.31:5555 && adb -s 192.168.1.31:5555 install -r app/build/outputs/apk/release/app-release.apk
+# Build & test trên Google Colab Pro (dùng cache GDrive:ColabCache/android-cache.tar.zst — xem skill colab-remote-build)
+~/.local/bin/colab new -s build-bmkf-tv --high-mem
+# Đẩy APK đã ký khớp debug.keystore lên VINATV 4K:
+nc -z -G 2 192.168.1.31 5555 && adb connect 192.168.1.31:5555 && adb -s 192.168.1.31:5555 install -r /Users/dongnv/Downloads/BMKF-TV.apk
 ```

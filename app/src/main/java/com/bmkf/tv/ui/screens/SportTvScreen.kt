@@ -1,9 +1,13 @@
 package com.bmkf.tv.ui.screens
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +27,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,7 +41,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,19 +66,28 @@ import com.bmkf.tv.ui.components.TvFilterChip
 import com.bmkf.tv.ui.components.rememberThumbRequest
 import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBackground
-import com.bmkf.tv.ui.theme.CinemaGold
+import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import kotlinx.coroutines.launch
 
-private val SportCardShape = RoundedCornerShape(12.dp)
+private val SportCardShape = RoundedCornerShape(14.dp)
 private val SportBadgeShape = RoundedCornerShape(6.dp)
-private val SportCardBorderUnfocused = Color.White.copy(alpha = 0.1f)
-private val SportAccent = Color(SourceId.SPORT_TV.accentHex)
+private val SportCardBorderUnfocused = Color.White.copy(alpha = 0.08f)
 private val SportCardScrim = Brush.verticalGradient(
-    listOf(Color.Transparent, CinemaBackground.copy(alpha = 0.90f))
+    0.0f to Color.Transparent,
+    0.45f to Color(0x55050608),
+    1.0f to Color(0xEE050608)
 )
+
+private fun cleanSportTabLabel(raw: String): String {
+    return raw
+        .replace(Regex("[\\uD83C-\\uDBFF\\uDC00-\\uDFFF\\u2600-\\u27BF]+"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .ifBlank { raw }
+}
 
 @Composable
 fun SportTvScreen(
@@ -153,7 +165,6 @@ fun SportTvScreen(
 
     fun launchMatchDirectly(clickedIndex: Int) {
         val clicked = items.getOrNull(clickedIndex) ?: return
-        // Build channel playlist from visible matches/channels so CH+/CH- zaps seamlessly on TV remote!
         val playlistWindow = items.take(60)
         val safeIdx = clickedIndex.coerceAtMost(playlistWindow.lastIndex).coerceAtLeast(0)
         val serverTitle = tabs.firstOrNull { it.id == selectedTabId }?.title ?: "Sport TV"
@@ -182,31 +193,31 @@ fun SportTvScreen(
     val genres = activeTab?.genres.orEmpty()
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 24.dp, end = 24.dp, top = 18.dp)
+        modifier = Modifier.fillMaxSize()
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 42.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column {
                 Text(
-                    text = "Sport TV • Thể thao Trực tiếp",
-                    color = CinemaTextPrimary,
+                    text = "Sport TV Trực tiếp",
+                    color = Color.White,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
                 Text(
-                    text = "Bóng đá, MMA, Kênh thể thao 24/7 & Xem lại • Nhấn OK xem ngay, CH+/CH- chuyển kênh",
+                    text = "Nhấn OK phát trực tiếp  •  CH+/CH- chuyển trận nhanh",
                     color = CinemaTextMuted,
                     fontSize = 12.sp
                 )
             }
             TvActionButton(
                 label = "Cập nhật",
-                icon = Icons.Default.Refresh,
+                icon = Icons.Rounded.Refresh,
                 primary = false,
                 onClick = { refreshTick++ }
             )
@@ -215,12 +226,15 @@ fun SportTvScreen(
         Spacer(Modifier.height(12.dp))
 
         if (tabs.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 42.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 items(tabs, key = { it.id }) { tab ->
                     TvFilterChip(
-                        label = tab.title,
+                        label = cleanSportTabLabel(tab.title),
                         selected = tab.id == selectedTabId,
-                        accentColor = SportAccent,
                         onClick = {
                             if (selectedTabId != tab.id) {
                                 selectedGenre = null
@@ -233,21 +247,23 @@ fun SportTvScreen(
         }
 
         if (genres.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(8.dp))
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 42.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 item(key = "sport_genre_all") {
                     TvFilterChip(
                         label = "Tất cả môn",
                         selected = selectedGenre == null,
-                        accentColor = CinemaGold,
                         onClick = { selectedGenre = null }
                     )
                 }
                 items(genres, key = { "sg_${it.slug}" }) { g ->
                     TvFilterChip(
-                        label = g.name,
+                        label = cleanSportTabLabel(g.name),
                         selected = selectedGenre == g.slug,
-                        accentColor = CinemaGold,
                         onClick = { selectedGenre = g.slug }
                     )
                 }
@@ -257,21 +273,21 @@ fun SportTvScreen(
         Spacer(Modifier.height(14.dp))
 
         when {
-            isLoading -> LoadingState("Đang tải lịch thi đấu & kênh thể thao trực tiếp...")
+            isLoading -> LoadingState("Đang tải lịch thi đấu & kênh thể thao...")
             errorMessage != null -> ErrorRetryState(
                 message = errorMessage!!,
                 onRetry = { refreshTick++ }
             )
             items.isEmpty() -> EmptyState(
                 title = "Hiện chưa có trận đấu trong mục này",
-                subtitle = "Hãy thử chuyển sang Kênh TV 24/7 hoặc Xem lại (Replays)."
+                subtitle = "Hãy thử chuyển sang Kênh TV 24/7 hoặc Xem lại."
             )
             else -> {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 250.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    columns = GridCells.Adaptive(minSize = 260.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp, start = 4.dp, end = 4.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp, start = 42.dp, end = 42.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     itemsIndexed(
@@ -294,7 +310,7 @@ fun SportTvScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isLoadingMore) {
-                                    CircularProgressIndicator(color = SportAccent)
+                                    CircularProgressIndicator(color = Color.White)
                                 } else {
                                     TvActionButton(
                                         label = "Tải thêm (${items.size}+)",
@@ -316,15 +332,56 @@ private fun SportMatchCard(
     match: MovieItem,
     onClick: () -> Unit
 ) {
-    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.06f else 1.0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "sportScale"
+    )
+
     val imageUrl = match.backdropUrl.ifBlank { match.posterUrl }
     val request = rememberThumbRequest(imageUrl)
 
-    val isLive = match.quality.contains("LIVE", ignoreCase = true) || match.title.contains("LIVE", ignoreCase = true)
+    val isLive = match.quality.contains("LIVE", ignoreCase = true) || match.title.contains("LIVE", ignoreCase = true) || match.title.startsWith("🔴")
+    val cleanTitle = remember(match.title) { cleanSportTabLabel(match.title) }
+    val cleanBadge = remember(match.quality, isLive) {
+        val stripped = cleanSportTabLabel(match.quality)
+        when {
+            isLive && (stripped.isBlank() || stripped.equals("LIVE", ignoreCase = true)) -> "● LIVE"
+            else -> stripped
+        }
+    }
+    val dedupMeta = remember(match.episodeCurrent, match.originTitle, cleanTitle, cleanBadge) {
+        val badgeTokens = cleanBadge
+            .removePrefix("●")
+            .split("•", "|")
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        listOf(match.episodeCurrent, match.originTitle)
+            .flatMap { it.split("•", "|") }
+            .forEach { rawPart ->
+                val cleaned = cleanSportTabLabel(rawPart)
+                    .replace(Regex("""\b(\w+)\s+\1\b""", RegexOption.IGNORE_CASE), "$1")
+                    .trim()
+                val norm = cleaned.lowercase()
+                if (cleaned.isNotBlank() &&
+                    norm != cleanTitle.lowercase() &&
+                    norm !in badgeTokens &&
+                    seen.add(norm)
+                ) {
+                    result.add(cleaned)
+                }
+            }
+        result.take(3).joinToString(" • ")
+    }
     val badgeBg = when {
         isLive -> CinemaAccent
-        match.quality == "24/7 TV" -> SportAccent
-        else -> CinemaBackground.copy(alpha = 0.85f)
+        match.quality == "24/7 TV" -> CinemaLiveGreen.copy(alpha = 0.85f)
+        else -> CinemaBackground.copy(alpha = 0.84f)
     }
     val isCrestLogo = imageUrl.contains("imgts.", ignoreCase = true) ||
         imageUrl.contains("static.sportsfeed.pro", ignoreCase = true) ||
@@ -332,91 +389,91 @@ private fun SportMatchCard(
         imageUrl.contains("img.cltvap.cc", ignoreCase = true) ||
         imageUrl.contains("apiv3.apifootball.com/badges", ignoreCase = true)
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .zIndex(if (focused) 2f else 0f)
+            .aspectRatio(16f / 9f)
+            .zIndex(if (focused) 4f else 0f)
             .graphicsLayer {
-                val s = if (focused) 1.05f else 1f
-                scaleX = s
-                scaleY = s
+                scaleX = scale
+                scaleY = scale
+                shadowElevation = if (focused) 22f else 0f
+                shape = SportCardShape
+                clip = false
             }
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onClick)
+            .clip(SportCardShape)
+            .background(CinemaSurface)
+            .border(
+                width = if (focused) 2.5.dp else 1.dp,
+                color = if (focused) Color.White else SportCardBorderUnfocused,
+                shape = SportCardShape
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
     ) {
+        AsyncImage(
+            model = request,
+            contentDescription = cleanTitle,
+            contentScale = if (isCrestLogo) ContentScale.Fit else ContentScale.Crop,
+            modifier = if (isCrestLogo) {
+                // Keep club crests strictly in the upper half so 2-line titles NEVER collide with logos
+                Modifier.fillMaxSize().padding(top = 12.dp, bottom = 72.dp, start = 64.dp, end = 64.dp)
+            } else {
+                Modifier.fillMaxSize()
+            }
+        )
+
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(SportCardShape)
-                .background(CinemaSurface)
-                .border(
-                    width = if (focused) 3.dp else 1.dp,
-                    color = if (focused) Color.White else SportCardBorderUnfocused,
-                    shape = SportCardShape
-                )
-        ) {
-            AsyncImage(
-                model = request,
-                contentDescription = match.title,
-                contentScale = if (isCrestLogo) ContentScale.Fit else ContentScale.Crop,
-                modifier = if (isCrestLogo) {
-                    Modifier.fillMaxSize().padding(top = 12.dp, bottom = 48.dp, start = 44.dp, end = 44.dp)
-                } else {
-                    Modifier.fillMaxSize()
-                }
-            )
+                .fillMaxSize()
+                .background(SportCardScrim)
+        )
 
+        if (cleanBadge.isNotBlank()) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(SportCardScrim)
-            )
-
-            if (match.quality.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(8.dp)
-                        .clip(SportBadgeShape)
-                        .background(badgeBg)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        text = if (isLive && match.quality.equals("LIVE", ignoreCase = true)) "● LIVE" else match.quality,
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 9.dp)
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(SportBadgeShape)
+                    .background(badgeBg)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
             ) {
                 Text(
-                    text = match.title,
+                    text = cleanBadge,
                     color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    lineHeight = 17.sp
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold
                 )
-                if (match.originTitle.isNotBlank()) {
-                    Text(
-                        text = match.originTitle,
-                        color = CinemaGold,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = cleanTitle,
+                color = Color.White,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                lineHeight = 17.sp
+            )
+            if (dedupMeta.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = dedupMeta,
+                    color = CinemaTextPrimary.copy(alpha = 0.74f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

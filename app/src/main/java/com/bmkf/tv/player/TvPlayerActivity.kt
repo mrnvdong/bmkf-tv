@@ -13,13 +13,26 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,6 +41,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,9 +54,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.ClosedCaption
-import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
@@ -69,8 +83,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -108,16 +122,23 @@ import com.bmkf.tv.data.model.VideoScaleMode
 import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.StreamSpeedTester
+import com.bmkf.tv.ui.components.prettifyCardTitle
 import com.bmkf.tv.ui.theme.BmkfTvTheme
 import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBackground
+import com.bmkf.tv.ui.theme.CinemaGlass
+import com.bmkf.tv.ui.theme.CinemaGlassRim
+import com.bmkf.tv.ui.theme.CinemaGlassStrong
 import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
+import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private enum class PlayerDrawer {
@@ -129,13 +150,22 @@ private enum class PlayerDrawer {
 }
 
 private val TopHudScrim = Brush.verticalGradient(
-    listOf(CinemaBackground.copy(alpha = 0.90f), androidx.compose.ui.graphics.Color.Transparent)
+    listOf(
+        CinemaBackground.copy(alpha = 0.88f),
+        CinemaBackground.copy(alpha = 0.42f),
+        androidx.compose.ui.graphics.Color.Transparent
+    )
 )
 private val BottomHudScrim = Brush.verticalGradient(
-    listOf(androidx.compose.ui.graphics.Color.Transparent, CinemaBackground.copy(alpha = 0.94f))
+    listOf(
+        androidx.compose.ui.graphics.Color.Transparent,
+        CinemaBackground.copy(alpha = 0.56f),
+        CinemaBackground.copy(alpha = 0.94f)
+    )
 )
-private val DrawerRowShape = RoundedCornerShape(10.dp)
-private val ProgressBarShape = RoundedCornerShape(3.dp)
+private val DrawerRowShape = RoundedCornerShape(12.dp)
+private val PillControlShape = RoundedCornerShape(50)
+private val ProgressBarShape = RoundedCornerShape(50)
 
 /**
  * Fullscreen TV player hosting native Media3 PlayerView (SurfaceView) directly inside a native FrameLayout
@@ -264,14 +294,15 @@ class TvPlayerActivity : AppCompatActivity() {
         blockDolbyVision: Boolean,
         isLiveSport: Boolean = false
     ): ExoPlayer {
+        // Netflix-grade quick startup & seek recovery while preserving smooth 2GB-RAM buffer stability
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isLiveSport) 10_000 else 8_000,
-                if (isLiveSport) 30_000 else 25_000,
-                if (isLiveSport) 2_500 else 1_500,
-                if (isLiveSport) 4_000 else 3_000
+                if (isLiveSport) 10_000 else 10_000,
+                if (isLiveSport) 30_000 else 35_000,
+                if (isLiveSport) 2_000 else 1_000,
+                if (isLiveSport) 3_500 else 2_000
             )
-            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setTargetBufferBytes(28 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -395,9 +426,13 @@ private fun TvPlayerHudOverlay(
     var isBuffering by remember { mutableStateOf(true) }
 
     var showControls by remember { mutableStateOf(true) }
+    var showQuickScrubBar by remember { mutableStateOf(false) }
+    var quickScrubTick by remember { mutableLongStateOf(0L) }
     var lastInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var activeDrawer by remember { mutableStateOf(PlayerDrawer.NONE) }
+    var lastNonNoneDrawer by remember { mutableStateOf(PlayerDrawer.EPISODES) }
     var toastBadgeText by remember { mutableStateOf<String?>(null) }
+    var clockText by remember { mutableStateOf("") }
 
     var subtitlesEnabled by remember { mutableStateOf(settings.subtitleEnabled) }
     var selectedSubtitleIdx by remember { mutableIntStateOf(0) }
@@ -409,12 +444,43 @@ private fun TvPlayerHudOverlay(
     var nextEpisodeCountdown by remember { mutableIntStateOf(-1) }
     var pendingResumeMs by remember { mutableLongStateOf(payload.resumePositionMs) }
 
+    val seekAccelerator = remember { SeekAccelerator() }
     val playPauseFocusRequester = remember { FocusRequester() }
+    val upNextPlayFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(activeDrawer) {
+        if (activeDrawer != PlayerDrawer.NONE) {
+            lastNonNoneDrawer = activeDrawer
+            showQuickScrubBar = false
+        }
+    }
+
+    LaunchedEffect(showControls) {
+        if (showControls) {
+            showQuickScrubBar = false
+            seekAccelerator.reset()
+            val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+            while (showControls) {
+                clockText = fmt.format(Date())
+                delay(15_000L)
+            }
+        }
+    }
+
+    LaunchedEffect(showQuickScrubBar, quickScrubTick, showControls, activeDrawer) {
+        if (showQuickScrubBar && !showControls && activeDrawer == PlayerDrawer.NONE) {
+            delay(2_600L)
+            showQuickScrubBar = false
+            seekAccelerator.reset()
+        }
+    }
 
     fun persistProgress() {
         val ep = currentEpisode ?: return
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val dur = exoPlayer.duration.coerceAtLeast(0L)
+        // Ephemeral live sports channels (no VOD duration) should not pollute Netflix "Tiếp tục xem"
+        if (isLiveSport && dur <= 0L) return
         if (pos > 3_000L || dur > 0L) {
             app.storage.saveWatchProgress(
                 WatchHistoryEntry(
@@ -733,13 +799,22 @@ private fun TvPlayerHudOverlay(
 
     LaunchedEffect(showControls, activeDrawer) {
         if (showControls && activeDrawer == PlayerDrawer.NONE) {
+            delay(40L)
             runCatching { playPauseFocusRequester.requestFocus() }
+        }
+    }
+
+    val isUpNextVisible = nextEpisodeCountdown >= 0 && episodeIndex + 1 < episodes.size
+    LaunchedEffect(isUpNextVisible) {
+        if (isUpNextVisible) {
+            delay(80L)
+            runCatching { upNextPlayFocusRequester.requestFocus() }
         }
     }
 
     LaunchedEffect(toastBadgeText) {
         if (toastBadgeText != null) {
-            delay(1800L)
+            delay(1600L)
             toastBadgeText = null
         }
     }
@@ -760,17 +835,21 @@ private fun TvPlayerHudOverlay(
         lastInteractionTick = System.currentTimeMillis()
     }
 
-    fun seekBy(deltaMs: Long) {
+    fun seekBy(deltaMs: Long, quickScrub: Boolean = false) {
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         val maxTarget = if (dur > 0L) dur else Long.MAX_VALUE / 2
         val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxTarget)
         exoPlayer.seekTo(target)
         val sec = deltaMs / 1000L
         toastBadgeText = if (sec > 0) "+${sec}s" else "${sec}s"
+        if (quickScrub && !showControls && activeDrawer == PlayerDrawer.NONE) {
+            showQuickScrubBar = true
+            quickScrubTick = System.currentTimeMillis()
+        }
         bumpInteraction()
     }
 
-    DisposableEffect(showControls, activeDrawer, isPlaying, episodes.size, episodeIndex, nextEpisodeCountdown, exoPlayer) {
+    DisposableEffect(showControls, showQuickScrubBar, activeDrawer, isPlaying, episodes.size, episodeIndex, nextEpisodeCountdown, exoPlayer) {
         onRegisterKeyHandler { event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
             bumpInteraction()
@@ -784,6 +863,11 @@ private fun TvPlayerHudOverlay(
                         }
                         activeDrawer != PlayerDrawer.NONE -> {
                             activeDrawer = PlayerDrawer.NONE
+                            true
+                        }
+                        showQuickScrubBar -> {
+                            showQuickScrubBar = false
+                            seekAccelerator.reset()
                             true
                         }
                         showControls && errorMessage == null -> {
@@ -857,7 +941,11 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                     if (!showControls && activeDrawer == PlayerDrawer.NONE) {
-                        seekBy(-10_000L)
+                        if (isLiveSport && exoPlayer.duration <= 0L) {
+                            showControls = true
+                        } else {
+                            seekBy(seekAccelerator.nextDeltaMs(-1), quickScrub = true)
+                        }
                         true
                     } else {
                         false
@@ -866,7 +954,11 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     if (!showControls && activeDrawer == PlayerDrawer.NONE) {
-                        seekBy(10_000L)
+                        if (isLiveSport && exoPlayer.duration <= 0L) {
+                            toastBadgeText = "Đang phát trực tiếp"
+                        } else {
+                            seekBy(seekAccelerator.nextDeltaMs(1), quickScrub = true)
+                        }
                         true
                     } else {
                         false
@@ -890,6 +982,17 @@ private fun TvPlayerHudOverlay(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        val cleanMovieTitle = remember(payload.movie.title) { prettifyCardTitle(payload.movie.title) }
+        val cleanEpisodeLabel = remember(currentEpisode?.name) {
+            val raw = currentEpisode?.name.orEmpty().trim()
+            if (raw.equals("Xem trực tiếp", ignoreCase = true)) "" else prettifyCardTitle(raw)
+        }
+        val displayPrimaryTitle = if (isLiveSport && cleanEpisodeLabel.isNotBlank()) {
+            cleanEpisodeLabel
+        } else {
+            cleanMovieTitle
+        }
+
         if (isResolving || isBuffering || isBenchmarking) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -897,9 +1000,9 @@ private fun TvPlayerHudOverlay(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(
-                        color = CinemaAccent,
-                        strokeWidth = 4.dp,
-                        modifier = Modifier.size(48.dp)
+                        color = androidx.compose.ui.graphics.Color.White,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(42.dp)
                     )
                     Spacer(Modifier.height(12.dp))
                     Text(
@@ -910,27 +1013,36 @@ private fun TvPlayerHudOverlay(
                             else -> "Đang tải video..."
                         },
                         color = CinemaTextPrimary,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
             }
         }
 
-        toastBadgeText?.let { badge ->
-            Surface(
-                color = CinemaBackground.copy(alpha = 0.88f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, CinemaGold.copy(alpha = 0.8f)),
-                modifier = Modifier.align(Alignment.Center)
-            ) {
-                Text(
-                    text = badge,
-                    color = CinemaTextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
-                )
+        // Anchored cleanly above bottom timeline so it NEVER collides with center buffering spinner!
+        AnimatedVisibility(
+            visible = toastBadgeText != null,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 114.dp)
+        ) {
+            toastBadgeText?.let { badge ->
+                Surface(
+                    color = CinemaGlassStrong,
+                    shape = PillControlShape,
+                    border = BorderStroke(1.dp, CinemaGlassRim)
+                ) {
+                    Text(
+                        text = badge,
+                        color = androidx.compose.ui.graphics.Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp)
+                    )
+                }
             }
         }
 
@@ -939,9 +1051,9 @@ private fun TvPlayerHudOverlay(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(horizontal = 64.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(CinemaSurface.copy(alpha = 0.94f))
-                    .border(1.dp, CinemaAccent.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CinemaGlassStrong)
+                    .border(1.dp, CinemaAccent.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
                     .padding(24.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -952,35 +1064,70 @@ private fun TvPlayerHudOverlay(
             }
         }
 
-        if (nextEpisodeCountdown >= 0 && episodeIndex + 1 < episodes.size) {
+        // Netflix-style minimalist bottom scrub rail during D-pad Left/Right fast-seek
+        AnimatedVisibility(
+            visible = showQuickScrubBar && !showControls && activeDrawer == PlayerDrawer.NONE,
+            enter = fadeIn(tween(150)) + slideInVertically(tween(180)) { it / 3 },
+            exit = fadeOut(tween(240)) + slideOutVertically(tween(220)) { it / 3 },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BottomHudScrim)
+                    .padding(horizontal = 42.dp, vertical = 22.dp)
+            ) {
+                Text(
+                    text = listOfNotNull(
+                        displayPrimaryTitle,
+                        cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) }
+                    ).joinToString("  •  "),
+                    color = CinemaTextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(10.dp))
+                PlayerProgressBar(exoPlayer = exoPlayer, isLiveSport = isLiveSport, activeScrub = true)
+            }
+        }
+
+        AnimatedVisibility(
+            visible = isUpNextVisible,
+            enter = fadeIn(tween(220)) + slideInVertically(tween(240)) { it / 2 },
+            exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(38.dp)
+        ) {
             val nextEp = episodes.getOrNull(episodeIndex + 1)
             Surface(
-                color = CinemaSurface.copy(alpha = 0.95f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.5.dp, CinemaAccent),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(36.dp)
+                color = CinemaGlassStrong,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, CinemaGlassRim)
             ) {
-                Column(modifier = Modifier.padding(20.dp)) {
+                Column(modifier = Modifier.padding(22.dp)) {
                     Text(
-                        text = "Tập tiếp theo sau ${nextEpisodeCountdown}s",
-                        color = CinemaGold,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                        text = "TẬP TIẾP THEO SAU ${nextEpisodeCountdown}S",
+                        color = CinemaTextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         text = nextEp?.name.orEmpty(),
-                        color = CinemaTextPrimary,
-                        fontSize = 18.sp,
+                        color = androidx.compose.ui.graphics.Color.White,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         PlayerPillButton(
                             label = "Phát ngay",
-                            accent = true,
+                            primary = true,
+                            modifier = Modifier.focusRequester(upNextPlayFocusRequester),
                             onClick = {
                                 nextEpisodeCountdown = -1
                                 episodeIndex += 1
@@ -995,14 +1142,19 @@ private fun TvPlayerHudOverlay(
             }
         }
 
-        if (showControls && activeDrawer == PlayerDrawer.NONE) {
+        AnimatedVisibility(
+            visible = showControls && activeDrawer == PlayerDrawer.NONE,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(300)),
+            modifier = Modifier.fillMaxSize()
+        ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
                         .background(TopHudScrim)
-                        .padding(horizontal = 36.dp, vertical = 22.dp),
+                        .padding(horizontal = 38.dp, vertical = 22.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     PlayerIconButton(
@@ -1015,51 +1167,75 @@ private fun TvPlayerHudOverlay(
                     )
                     Spacer(Modifier.width(16.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        val headerTitle = if (payload.movie.source == SourceId.SPORT_TV && !currentEpisode?.name.isNullOrBlank()) {
-                            currentEpisode!!.name
-                        } else {
-                            payload.movie.title
-                        }
                         Text(
-                            text = headerTitle,
-                            color = CinemaTextPrimary,
+                            text = displayPrimaryTitle,
+                            color = androidx.compose.ui.graphics.Color.White,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         val activeStreamName = streams.getOrNull(activeStreamIndex)?.name.orEmpty()
+                        val serverLabel = currentServer?.serverName.orEmpty()
+                        val cleanedStreamTag = if (!isLiveSport) {
+                            val stripped = activeStreamName
+                                .replace("• Trực tiếp", "", ignoreCase = true)
+                                .replace("Trực tiếp", "", ignoreCase = true)
+                                .trim(' ', '•', '-')
+                            val serverPrefix = serverLabel.take(10)
+                            if (stripped.isBlank() || (serverPrefix.isNotBlank() && stripped.contains(serverPrefix, ignoreCase = true))) {
+                                null
+                            } else {
+                                stripped
+                            }
+                        } else {
+                            activeStreamName.takeIf { it.isNotBlank() }
+                        }
                         val resTag = if (lastVideoSize.width > 0 && lastVideoSize.height > 0) {
                             "${lastVideoSize.width}×${lastVideoSize.height}"
                         } else null
                         val decTag = if (preferSoftwareDecoder) "SW Fix Màu" else "HW"
                         Text(
                             text = listOfNotNull(
-                                currentEpisode?.name.takeIf { it != headerTitle },
-                                currentServer?.serverName,
+                                cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) },
+                                serverLabel.takeIf { it.isNotBlank() },
                                 resTag,
                                 aspectStatusBadge,
                                 decTag,
-                                activeStreamName.takeIf { it.isNotBlank() }
+                                cleanedStreamTag
                             ).joinToString("  •  "),
-                            color = CinemaTextMuted,
-                            fontSize = 13.sp,
+                            color = CinemaTextSecondary,
+                            fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Surface(
-                        color = androidx.compose.ui.graphics.Color(payload.movie.source.accentHex).copy(alpha = 0.25f),
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(payload.movie.source.accentHex))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = payload.movie.source.displayName,
-                            color = CinemaTextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(PillControlShape)
+                                .background(CinemaGlass)
+                                .border(1.dp, CinemaGlassRim, PillControlShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = payload.movie.source.displayName,
+                                color = CinemaTextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (clockText.isNotBlank()) {
+                            Text(
+                                text = clockText,
+                                color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.88f),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
 
@@ -1068,12 +1244,13 @@ private fun TvPlayerHudOverlay(
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
                         .background(BottomHudScrim)
-                        .padding(horizontal = 32.dp, vertical = 20.dp)
+                        .padding(horizontal = 36.dp, vertical = 22.dp)
                 ) {
-                    PlayerProgressBar(exoPlayer = exoPlayer)
+                    PlayerProgressBar(exoPlayer = exoPlayer, isLiveSport = isLiveSport, activeScrub = false)
 
                     Spacer(Modifier.height(14.dp))
 
+                    val isPureLive = isLiveSport && exoPlayer.duration <= 0L
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1086,18 +1263,20 @@ private fun TvPlayerHudOverlay(
                             if (episodeIndex > 0) {
                                 PlayerIconButton(
                                     icon = Icons.Default.SkipPrevious,
-                                    contentDescription = "Tập trước",
+                                    contentDescription = if (isLiveSport) "Trận trước" else "Tập trước",
                                     onClick = {
                                         persistProgress()
                                         episodeIndex -= 1
                                     }
                                 )
                             }
-                            PlayerIconButton(
-                                icon = Icons.Default.FastRewind,
-                                contentDescription = "Tua lùi 10s",
-                                onClick = { seekBy(-10_000L) }
-                            )
+                            if (!isPureLive) {
+                                PlayerIconButton(
+                                    icon = Icons.Default.FastRewind,
+                                    contentDescription = "Tua lùi 10s",
+                                    onClick = { seekBy(-10_000L) }
+                                )
+                            }
                             PlayerIconButton(
                                 icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = if (isPlaying) "Tạm dừng" else "Phát",
@@ -1107,15 +1286,17 @@ private fun TvPlayerHudOverlay(
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                 }
                             )
-                            PlayerIconButton(
-                                icon = Icons.Default.FastForward,
-                                contentDescription = "Tua tới 10s",
-                                onClick = { seekBy(10_000L) }
-                            )
+                            if (!isPureLive) {
+                                PlayerIconButton(
+                                    icon = Icons.Default.FastForward,
+                                    contentDescription = "Tua tới 10s",
+                                    onClick = { seekBy(10_000L) }
+                                )
+                            }
                             if (episodeIndex + 1 < episodes.size) {
                                 PlayerIconButton(
                                     icon = Icons.Default.SkipNext,
-                                    contentDescription = "Tập sau",
+                                    contentDescription = if (isLiveSport) "Trận sau" else "Tập sau",
                                     onClick = {
                                         persistProgress()
                                         episodeIndex += 1
@@ -1125,34 +1306,40 @@ private fun TvPlayerHudOverlay(
                         }
 
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            PlayerChipAction(
-                                icon = Icons.AutoMirrored.Filled.List,
-                                label = "Tập (${episodes.size})",
-                                onClick = { activeDrawer = PlayerDrawer.EPISODES }
-                            )
+                            if (!isPureLive || episodes.size > 1) {
+                                PlayerChipAction(
+                                    icon = Icons.AutoMirrored.Filled.List,
+                                    label = if (isLiveSport) "Trận (${episodes.size})" else "Tập (${episodes.size})",
+                                    onClick = { activeDrawer = PlayerDrawer.EPISODES }
+                                )
+                            }
                             PlayerChipAction(
                                 icon = Icons.Default.Tune,
                                 label = "Nguồn (${streams.size})",
                                 onClick = { activeDrawer = PlayerDrawer.STREAMS }
                             )
+                            if (!isPureLive) {
+                                PlayerChipAction(
+                                    icon = Icons.Default.ClosedCaption,
+                                    label = if (subtitlesEnabled) "Sub" else "Tắt Sub",
+                                    onClick = { activeDrawer = PlayerDrawer.SUBTITLES }
+                                )
+                            }
                             PlayerChipAction(
-                                icon = Icons.Default.ClosedCaption,
-                                label = if (subtitlesEnabled) "Sub" else "Tắt Sub",
-                                onClick = { activeDrawer = PlayerDrawer.SUBTITLES }
-                            )
-                            PlayerChipAction(
-                                icon = Icons.Default.ColorLens,
-                                label = if (preferSoftwareDecoder) "Fix màu: SW" else "Màu: HW",
+                                icon = Icons.Default.Memory,
+                                label = if (preferSoftwareDecoder) "Fix màu: SW" else "Giải mã: HW",
                                 onClick = { switchDecoderMode(!preferSoftwareDecoder) }
                             )
-                            PlayerChipAction(
-                                icon = Icons.Default.Speed,
-                                label = "${playbackSpeed}x",
-                                onClick = { activeDrawer = PlayerDrawer.SPEED }
-                            )
+                            if (!isPureLive) {
+                                PlayerChipAction(
+                                    icon = Icons.Default.Speed,
+                                    label = "${playbackSpeed}x",
+                                    onClick = { activeDrawer = PlayerDrawer.SPEED }
+                                )
+                            }
                             PlayerChipAction(
                                 icon = Icons.Default.AspectRatio,
                                 label = scaleMode.label,
@@ -1170,130 +1357,195 @@ private fun TvPlayerHudOverlay(
             }
         }
 
-        if (activeDrawer != PlayerDrawer.NONE) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight()
-                    .width(390.dp)
-            ) {
-                PlayerSideDrawer(
-                    drawer = activeDrawer,
-                    payload = payload,
-                    serverIndex = serverIndex,
-                    episodeIndex = episodeIndex,
-                    streams = streams,
-                    activeStreamIndex = activeStreamIndex,
-                    subtitlesEnabled = subtitlesEnabled,
-                    selectedSubtitleIdx = selectedSubtitleIdx,
-                    playbackSpeed = playbackSpeed,
-                    onSelectServer = { idx ->
-                        val targetServer = payload.servers.getOrNull(idx)
-                        val targetEps = targetServer?.episodes.orEmpty()
-                        val currentPos = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
-                        val prevEp = currentEpisode
-                        persistProgress()
-                        if (idx != serverIndex && targetEps.isNotEmpty()) {
-                            val matchedIdx = prevEp?.findMatchingIndexIn(targetEps) ?: -1
-                            if (matchedIdx >= 0) {
-                                pendingResumeMs = currentPos
-                                episodeIndex = matchedIdx
-                            } else {
-                                pendingResumeMs = 0L
-                                episodeIndex = episodeIndex.coerceIn(0, targetEps.lastIndex)
-                            }
-                            serverIndex = idx
-                            activeDrawer = PlayerDrawer.NONE
-                            toastBadgeText = "Đổi sang ${targetServer?.serverName.orEmpty()}"
+        AnimatedVisibility(
+            visible = activeDrawer != PlayerDrawer.NONE,
+            enter = slideInHorizontally(tween(220)) { it / 3 } + fadeIn(tween(180)),
+            exit = slideOutHorizontally(tween(180)) { it / 3 } + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(390.dp)
+        ) {
+            PlayerSideDrawer(
+                drawer = if (activeDrawer != PlayerDrawer.NONE) activeDrawer else lastNonNoneDrawer,
+                payload = payload,
+                serverIndex = serverIndex,
+                episodeIndex = episodeIndex,
+                streams = streams,
+                activeStreamIndex = activeStreamIndex,
+                subtitlesEnabled = subtitlesEnabled,
+                selectedSubtitleIdx = selectedSubtitleIdx,
+                playbackSpeed = playbackSpeed,
+                onSelectServer = { idx ->
+                    val targetServer = payload.servers.getOrNull(idx)
+                    val targetEps = targetServer?.episodes.orEmpty()
+                    val currentPos = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val prevEp = currentEpisode
+                    persistProgress()
+                    if (idx != serverIndex && targetEps.isNotEmpty()) {
+                        val matchedIdx = prevEp?.findMatchingIndexIn(targetEps) ?: -1
+                        if (matchedIdx >= 0) {
+                            pendingResumeMs = currentPos
+                            episodeIndex = matchedIdx
+                        } else {
+                            pendingResumeMs = 0L
+                            episodeIndex = episodeIndex.coerceIn(0, targetEps.lastIndex)
                         }
-                    },
-                    onSelectEpisode = { idx ->
-                        persistProgress()
-                        episodeIndex = idx
+                        serverIndex = idx
                         activeDrawer = PlayerDrawer.NONE
-                    },
-                    onSelectStream = { idx ->
-                        activeStreamIndex = idx
-                        rebufferTimestamps = emptyList()
-                        val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
-                        streams.getOrNull(idx)?.let { prepareStream(it, resume) }
-                        activeDrawer = PlayerDrawer.NONE
-                    },
-                    onBenchmarkStreams = {
-                        activeDrawer = PlayerDrawer.NONE
-                        rebenchmarkStreamsNow()
-                    },
-                    onToggleSubtitles = { enabled, subIdx ->
-                        subtitlesEnabled = enabled
-                        selectedSubtitleIdx = subIdx
-                        playerView.subtitleView?.visibility = if (enabled) View.VISIBLE else View.GONE
-                        val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
-                        streams.getOrNull(activeStreamIndex)?.let { prepareStream(it, resume) }
-                        activeDrawer = PlayerDrawer.NONE
-                    },
-                    onSelectSpeed = { spd ->
-                        playbackSpeed = spd
-                        exoPlayer.playbackParameters = PlaybackParameters(spd)
-                        activeDrawer = PlayerDrawer.NONE
-                    },
-                    onClose = { activeDrawer = PlayerDrawer.NONE }
-                )
-            }
+                        toastBadgeText = "Đổi sang ${targetServer?.serverName.orEmpty()}"
+                    }
+                },
+                onSelectEpisode = { idx ->
+                    persistProgress()
+                    episodeIndex = idx
+                    activeDrawer = PlayerDrawer.NONE
+                },
+                onSelectStream = { idx ->
+                    activeStreamIndex = idx
+                    rebufferTimestamps = emptyList()
+                    val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
+                    streams.getOrNull(idx)?.let { prepareStream(it, resume) }
+                    activeDrawer = PlayerDrawer.NONE
+                },
+                onBenchmarkStreams = {
+                    activeDrawer = PlayerDrawer.NONE
+                    rebenchmarkStreamsNow()
+                },
+                onToggleSubtitles = { enabled, subIdx ->
+                    subtitlesEnabled = enabled
+                    selectedSubtitleIdx = subIdx
+                    playerView.subtitleView?.visibility = if (enabled) View.VISIBLE else View.GONE
+                    val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    streams.getOrNull(activeStreamIndex)?.let { prepareStream(it, resume) }
+                    activeDrawer = PlayerDrawer.NONE
+                },
+                onSelectSpeed = { spd ->
+                    playbackSpeed = spd
+                    exoPlayer.playbackParameters = PlaybackParameters(spd)
+                    activeDrawer = PlayerDrawer.NONE
+                },
+                onClose = { activeDrawer = PlayerDrawer.NONE }
+            )
         }
     }
 }
 
 @Composable
-private fun PlayerProgressBar(exoPlayer: ExoPlayer) {
+private fun PlayerProgressBar(
+    exoPlayer: ExoPlayer,
+    isLiveSport: Boolean,
+    activeScrub: Boolean
+) {
     var posMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(0L)) }
     var durMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.duration.coerceAtLeast(0L)) }
     var bufMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.bufferedPosition.coerceAtLeast(0L)) }
 
-    LaunchedEffect(exoPlayer) {
+    LaunchedEffect(exoPlayer, activeScrub) {
+        val pollMs = if (activeScrub) 400L else 800L
         while (true) {
             posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             durMs = exoPlayer.duration.coerceAtLeast(0L)
             bufMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-            delay(1000L)
+            delay(pollMs)
         }
     }
 
-    val progress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
-    val buffered = if (durMs > 0L) (bufMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val isLive = isLiveSport && durMs <= 0L
+    val progress = when {
+        isLive -> 1f
+        durMs > 0L -> (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    val buffered = when {
+        isLive -> 1f
+        durMs > 0L -> (bufMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    val thumbSize = if (activeScrub) 14.dp else 10.dp
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
-                .clip(ProgressBarShape)
-                .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.2f))
+                .height(thumbSize),
+            contentAlignment = Alignment.CenterStart
         ) {
+            val trackWidth = maxWidth
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(buffered)
-                    .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.35f))
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(progress)
-                    .background(CinemaAccent)
-            )
+                    .fillMaxWidth()
+                    .height(if (activeScrub) 6.dp else 4.5.dp)
+                    .clip(ProgressBarShape)
+                    .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(buffered)
+                        .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.34f))
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(progress)
+                        .background(CinemaAccent)
+                )
+            }
+
+            if (isLive || durMs > 0L) {
+                val thumbOffset = ((trackWidth - thumbSize) * progress).coerceAtLeast(0.dp)
+                Box(
+                    modifier = Modifier
+                        .offset(x = thumbOffset)
+                        .size(thumbSize)
+                        .clip(CircleShape)
+                        .background(androidx.compose.ui.graphics.Color.White)
+                        .border(
+                            width = if (isLive) 2.dp else 1.5.dp,
+                            color = CinemaAccent,
+                            shape = CircleShape
+                        )
+                )
+            }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(formatTime(posMs), color = CinemaTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                if (durMs > 0L) formatTime(durMs) else "LIVE",
-                color = if (durMs > 0L) CinemaTextMuted else CinemaAccent,
+                text = if (isLive) "Đang phát trực tiếp" else formatTime(posMs),
+                color = androidx.compose.ui.graphics.Color.White,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold
             )
+            if (durMs > 0L) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = SeekAccelerator.formatRemaining(posMs, durMs),
+                        color = CinemaTextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "/  ${formatTime(durMs)}",
+                        color = CinemaTextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                Text(
+                    text = "● LIVE",
+                    color = CinemaAccent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
@@ -1325,9 +1577,9 @@ private fun PlayerSideDrawer(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CinemaBackground.copy(alpha = 0.96f))
-            .border(1.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.12f))
-            .padding(22.dp)
+            .background(CinemaGlassStrong)
+            .border(1.dp, CinemaGlassRim)
+            .padding(24.dp)
     ) {
         val heading = when (drawer) {
             PlayerDrawer.EPISODES -> "Chọn tập & Server"
@@ -1480,31 +1732,39 @@ private fun DrawerOptionRow(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.03f else 1f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow),
+        label = "drawer_row_scale"
+    )
     val bg = when {
-        focused -> CinemaAccent
-        selected -> CinemaSurface
-        else -> CinemaSurface.copy(alpha = 0.6f)
+        focused -> androidx.compose.ui.graphics.Color.White
+        selected -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f)
+        else -> CinemaSurface.copy(alpha = 0.72f)
     }
     val borderColor = when {
         focused -> androidx.compose.ui.graphics.Color.White
-        selected -> CinemaGold
-        else -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.08f)
+        selected -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.45f)
+        else -> CinemaGlassRim
     }
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(DrawerRowShape)
             .background(bg)
             .border(if (focused) 2.dp else 1.dp, borderColor, DrawerRowShape)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Text(
             text = title,
-            color = CinemaTextPrimary,
+            color = if (focused) CinemaBackground else CinemaTextPrimary,
             fontSize = 14.sp,
             fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
             maxLines = 2,
@@ -1514,7 +1774,7 @@ private fun DrawerOptionRow(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = subtitle,
-                color = if (focused) CinemaTextPrimary.copy(alpha = 0.85f) else CinemaTextMuted,
+                color = if (focused) CinemaBackground.copy(alpha = 0.76f) else CinemaTextMuted,
                 fontSize = 11.sp
             )
         }
@@ -1529,33 +1789,41 @@ private fun PlayerIconButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    var focused by remember { mutableStateOf(false) }
-    val size = if (primary) 48.dp else 40.dp
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.12f else 1f,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow),
+        label = "player_icon_scale"
+    )
+    val size = if (primary) 50.dp else 40.dp
     val bg = when {
-        focused -> CinemaAccent
-        primary -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.2f)
-        else -> CinemaSurface.copy(alpha = 0.7f)
+        focused -> androidx.compose.ui.graphics.Color.White
+        primary -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f)
+        else -> CinemaGlass
     }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .size(size)
             .clip(CircleShape)
             .background(bg)
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
-                color = if (focused) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.White.copy(alpha = 0.2f),
+                width = if (focused) 2.dp else 1.dp,
+                color = if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlassRim,
                 shape = CircleShape
             )
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = CinemaTextPrimary,
-            modifier = Modifier.size(if (primary) 25.dp else 20.dp)
+            tint = if (focused) CinemaBackground else androidx.compose.ui.graphics.Color.White,
+            modifier = Modifier.size(if (primary) 26.dp else 20.dp)
         )
     }
 }
@@ -1566,59 +1834,85 @@ private fun PlayerChipAction(
     label: String,
     onClick: () -> Unit
 ) {
-    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.07f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "player_chip_scale"
+    )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .clip(DrawerRowShape)
-            .background(if (focused) CinemaAccent else CinemaSurface.copy(alpha = 0.8f))
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(PillControlShape)
+            .background(if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlass)
             .border(
                 width = if (focused) 2.dp else 1.dp,
-                color = if (focused) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.White.copy(alpha = 0.18f),
-                shape = DrawerRowShape
+                color = if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlassRim,
+                shape = PillControlShape
             )
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 8.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = CinemaTextPrimary, modifier = Modifier.size(17.dp))
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (focused) CinemaBackground else CinemaTextPrimary,
+            modifier = Modifier.size(16.dp)
+        )
         Spacer(Modifier.width(5.dp))
-        Text(label, color = CinemaTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = label,
+            color = if (focused) CinemaBackground else CinemaTextPrimary,
+            fontSize = 12.sp,
+            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium
+        )
     }
 }
 
 @Composable
 private fun PlayerPillButton(
     label: String,
-    accent: Boolean = false,
+    primary: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.06f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "player_pill_scale"
+    )
+    val bg = when {
+        focused -> androidx.compose.ui.graphics.Color.White
+        primary -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.24f)
+        else -> CinemaGlass
+    }
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .clip(DrawerRowShape)
-            .background(
-                when {
-                    focused -> CinemaGold
-                    accent -> CinemaAccent
-                    else -> CinemaSurface
-                }
-            )
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(PillControlShape)
+            .background(bg)
             .border(
                 width = if (focused) 2.dp else 1.dp,
-                color = if (focused) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.White.copy(alpha = 0.2f),
-                shape = DrawerRowShape
+                color = if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlassRim,
+                shape = PillControlShape
             )
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 10.dp)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 10.dp)
     ) {
         Text(
             text = label,
-            color = if (focused) CinemaBackground else CinemaTextPrimary,
+            color = if (focused) CinemaBackground else androidx.compose.ui.graphics.Color.White,
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold
         )

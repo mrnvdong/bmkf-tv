@@ -42,9 +42,7 @@ import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
-import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaTextMuted
-import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import kotlinx.coroutines.launch
 
 @Composable
@@ -69,7 +67,6 @@ fun SourcesScreen(
     var isLoadingMore by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // Load catalog tabs when source changes
     LaunchedEffect(selectedSource) {
         isLoading = true
         errorMessage = null
@@ -80,7 +77,6 @@ fun SourcesScreen(
         selectedCatalogId = validInitial ?: tabs.firstOrNull()?.id
     }
 
-    // Load movies when source, catalog, or genre changes
     LaunchedEffect(selectedSource, selectedCatalogId, selectedGenre) {
         val catId = selectedCatalogId ?: return@LaunchedEffect
         isLoading = true
@@ -110,8 +106,7 @@ fun SourcesScreen(
             runCatching {
                 repository.getCatalog(selectedSource, catId, page = nextPage, genre = selectedGenre)
             }.onSuccess { paged ->
-                val merged = (movies + paged.items).distinctBy { it.uniqueKey }
-                movies = merged
+                movies = (movies + paged.items).distinctBy { it.uniqueKey }
                 currentPage = nextPage
                 hasMore = paged.hasMore && paged.items.isNotEmpty()
             }
@@ -121,43 +116,51 @@ fun SourcesScreen(
 
     val activeTab = catalogTabs.firstOrNull { it.id == selectedCatalogId }
     val genres = activeTab?.genres.orEmpty()
-    val sourceAccent = Color(selectedSource.accentHex)
+
+    val sourceTagline = when (selectedSource) {
+        SourceId.KKPHIM -> "Phim bộ, phim lẻ & hoạt hình tốc độ cao"
+        SourceId.VSMOV -> "Kho phim HD sắc nét kèm phụ đề Tiếng Việt"
+        SourceId.COBEPHIM -> "Đa máy chủ, thuyết minh & song ngữ chọn lọc"
+        SourceId.K20 -> "Hơn 33.800 tựa phim bộ & chiếu rạp cập nhật mỗi ngày"
+        SourceId.SHOWBOX -> "Phim chiếu rạp quốc tế 4K & 1080p phụ đề Việt"
+        SourceId.KHOPHIM -> "Kho phim tổng hợp Full HD tốc độ ổn định"
+        SourceId.SPORT_TV -> "Thể thao trực tiếp & kênh TV 24/7"
+    }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 24.dp, end = 24.dp, top = 20.dp)
+        modifier = Modifier.fillMaxSize()
     ) {
-        // Title & Source Selector Row
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 42.dp),
+            verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
-                Text(
-                    text = "Kho phim theo nguồn",
-                    color = CinemaTextPrimary,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                Text(
-                    text = selectedSource.description,
-                    color = CinemaTextMuted,
-                    fontSize = 13.sp
-                )
-            }
+            Text(
+                text = "Kho phim",
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = sourceTagline,
+                color = CinemaTextMuted,
+                fontSize = 12.sp
+            )
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
 
-        // 6 Movie Source Chips (Sport TV has its own dedicated live 16:9 screen)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 42.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             items(movieSources) { src ->
                 TvFilterChip(
                     label = src.displayName,
                     selected = src == selectedSource,
-                    accentColor = Color(src.accentHex),
                     onClick = {
                         if (selectedSource != src) {
                             selectedCatalogId = null
@@ -169,15 +172,17 @@ fun SourcesScreen(
             }
         }
 
-        // Catalog Tabs for selected source
         if (catalogTabs.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(6.dp))
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 42.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 items(catalogTabs, key = { "${selectedSource.name}_${it.id}" }) { tab ->
                     TvFilterChip(
                         label = tab.title,
                         selected = tab.id == selectedCatalogId && selectedGenre == null,
-                        accentColor = sourceAccent,
                         onClick = {
                             selectedGenre = null
                             selectedCatalogId = tab.id
@@ -187,15 +192,17 @@ fun SourcesScreen(
             }
         }
 
-        // Genre Filters
         if (genres.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(6.dp))
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 42.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 item(key = "genre_all") {
                     TvFilterChip(
                         label = "Tất cả thể loại",
                         selected = selectedGenre == null,
-                        accentColor = sourceAccent,
                         onClick = { selectedGenre = null }
                     )
                 }
@@ -203,16 +210,14 @@ fun SourcesScreen(
                     TvFilterChip(
                         label = g.name,
                         selected = selectedGenre == g.slug,
-                        accentColor = sourceAccent,
                         onClick = { selectedGenre = g.slug }
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
 
-        // Grid Content
         when {
             isLoading -> LoadingState("Đang tải ${selectedSource.displayName}...")
             errorMessage != null -> ErrorRetryState(
@@ -229,10 +234,10 @@ fun SourcesScreen(
             )
             else -> {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 154.dp),
+                    columns = GridCells.Adaptive(minSize = 148.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp, start = 4.dp, end = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp, start = 42.dp, end = 42.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     items(
@@ -255,7 +260,7 @@ fun SourcesScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isLoadingMore) {
-                                    CircularProgressIndicator(color = CinemaAccent)
+                                    CircularProgressIndicator(color = Color.White)
                                 } else {
                                     TvActionButton(
                                         label = "Tải thêm trang ${currentPage + 1}",
