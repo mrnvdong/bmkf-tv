@@ -1,11 +1,12 @@
 package com.bmkf.tv.ui.screens
 
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -24,13 +25,14 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,6 +43,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,6 +68,8 @@ import com.bmkf.tv.ui.components.ErrorRetryState
 import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
+import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberThumbRequest
 import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBackground
@@ -72,13 +79,14 @@ import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import kotlinx.coroutines.launch
 
-private val SportCardShape = RoundedCornerShape(14.dp)
-private val SportBadgeShape = RoundedCornerShape(6.dp)
+private const val SPORT_COLUMNS = 3
+private val SportCardShape = RoundedCornerShape(10.dp)
+private val SportBadgeShape = RoundedCornerShape(5.dp)
 private val SportCardBorderUnfocused = Color.White.copy(alpha = 0.08f)
 private val SportCardScrim = Brush.verticalGradient(
     0.0f to Color.Transparent,
-    0.45f to Color(0x55050608),
-    1.0f to Color(0xEE050608)
+    0.45f to Color(0x5508090C),
+    1.0f to Color(0xEE08090C)
 )
 
 private fun cleanSportTabLabel(raw: String): String {
@@ -89,9 +97,12 @@ private fun cleanSportTabLabel(raw: String): String {
         .ifBlank { raw }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SportTvScreen(
     repository: MovieRepository,
+    leftRailFocusRequester: FocusRequester,
+    contentFocusRequester: FocusRequester,
     onPlayLive: (PlayerLaunchPayload) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -108,6 +119,8 @@ fun SportTvScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
 
+    var tabsLoadedFocused by remember { mutableStateOf(false) }
+
     LaunchedEffect(refreshTick) {
         if (tabs.isEmpty() || refreshTick > 0) {
             val loadedTabs = runCatching {
@@ -117,6 +130,14 @@ fun SportTvScreen(
             if (selectedTabId == null || loadedTabs.none { it.id == selectedTabId }) {
                 selectedTabId = loadedTabs.firstOrNull()?.id
             }
+        }
+    }
+
+    LaunchedEffect(tabs.isNotEmpty()) {
+        if (tabs.isNotEmpty() && !tabsLoadedFocused) {
+            tabsLoadedFocused = true
+            kotlinx.coroutines.delay(50L)
+            runCatching { contentFocusRequester.requestFocus() }
         }
     }
 
@@ -191,14 +212,19 @@ fun SportTvScreen(
 
     val activeTab = tabs.firstOrNull { it.id == selectedTabId }
     val genres = activeTab?.genres.orEmpty()
+    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 28.dp)
+    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 16.dp, bottomMargin = 24.dp)
 
     Column(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CinemaBackground)
+            .padding(top = 22.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 42.dp),
+                .padding(horizontal = 28.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -219,6 +245,9 @@ fun SportTvScreen(
                 label = "Cập nhật",
                 icon = Icons.Rounded.Refresh,
                 primary = false,
+                modifier = Modifier
+                    .let { if (tabs.isEmpty()) it.focusRequester(contentFocusRequester) else it }
+                    .focusProperties { left = leftRailFocusRequester },
                 onClick = { refreshTick++ }
             )
         }
@@ -226,46 +255,55 @@ fun SportTvScreen(
         Spacer(Modifier.height(12.dp))
 
         if (tabs.isNotEmpty()) {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 42.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(tabs, key = { it.id }) { tab ->
-                    TvFilterChip(
-                        label = cleanSportTabLabel(tab.title),
-                        selected = tab.id == selectedTabId,
-                        onClick = {
-                            if (selectedTabId != tab.id) {
-                                selectedGenre = null
-                                selectedTabId = tab.id
+            CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(tabs, key = { _, t -> t.id }) { idx, tab ->
+                        val chipMod = Modifier
+                            .let { if (idx == 0) it.focusRequester(contentFocusRequester) else it }
+                            .let { if (idx == 0) it.focusProperties { left = leftRailFocusRequester } else it }
+                        TvFilterChip(
+                            label = cleanSportTabLabel(tab.title),
+                            selected = tab.id == selectedTabId,
+                            modifier = chipMod,
+                            onClick = {
+                                if (selectedTabId != tab.id) {
+                                    selectedGenre = null
+                                    selectedTabId = tab.id
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
 
         if (genres.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 42.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                item(key = "sport_genre_all") {
-                    TvFilterChip(
-                        label = "Tất cả môn",
-                        selected = selectedGenre == null,
-                        onClick = { selectedGenre = null }
-                    )
-                }
-                items(genres, key = { "sg_${it.slug}" }) { g ->
-                    TvFilterChip(
-                        label = cleanSportTabLabel(g.name),
-                        selected = selectedGenre == g.slug,
-                        onClick = { selectedGenre = g.slug }
-                    )
+            CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item(key = "sport_genre_all") {
+                        TvFilterChip(
+                            label = "Tất cả môn",
+                            selected = selectedGenre == null,
+                            modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                            onClick = { selectedGenre = null }
+                        )
+                    }
+                    itemsIndexed(genres, key = { _, g -> "sg_${g.slug}" }) { _, g ->
+                        TvFilterChip(
+                            label = cleanSportTabLabel(g.name),
+                            selected = selectedGenre == g.slug,
+                            onClick = { selectedGenre = g.slug }
+                        )
+                    }
                 }
             }
         }
@@ -283,40 +321,45 @@ fun SportTvScreen(
                 subtitle = "Hãy thử chuyển sang Kênh TV 24/7 hoặc Xem lại."
             )
             else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 260.dp),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp, start = 42.dp, end = 42.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    itemsIndexed(
-                        items = items,
-                        key = { _, item -> item.uniqueKey },
-                        contentType = { _, _ -> "sport_card" }
-                    ) { index, match ->
-                        SportMatchCard(
-                            match = match,
-                            onClick = { launchMatchDirectly(index) }
-                        )
-                    }
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(SPORT_COLUMNS),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp, start = 28.dp, end = 28.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        itemsIndexed(
+                            items = items,
+                            key = { _, item -> item.uniqueKey },
+                            contentType = { _, _ -> "sport_card" }
+                        ) { index, match ->
+                            SportMatchCard(
+                                match = match,
+                                modifier = if (index % SPORT_COLUMNS == 0) {
+                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                } else Modifier,
+                                onClick = { launchMatchDirectly(index) }
+                            )
+                        }
 
-                    if (hasMore) {
-                        item(span = { GridItemSpan(maxLineSpan) }, key = "sport_load_more") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 14.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (isLoadingMore) {
-                                    CircularProgressIndicator(color = Color.White)
-                                } else {
-                                    TvActionButton(
-                                        label = "Tải thêm (${items.size}+)",
-                                        primary = false,
-                                        onClick = { loadMore() }
-                                    )
+                        if (hasMore) {
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "sport_load_more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 14.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isLoadingMore) {
+                                        CircularProgressIndicator(color = Color.White)
+                                    } else {
+                                        TvActionButton(
+                                            label = "Tải thêm (${items.size}+)",
+                                            primary = false,
+                                            onClick = { loadMore() }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -330,20 +373,23 @@ fun SportTvScreen(
 @Composable
 private fun SportMatchCard(
     match: MovieItem,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (focused) 1.04f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
         label = "sportScale"
     )
 
     val imageUrl = match.backdropUrl.ifBlank { match.posterUrl }
     val request = rememberThumbRequest(imageUrl)
 
-    val isLive = match.quality.contains("LIVE", ignoreCase = true) || match.title.contains("LIVE", ignoreCase = true) || match.title.startsWith("🔴")
+    val isLive = match.quality.contains("LIVE", ignoreCase = true) ||
+        match.title.contains("LIVE", ignoreCase = true) ||
+        match.title.startsWith("🔴")
     val cleanTitle = remember(match.title) { cleanSportTabLabel(match.title) }
     val cleanBadge = remember(match.quality, isLive) {
         val stripped = cleanSportTabLabel(match.quality)
@@ -390,16 +436,13 @@ private fun SportMatchCard(
         imageUrl.contains("apiv3.apifootball.com/badges", ignoreCase = true)
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .aspectRatio(16f / 9f)
-            .zIndex(if (focused) 4f else 0f)
+            .zIndex(if (focused) 3f else 0f)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-                shadowElevation = if (focused) 22f else 0f
-                shape = SportCardShape
-                clip = false
             }
             .clip(SportCardShape)
             .background(CinemaSurface)
@@ -418,9 +461,9 @@ private fun SportMatchCard(
             model = request,
             contentDescription = cleanTitle,
             contentScale = if (isCrestLogo) ContentScale.Fit else ContentScale.Crop,
+            alignment = Alignment.TopCenter,
             modifier = if (isCrestLogo) {
-                // Keep club crests strictly in the upper half so 2-line titles NEVER collide with logos
-                Modifier.fillMaxSize().padding(top = 12.dp, bottom = 72.dp, start = 64.dp, end = 64.dp)
+                Modifier.fillMaxSize().padding(top = 12.dp, bottom = 72.dp, start = 62.dp, end = 62.dp)
             } else {
                 Modifier.fillMaxSize()
             }
@@ -454,7 +497,7 @@ private fun SportMatchCard(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 11.dp, vertical = 9.dp)
         ) {
             Text(
                 text = cleanTitle,

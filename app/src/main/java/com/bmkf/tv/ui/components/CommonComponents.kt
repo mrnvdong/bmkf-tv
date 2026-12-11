@@ -2,12 +2,10 @@ package com.bmkf.tv.ui.components
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,7 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bmkf.tv.data.model.SourceId
-import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGlassRim
@@ -54,13 +52,10 @@ import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
 
 private val BadgeShape = RoundedCornerShape(6.dp)
-private val PillShape = RoundedCornerShape(50)
-private val SkeletonHeroShape = RoundedCornerShape(18.dp)
-private val SkeletonCardShape = RoundedCornerShape(12.dp)
+private val PillShape = RoundedCornerShape(8.dp)
+private val ChipShape = RoundedCornerShape(50)
+private val SkeletonCardShape = RoundedCornerShape(10.dp)
 
-/**
- * Refined, understated source tag used in section headings & detail views (no neon clutter on posters).
- */
 @Composable
 fun SourceBadge(
     source: SourceId,
@@ -71,8 +66,8 @@ fun SourceBadge(
     Box(
         modifier = modifier
             .clip(BadgeShape)
-            .background(accent.copy(alpha = 0.16f))
-            .border(1.dp, accent.copy(alpha = 0.42f), BadgeShape)
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.36f), BadgeShape)
             .padding(horizontal = if (compact) 7.dp else 10.dp, vertical = 3.dp)
     ) {
         Text(
@@ -80,17 +75,15 @@ fun SourceBadge(
             color = accent.copy(alpha = 0.95f),
             fontSize = if (compact) 10.sp else 11.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 0.4.sp,
             maxLines = 1
         )
     }
 }
 
 /**
- * Apple TV + Netflix signature pill CTA button.
- * - Primary unfocused: warm luminous soft white (`#E8ECF2`) or Crimson; focused: Pure `#FFFFFF` with crisp 1.06x spring lift!
- * - Secondary unfocused: frosted translucent glass; focused: Pure `#FFFFFF` with crisp dark text (classic tvOS focus flip!).
- * - Zero duplicate `.focusable()` — `.clickable(interactionSource)` handles focus & OK cleanly in 1 layer.
+ * Snappy, zero-lag Netflix TV / Apple TV+ action button.
+ * Pure solid white (#FFFFFF) belongs STRICTLY to the currently focused element (instant 3m visibility).
+ * Single focus node (zero duplicate `.focusable()`, zero expensive `shadowElevation` render passes).
  */
 @Composable
 fun TvActionButton(
@@ -104,8 +97,8 @@ fun TvActionButton(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+        targetValue = if (focused) 1.04f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
         label = "tvBtnScale"
     )
 
@@ -118,13 +111,10 @@ fun TvActionButton(
         primary -> Color.White.copy(alpha = 0.22f)
         else -> CinemaGlassPill
     }
-    val contentColor = when {
-        focused -> CinemaBackground
-        else -> Color.White
-    }
+    val contentColor = if (focused) CinemaBackground else Color.White
     val borderColor = when {
         focused -> Color.White
-        primary -> Color.White.copy(alpha = 0.36f)
+        primary -> Color.White.copy(alpha = 0.34f)
         else -> CinemaGlassRim
     }
 
@@ -135,9 +125,6 @@ fun TvActionButton(
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-                shadowElevation = if (focused) 16f else 0f
-                this.shape = shape
-                clip = false
             }
             .clip(shape)
             .background(bg)
@@ -148,8 +135,8 @@ fun TvActionButton(
                 onClick = onClick
             )
             .padding(
-                horizontal = if (isIconOnly) 11.dp else 22.dp,
-                vertical = if (isIconOnly) 11.dp else 11.dp
+                horizontal = if (isIconOnly) 11.dp else 20.dp,
+                vertical = 10.dp
             )
     ) {
         if (icon != null) {
@@ -157,7 +144,7 @@ fun TvActionButton(
                 imageVector = icon,
                 contentDescription = label.ifBlank { "Action" },
                 tint = contentColor,
-                modifier = Modifier.size(if (isIconOnly) 20.dp else 19.dp)
+                modifier = Modifier.size(19.dp)
             )
             if (label.isNotEmpty()) {
                 Spacer(Modifier.width(7.dp))
@@ -177,9 +164,7 @@ fun TvActionButton(
 }
 
 /**
- * Apple TV frosted glass filter pill.
- * Focused state is unmistakably pure white with dark ink; selected unfocused uses subtle tonal fill
- * (zero competing bright borders so D-pad cursor location is obvious from 3 meters away).
+ * Crisp Netflix/Apple TV filter chip — snappy 100ms focus, single pure-white focus cue.
  */
 @Composable
 fun TvFilterChip(
@@ -192,8 +177,8 @@ fun TvFilterChip(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
+        targetValue = if (focused) 1.04f else 1.0f,
+        animationSpec = tween(durationMillis = 100),
         label = "chipScale"
     )
 
@@ -209,8 +194,8 @@ fun TvFilterChip(
     }
     val borderColor = when {
         focused -> Color.White
-        selected -> Color.White.copy(alpha = 0.24f)
-        else -> Color.White.copy(alpha = 0.10f)
+        selected -> Color.White.copy(alpha = 0.28f)
+        else -> Color.White.copy(alpha = 0.09f)
     }
 
     Box(
@@ -220,15 +205,15 @@ fun TvFilterChip(
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(PillShape)
+            .clip(ChipShape)
             .background(bg)
-            .border(width = if (focused) 2.dp else 1.dp, color = borderColor, shape = PillShape)
+            .border(width = if (focused) 2.dp else 1.dp, color = borderColor, shape = ChipShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = 15.dp, vertical = 7.dp)
     ) {
         Text(
             text = label,
@@ -242,7 +227,7 @@ fun TvFilterChip(
 }
 
 /**
- * Apple TV cinematic skeleton loader (soft pulsing cinema cards instead of a bare centered spinner).
+ * Clean Netflix-layout Home skeleton: top 16:9 right billboard shimmer + 6 vertical poster placeholders.
  */
 @Composable
 fun HomeSkeletonLoading(modifier: Modifier = Modifier) {
@@ -251,7 +236,7 @@ fun HomeSkeletonLoading(modifier: Modifier = Modifier) {
         initialValue = 0.35f,
         targetValue = 0.72f,
         animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
+            animation = tween(850, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "skeletonAlpha"
@@ -261,39 +246,53 @@ fun HomeSkeletonLoading(modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(CinemaBackground),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
+            .background(CinemaBackground)
     ) {
-        // Full-bleed edge-to-edge Hero placeholder fading smoothly into obsidian canvas
+        // Upper 16:9 billboard skeleton
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(320.dp)
-                .background(shimmerColor)
-        )
-        // Shelf title + full-width 16:9 editorial row placeholders (zero right-edge dead void)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 42.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .height(276.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .width(200.dp)
-                    .height(18.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .align(Alignment.TopEnd)
+                    .height(276.dp)
+                    .aspectRatio(16f / 9f)
                     .background(shimmerColor)
             )
+            Column(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(Modifier.width(120.dp).height(14.dp).clip(RoundedCornerShape(4.dp)).background(shimmerColor))
+                Box(Modifier.width(300.dp).height(30.dp).clip(RoundedCornerShape(6.dp)).background(shimmerColor))
+                Box(Modifier.width(220.dp).height(16.dp).clip(RoundedCornerShape(4.dp)).background(shimmerColor))
+                Box(Modifier.width(320.dp).height(36.dp).clip(RoundedCornerShape(6.dp)).background(shimmerColor))
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Lower poster shelf skeleton
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(Modifier.width(170.dp).height(18.dp).clip(RoundedCornerShape(5.dp)).background(shimmerColor))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                repeat(4) {
+                repeat(6) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(126.dp)
+                            .aspectRatio(2f / 3f)
                             .clip(SkeletonCardShape)
                             .background(shimmerColor)
                     )
@@ -315,7 +314,8 @@ fun LoadingState(
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             CircularProgressIndicator(
                 color = Color.White,
-                strokeWidth = 3.dp,
+                trackColor = Color.White.copy(alpha = 0.16f),
+                strokeWidth = 3.5.dp,
                 modifier = Modifier.size(38.dp)
             )
             Spacer(Modifier.height(14.dp))

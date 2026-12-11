@@ -3,14 +3,10 @@ package com.bmkf.tv.ui.navigation
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,22 +18,24 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmarks
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SportsSoccer
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,55 +50,59 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.ui.screens.BrowseCategoryScreen
 import com.bmkf.tv.ui.screens.DetailScreen
 import com.bmkf.tv.ui.screens.HomeScreen
 import com.bmkf.tv.ui.screens.LibraryScreen
 import com.bmkf.tv.ui.screens.SearchScreen
 import com.bmkf.tv.ui.screens.SettingsScreen
-import com.bmkf.tv.ui.screens.SourcesScreen
 import com.bmkf.tv.ui.screens.SportTvScreen
 import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBackground
-import com.bmkf.tv.ui.theme.CinemaGlass
 import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGlassStrong
+import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 enum class TvNavTab(
     val label: String,
-    val icon: ImageVector
+    val icon: ImageVector,
+    val isSecondarySection: Boolean = false
 ) {
-    HOME("Trang chủ", Icons.Rounded.Home),
-    SPORT_TV("Sport TV", Icons.Rounded.SportsSoccer),
-    SOURCES("Kho phim", Icons.Rounded.GridView),
     SEARCH("Tìm kiếm", Icons.Rounded.Search),
+    HOME("Trang chủ", Icons.Rounded.Home),
+    MOVIES("Phim lẻ", Icons.Rounded.Movie),
+    SERIES("Phim bộ", Icons.Rounded.LiveTv),
     LIBRARY("Thư viện", Icons.Rounded.Bookmarks),
-    SETTINGS("Cài đặt", Icons.Rounded.Settings)
+    SPORT_TV("Sport TV", Icons.Rounded.SportsSoccer, isSecondarySection = true),
+    SETTINGS("Cài đặt", Icons.Rounded.Settings, isSecondarySection = true)
 }
 
-private val TopNavCapsuleShape = RoundedCornerShape(50)
-private val TopBarFadeScrim = Brush.verticalGradient(
-    0.0f to CinemaBackground.copy(alpha = 0.88f),
-    0.7f to CinemaBackground.copy(alpha = 0.42f),
+private val COLLAPSED_RAIL_WIDTH = 56.dp
+private val EXPANDED_RAIL_WIDTH = 220.dp
+private val RailItemShape = RoundedCornerShape(10.dp)
+private val RailRightFeather = Brush.horizontalGradient(
+    0.0f to CinemaBackground,
+    0.45f to CinemaBackground.copy(alpha = 0.72f),
     1.0f to Color.Transparent
 )
 
@@ -115,20 +117,16 @@ fun BmkfTvRoot(
 
     var currentTab by remember { mutableStateOf(TvNavTab.HOME) }
     var activeDetailMovie by remember { mutableStateOf<MovieItem?>(null) }
-    var sourcesInitialSource by remember { mutableStateOf(SourceId.KKPHIM) }
-    var sourcesInitialCatalog by remember { mutableStateOf<String?>(null) }
     var searchInitialQuery by remember { mutableStateOf("") }
     var isQuickLoading by remember { mutableStateOf(false) }
 
-    // Home scroll state controls graceful Apple TV top-bar reveal/hide
-    var homeAtTop by remember { mutableStateOf(true) }
-    var topNavHasFocus by remember { mutableStateOf(false) }
-    var scrollHomeToTopTick by remember { mutableStateOf(0) }
+    var railExpanded by remember { mutableStateOf(false) }
     var exitToastVisible by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
     val navFocusRequesters = remember { TvNavTab.entries.associateWith { FocusRequester() } }
-    val activeTabFocusRequester = navFocusRequesters[currentTab] ?: navFocusRequesters.getValue(TvNavTab.HOME)
+    val contentFocusRequester = remember { FocusRequester() }
+    val activeRailFocusRequester = navFocusRequesters[currentTab] ?: navFocusRequesters.getValue(TvNavTab.HOME)
 
     LaunchedEffect(searchShortcutTick) {
         if (searchShortcutTick > 0) {
@@ -144,27 +142,21 @@ fun BmkfTvRoot(
         }
     }
 
-    // Apple TV / Netflix Back button flow:
-    // Detail -> previous tab; Deep Home scroll -> glide back to top bar; Non-Home tab -> Home; Home top -> double-Back to exit
+    // Pure Netflix TV Back flow:
+    // Detail -> closes Detail; Non-Home content -> opens Left Rail; Left Rail (non-Home) -> Home; Home -> double-Back exits
     BackHandler(enabled = true) {
         when {
             activeDetailMovie != null -> {
                 activeDetailMovie = null
             }
+            !railExpanded -> {
+                runCatching { activeRailFocusRequester.requestFocus() }
+            }
             currentTab != TvNavTab.HOME -> {
                 currentTab = TvNavTab.HOME
-                homeAtTop = true
                 scope.launch {
-                    delay(80L)
-                    runCatching { navFocusRequesters[TvNavTab.HOME]?.requestFocus() }
-                }
-            }
-            !homeAtTop -> {
-                scrollHomeToTopTick += 1
-                homeAtTop = true
-                scope.launch {
-                    delay(120L)
-                    runCatching { navFocusRequesters[TvNavTab.HOME]?.requestFocus() }
+                    delay(60L)
+                    runCatching { contentFocusRequester.requestFocus() }
                 }
             }
             else -> {
@@ -246,7 +238,7 @@ fun BmkfTvRoot(
         AnimatedContent(
             targetState = activeDetailMovie,
             transitionSpec = {
-                fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
+                fadeIn(animationSpec = tween(160)) togetherWith fadeOut(animationSpec = tween(120))
             },
             label = "rootDetailTransition"
         ) { detailMovie ->
@@ -263,109 +255,120 @@ fun BmkfTvRoot(
                     }
                 )
             } else {
-                val showTopNav = currentTab != TvNavTab.HOME || homeAtTop || topNavHasFocus
-
                 Box(modifier = Modifier.fillMaxSize()) {
-                    // Main Full-Bleed Screen Area (100% viewport width!)
-                    AnimatedContent(
-                        targetState = currentTab,
-                        transitionSpec = {
-                            fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(120))
-                        },
-                        label = "tabTransition",
-                        modifier = Modifier.fillMaxSize()
-                    ) { tab ->
-                        when (tab) {
-                            TvNavTab.HOME -> HomeScreen(
-                                repository = app.repository,
-                                scrollToTopTick = scrollHomeToTopTick,
-                                topNavFocusRequester = activeTabFocusRequester,
-                                onScrollAtTopChanged = { homeAtTop = it },
-                                onOpenDetail = ::handleOpenItem,
-                                onQuickPlay = ::handleQuickPlay,
-                                onBrowseSource = { src, catId ->
-                                    if (src == SourceId.SPORT_TV) {
-                                        currentTab = TvNavTab.SPORT_TV
-                                    } else {
-                                        sourcesInitialSource = src
-                                        sourcesInitialCatalog = catId
-                                        currentTab = TvNavTab.SOURCES
-                                    }
-                                }
-                            )
-
-                            TvNavTab.SPORT_TV -> Box(modifier = Modifier.fillMaxSize().padding(top = 80.dp)) {
-                                SportTvScreen(
+                    // Main content area sits cleanly beside the 56dp rail — NEVER shifts when rail expands!
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = COLLAPSED_RAIL_WIDTH)
+                    ) {
+                        AnimatedContent(
+                            targetState = currentTab,
+                            transitionSpec = {
+                                fadeIn(animationSpec = tween(140)) togetherWith fadeOut(animationSpec = tween(100))
+                            },
+                            label = "tabTransition",
+                            modifier = Modifier.fillMaxSize()
+                        ) { tab ->
+                            when (tab) {
+                                TvNavTab.HOME -> HomeScreen(
                                     repository = app.repository,
-                                    onPlayLive = onLaunchPlayer
-                                )
-                            }
-
-                            TvNavTab.SOURCES -> Box(modifier = Modifier.fillMaxSize().padding(top = 80.dp)) {
-                                SourcesScreen(
-                                    repository = app.repository,
-                                    initialSource = sourcesInitialSource,
-                                    initialCatalogId = sourcesInitialCatalog,
-                                    onOpenDetail = ::handleOpenItem
-                                )
-                            }
-
-                            TvNavTab.SEARCH -> Box(modifier = Modifier.fillMaxSize().padding(top = 80.dp)) {
-                                SearchScreen(
-                                    repository = app.repository,
-                                    initialQuery = searchInitialQuery,
-                                    onOpenDetail = ::handleOpenItem
-                                )
-                            }
-
-                            TvNavTab.LIBRARY -> Box(modifier = Modifier.fillMaxSize().padding(top = 80.dp)) {
-                                LibraryScreen(
-                                    storage = app.storage,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester,
                                     onOpenDetail = ::handleOpenItem,
                                     onQuickPlay = ::handleQuickPlay
                                 )
-                            }
 
-                            TvNavTab.SETTINGS -> Box(modifier = Modifier.fillMaxSize().padding(top = 80.dp)) {
-                                SettingsScreen(
-                                    storage = app.storage
+                                TvNavTab.MOVIES -> BrowseCategoryScreen(
+                                    mediaType = MediaType.MOVIE,
+                                    repository = app.repository,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester,
+                                    onOpenDetail = ::handleOpenItem
+                                )
+
+                                TvNavTab.SERIES -> BrowseCategoryScreen(
+                                    mediaType = MediaType.SERIES,
+                                    repository = app.repository,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester,
+                                    onOpenDetail = ::handleOpenItem
+                                )
+
+                                TvNavTab.SEARCH -> SearchScreen(
+                                    repository = app.repository,
+                                    initialQuery = searchInitialQuery,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester,
+                                    onOpenDetail = ::handleOpenItem
+                                )
+
+                                TvNavTab.LIBRARY -> LibraryScreen(
+                                    storage = app.storage,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester,
+                                    onOpenDetail = ::handleOpenItem,
+                                    onQuickPlay = ::handleQuickPlay
+                                )
+
+                                TvNavTab.SPORT_TV -> SportTvScreen(
+                                    repository = app.repository,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester,
+                                    onPlayLive = onLaunchPlayer
+                                )
+
+                                TvNavTab.SETTINGS -> SettingsScreen(
+                                    storage = app.storage,
+                                    leftRailFocusRequester = activeRailFocusRequester,
+                                    contentFocusRequester = contentFocusRequester
                                 )
                             }
                         }
                     }
 
-                    // Floating Apple TV Frosted-Glass Top Pill Navigation Bar
-                    AnimatedVisibility(
-                        visible = showTopNav,
-                        enter = fadeIn(tween(200)) + slideInVertically(tween(220)) { -it / 2 },
-                        exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { -it / 2 },
-                        modifier = Modifier.align(Alignment.TopCenter)
-                    ) {
-                        AppleTvTopNavBar(
-                            currentTab = currentTab,
-                            focusRequesters = navFocusRequesters,
-                            onNavFocusChanged = { topNavHasFocus = it },
-                            onSelectTab = { tab ->
-                                if (tab != TvNavTab.SEARCH) searchInitialQuery = ""
-                                currentTab = tab
-                                if (tab == TvNavTab.HOME) homeAtTop = true
-                            }
+                    // Always-mounted Netflix TV Collapsible Left Navigation Rail (full-screen dim veil + 100% opaque rail when expanded!)
+                    if (railExpanded) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(9f)
+                                .background(CinemaBackground.copy(alpha = 0.68f))
                         )
                     }
+                    NetflixLeftNavRail(
+                        currentTab = currentTab,
+                        expanded = railExpanded,
+                        focusRequesters = navFocusRequesters,
+                        contentFocusRequester = contentFocusRequester,
+                        onExpandedChanged = { railExpanded = it },
+                        onSelectTab = { tab ->
+                            if (tab != TvNavTab.SEARCH) searchInitialQuery = ""
+                            val changed = currentTab != tab
+                            currentTab = tab
+                            scope.launch {
+                                delay(if (changed) 90L else 20L)
+                                runCatching { contentFocusRequester.requestFocus() }
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .zIndex(10f)
+                    )
                 }
             }
         }
 
-        // Clean Netflix/Apple TV quick-play loading veil
+        // Clean Netflix quick-play loading veil
         AnimatedVisibility(
             visible = isQuickLoading,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(150))
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(120))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(CinemaBackground.copy(alpha = 0.78f)),
+                    .background(CinemaBackground.copy(alpha = 0.74f)),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -374,36 +377,36 @@ fun BmkfTvRoot(
                         strokeWidth = 3.dp,
                         modifier = Modifier.size(38.dp)
                     )
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Text(
                         text = "Đang chuẩn bị phát...",
                         color = CinemaTextPrimary,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
             }
         }
 
-        // Subtle bottom-center exit confirmation toast
+        // Double-Back exit confirmation pill
         AnimatedVisibility(
             visible = exitToastVisible,
-            enter = fadeIn(tween(160)),
+            enter = fadeIn(tween(140)),
             exit = fadeOut(tween(200)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 28.dp)
+                .padding(bottom = 32.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .clip(TopNavCapsuleShape)
+                    .clip(RoundedCornerShape(50))
                     .background(CinemaGlassStrong)
-                    .border(1.dp, CinemaGlassRim, TopNavCapsuleShape)
-                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .border(1.dp, CinemaGlassRim, RoundedCornerShape(50))
+                    .padding(horizontal = 22.dp, vertical = 10.dp)
             ) {
                 Text(
-                    text = "Nhấn Back lần nữa để thoát BMKF TV",
-                    color = Color.White,
+                    text = "Nhấn Quay lại lần nữa để thoát BMKF TV",
+                    color = CinemaTextPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -413,148 +416,192 @@ fun BmkfTvRoot(
 }
 
 @Composable
-private fun AppleTvTopNavBar(
+private fun NetflixLeftNavRail(
     currentTab: TvNavTab,
+    expanded: Boolean,
     focusRequesters: Map<TvNavTab, FocusRequester>,
-    onNavFocusChanged: (Boolean) -> Unit,
-    onSelectTab: (TvNavTab) -> Unit
+    contentFocusRequester: FocusRequester,
+    onExpandedChanged: (Boolean) -> Unit,
+    onSelectTab: (TvNavTab) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    var clock by remember { mutableStateOf(formatTvClock()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            clock = formatTvClock()
-            delay(15_000L)
-        }
-    }
+    val railWidth by animateDpAsState(
+        targetValue = if (expanded) EXPANDED_RAIL_WIDTH else COLLAPSED_RAIL_WIDTH,
+        animationSpec = tween(durationMillis = 140),
+        label = "railWidth"
+    )
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(TopBarFadeScrim)
-            .padding(horizontal = 42.dp, vertical = 14.dp)
+    val primaryTabs = remember { TvNavTab.entries.filter { !it.isSecondarySection } }
+    val secondaryTabs = remember { TvNavTab.entries.filter { it.isSecondarySection } }
+
+    Row(
+        modifier = modifier.fillMaxHeight()
     ) {
-        // Left: Crisp Minimal Brand Wordmark (Apple TV+ style)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.align(Alignment.CenterStart)
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(railWidth)
+                .background(CinemaBackground)
+                .onFocusChanged { onExpandedChanged(it.hasFocus) }
+                .padding(vertical = 22.dp, horizontal = 10.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
+            // Subtle Brand Monogram
             Box(
                 modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(CinemaAccent)
-            )
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = "BMKF",
-                color = Color.White,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 1.2.sp
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(
-                text = "TV",
-                color = Color.White.copy(alpha = 0.58f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.8.sp
-            )
-        }
+                    .fillMaxWidth()
+                    .height(34.dp)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (expanded) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "BMKF",
+                            color = CinemaAccent,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Black
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "TV",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "B",
+                        color = CinemaAccent,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
+            }
 
-        // Center: Signature Apple TV Floating Frosted-Glass Pill Capsule
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .align(Alignment.Center)
-                .clip(TopNavCapsuleShape)
-                .background(CinemaGlass)
-                .border(1.dp, CinemaGlassRim, TopNavCapsuleShape)
-                .onFocusChanged { onNavFocusChanged(it.hasFocus) }
-                .padding(horizontal = 6.dp, vertical = 4.dp)
-        ) {
-            TvNavTab.entries.forEach { tab ->
-                TopNavPillItem(
-                    tab = tab,
-                    selected = tab == currentTab,
-                    focusRequester = focusRequesters[tab],
-                    onClick = { onSelectTab(tab) }
+            // Primary Cinema Tabs (Search, Home, Movies, Series, Library)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                primaryTabs.forEach { tab ->
+                    NetflixRailItem(
+                        tab = tab,
+                        selected = tab == currentTab,
+                        expanded = expanded,
+                        modifier = Modifier
+                            .focusRequester(focusRequesters.getValue(tab))
+                            .focusProperties { right = contentFocusRequester },
+                        onClick = { onSelectTab(tab) }
+                    )
+                }
+            }
+
+            // Secondary Section cleanly pushed to BOTTOM (Sport TV + Settings)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                HorizontalDivider(
+                    color = Color.White.copy(alpha = 0.14f),
+                    thickness = 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
                 )
+                secondaryTabs.forEach { tab ->
+                    NetflixRailItem(
+                        tab = tab,
+                        selected = tab == currentTab,
+                        expanded = expanded,
+                        modifier = Modifier
+                            .focusRequester(focusRequesters.getValue(tab))
+                            .focusProperties { right = contentFocusRequester },
+                        onClick = { onSelectTab(tab) }
+                    )
+                }
             }
         }
 
-        // Right: Quiet Ambient Clock
-        Text(
-            text = clock,
-            color = Color.White.copy(alpha = 0.72f),
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.align(Alignment.CenterEnd)
-        )
+        if (expanded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(96.dp)
+                    .background(RailRightFeather)
+            )
+        }
     }
 }
 
 @Composable
-private fun TopNavPillItem(
+private fun NetflixRailItem(
     tab: TvNavTab,
     selected: Boolean,
-    focusRequester: FocusRequester?,
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
-        label = "navPillScale"
-    )
 
     val bg = when {
         focused -> Color.White
-        selected -> Color.White.copy(alpha = 0.16f)
+        selected && expanded -> Color.White.copy(alpha = 0.14f)
         else -> Color.Transparent
     }
-    val fg = when {
+    val contentColor = when {
         focused -> CinemaBackground
         selected -> Color.White
-        else -> CinemaTextSecondary.copy(alpha = 0.78f)
+        else -> CinemaTextMuted
     }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
-        modifier = Modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(TopNavCapsuleShape)
+        horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center,
+        modifier = modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(RailItemShape)
             .background(bg)
-            .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 13.dp, vertical = 7.dp)
+            .padding(horizontal = if (expanded) 10.dp else 0.dp)
     ) {
+        // Subtle Netflix-style active indicator strip when collapsed & selected
+        if (selected && !focused && !expanded) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(20.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(CinemaAccent)
+            )
+            Spacer(Modifier.width(7.dp))
+        }
+
         Icon(
             imageVector = tab.icon,
             contentDescription = tab.label,
-            tint = fg,
-            modifier = Modifier.size(15.dp)
+            tint = contentColor,
+            modifier = Modifier.size(21.dp)
         )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = tab.label,
-            color = fg,
-            fontSize = 13.sp,
-            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 1
-        )
+
+        if (expanded) {
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = tab.label,
+                color = contentColor,
+                fontSize = 14.sp,
+                fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
-
-private fun formatTvClock(): String =
-    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())

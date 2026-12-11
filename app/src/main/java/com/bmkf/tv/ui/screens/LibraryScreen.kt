@@ -1,5 +1,8 @@
 package com.bmkf.tv.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,11 +14,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,33 +27,50 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bmkf.tv.data.model.MovieItem
+import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.storage.LocalStorage
 import com.bmkf.tv.ui.components.ContinueWatchingCard
 import com.bmkf.tv.ui.components.EmptyState
 import com.bmkf.tv.ui.components.PosterMovieCard
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
+import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 
+private const val CW_COLUMNS = 3
+private const val FAV_COLUMNS = 6
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     storage: LocalStorage,
+    leftRailFocusRequester: FocusRequester,
+    contentFocusRequester: FocusRequester,
     onOpenDetail: (MovieItem) -> Unit,
     onQuickPlay: (MovieItem) -> Unit = onOpenDetail
 ) {
-    val history by storage.history.collectAsState()
+    val rawHistory by storage.history.collectAsState()
     val favorites by storage.favorites.collectAsState()
+    val history = remember(rawHistory) {
+        rawHistory.filter { it.movie.source != SourceId.SPORT_TV || it.durationMs > 0L }
+    }
     var activeTab by remember { mutableIntStateOf(0) }
+    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 16.dp, bottomMargin = 24.dp)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 42.dp)
+            .background(CinemaBackground)
+            .padding(top = 22.dp, start = 28.dp, end = 28.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -85,6 +106,9 @@ fun LibraryScreen(
             TvFilterChip(
                 label = "Tiếp tục xem (${history.size})",
                 selected = activeTab == 0,
+                modifier = Modifier
+                    .focusRequester(contentFocusRequester)
+                    .focusProperties { left = leftRailFocusRequester },
                 onClick = { activeTab = 0 }
             )
             TvFilterChip(
@@ -103,18 +127,24 @@ fun LibraryScreen(
                     subtitle = "Các phim bạn xem sẽ tự động lưu tiến độ để phát tiếp ngay tại đây."
                 )
             } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 250.dp),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp, start = 4.dp, end = 4.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(history, key = { "hist_${it.movie.uniqueKey}" }) { entry ->
-                        ContinueWatchingCard(
-                            entry = entry,
-                            onClick = { onQuickPlay(entry.movie) }
-                        )
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(CW_COLUMNS),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        itemsIndexed(history, key = { _, e -> "hist_${e.movie.uniqueKey}" }) { idx, entry ->
+                            ContinueWatchingCard(
+                                entry = entry,
+                                cardWidth = 272.dp,
+                                modifier = if (idx % CW_COLUMNS == 0) {
+                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                } else Modifier,
+                                onClick = { onQuickPlay(entry.movie) }
+                            )
+                        }
                     }
                 }
             }
@@ -125,18 +155,24 @@ fun LibraryScreen(
                     subtitle = "Mở chi tiết phim bất kỳ và chọn 'Danh sách' để lưu lại."
                 )
             } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 148.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp, start = 4.dp, end = 4.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(favorites, key = { "fav_${it.uniqueKey}" }) { movie ->
-                        PosterMovieCard(
-                            movie = movie,
-                            onClick = { onOpenDetail(movie) }
-                        )
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(FAV_COLUMNS),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        itemsIndexed(favorites, key = { _, m -> "fav_${m.uniqueKey}" }) { idx, movie ->
+                            PosterMovieCard(
+                                movie = movie,
+                                cardWidth = 128.dp,
+                                modifier = if (idx % FAV_COLUMNS == 0) {
+                                    Modifier.focusProperties { left = leftRailFocusRequester }
+                                } else Modifier,
+                                onClick = { onOpenDetail(movie) }
+                            )
+                        }
                     }
                 }
             }

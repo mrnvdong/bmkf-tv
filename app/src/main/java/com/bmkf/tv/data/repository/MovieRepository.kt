@@ -4,6 +4,7 @@ import com.bmkf.tv.data.model.CatalogTab
 import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.GenreItem
 import com.bmkf.tv.data.model.HomeSection
+import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.MovieDetail
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PagedMovies
@@ -145,20 +146,101 @@ class MovieRepository(
                     if (fetched.isNotEmpty()) {
                         val snapshot = synchronized(lock) {
                             collectedBySource[source] = fetched
-                            interleave(ordered, collectedBySource)
+                            buildCuratedHome(collectedBySource)
                         }
-                        send(snapshot)
+                        if (snapshot.isNotEmpty()) {
+                            send(snapshot)
+                        }
                     }
                 }
             }
         }
 
-        val finalList = synchronized(lock) { interleave(ordered, collectedBySource) }
+        val finalList = synchronized(lock) { buildCuratedHome(collectedBySource) }
         if (finalList.isNotEmpty()) {
             cachedHomeKey = key
             cachedHome = CacheEntry(finalList, System.currentTimeMillis())
         }
         send(finalList)
+    }
+
+    /**
+     * Unified Netflix-style category browsing: merges & deduplicates movies across enabled movie
+     * sources so users browse by content/genre instead of juggling 6 technical scraper sources.
+     */
+    suspend fun getUnifiedBrowse(
+        mediaType: MediaType,
+        filterSlug: String? = null,
+        page: Int = 1
+    ): PagedMovies = coroutineScope {
+        val enabled = storage.settings.value.enabledSources
+        val calls: List<Pair<SourceId, suspend () -> PagedMovies>> = when {
+            filterSlug == "4k" -> buildList {
+                if (SourceId.SHOWBOX in enabled) {
+                    val cat = if (mediaType == MediaType.SERIES) "series|top" else "movie|top"
+                    add(SourceId.SHOWBOX to { getCatalog(SourceId.SHOWBOX, cat, page) })
+                }
+            }
+            filterSlug == "han-quoc" || filterSlug == "trung-quoc" -> buildList {
+                if (SourceId.KHOPHIM in enabled) {
+                    add(SourceId.KHOPHIM to { getCatalog(SourceId.KHOPHIM, filterSlug, page) })
+                }
+                if (SourceId.KKPHIM in enabled) {
+                    val cat = if (mediaType == MediaType.SERIES) "phim-bo" else "phim-le"
+                    add(SourceId.KKPHIM to { getCatalog(SourceId.KKPHIM, cat, page, genre = null) })
+                }
+            }
+            filterSlug == "hoat-hinh" -> buildList {
+                if (SourceId.KKPHIM in enabled) add(SourceId.KKPHIM to { getCatalog(SourceId.KKPHIM, "hoat-hinh", page) })
+                if (SourceId.K20 in enabled) add(SourceId.K20 to { getCatalog(SourceId.K20, "hoat-hinh", page) })
+                if (SourceId.KHOPHIM in enabled) add(SourceId.KHOPHIM to { getCatalog(SourceId.KHOPHIM, "hoat-hinh", page) })
+            }
+            else -> {
+                val cat = if (mediaType == MediaType.SERIES) "phim-bo" else "phim-le"
+                buildList {
+                    if (SourceId.COBEPHIM in enabled) add(SourceId.COBEPHIM to { getCatalog(SourceId.COBEPHIM, cat, page, genre = filterSlug) })
+                    if (SourceId.KKPHIM in enabled) add(SourceId.KKPHIM to { getCatalog(SourceId.KKPHIM, cat, page, genre = filterSlug) })
+                    if (SourceId.K20 in enabled) add(SourceId.K20 to { getCatalog(SourceId.K20, cat, page, genre = filterSlug) })
+                    if (filterSlug == null) {
+                        if (SourceId.VSMOV in enabled && mediaType == MediaType.MOVIE) {
+                            add(SourceId.VSMOV to { getCatalog(SourceId.VSMOV, "phim-le", page) })
+                        }
+                        if (SourceId.KHOPHIM in enabled) {
+                            add(SourceId.KHOPHIM to { getCatalog(SourceId.KHOPHIM, cat, page) })
+                        }
+                    }
+                }
+            }
+        }
+
+        val fetched = calls.map { (_, loader) ->
+            async {
+                withTimeoutOrNull(7_000L) { runCatching { loader() }.getOrNull() }
+            }
+        }.awaitAll().filterNotNull()
+
+        val interleaved = interleaveMoviesDeduplicated(fetched.map { it.items }, maxTotal = 36)
+        val hasMore = fetched.any { it.hasMore }
+        PagedMovies(items = interleaved, page = page, hasMore = hasMore)
+    }
+
+    /**
+     * Unified search returning ONE deduplicated movie grid plus live sports matches cleanly separated below.
+     */
+    suspend fun searchUnified(query: String): Pair<List<MovieItem>, List<MovieItem>> {
+        val bySource = searchAll(query, filterSource = null)
+        val movieOrder = listOf(
+            SourceId.COBEPHIM,
+            SourceId.KKPHIM,
+            SourceId.VSMOV,
+            SourceId.K20,
+            SourceId.KHOPHIM,
+            SourceId.SHOWBOX
+        )
+        val movieLists = movieOrder.mapNotNull { bySource[it]?.takeIf { list -> list.isNotEmpty() } }
+        val mergedMovies = interleaveMoviesDeduplicated(movieLists, maxTotal = 40)
+        val sportMatches = bySource[SourceId.SPORT_TV].orEmpty()
+        return mergedMovies to sportMatches
     }
 
     suspend fun getCatalogTabs(sourceId: SourceId): List<CatalogTab> {
@@ -328,16 +410,144 @@ class MovieRepository(
         return provider(detail.item.source).resolveStream(episode, detail)
     }
 
-    private fun interleave(
-        ordered: List<SourceId>,
+    /**
+     * Curates raw provider home sections into clean, content-first Netflix/Apple TV shelves:
+     * - Merges & deduplicates redundant "Mới cập nhật" / "Phim lẻ" / "Phim bộ" shelves across providers
+     * - Strips technical scraper prefixes ("CoBePhim •", "KKPhim •", etc.)
+     * - Guarantees Sport TV NEVER hijacks the Movie Hero and ALWAYS sits strictly at the bottom shelf
+     */
+    internal fun buildCuratedHome(
         bySource: Map<SourceId, List<HomeSection>>
     ): List<HomeSection> {
-        val lists = ordered.mapNotNull { bySource[it] }
+        val movieSourcesPresent = bySource.keys.any { it != SourceId.SPORT_TV }
+        if (!movieSourcesPresent) return emptyList()
+
+        val coBe = bySource[SourceId.COBEPHIM].orEmpty()
+        val kk = bySource[SourceId.KKPHIM].orEmpty()
+        val kho = bySource[SourceId.KHOPHIM].orEmpty()
+        val vs = bySource[SourceId.VSMOV].orEmpty()
+        val k20 = bySource[SourceId.K20].orEmpty()
+        val showBox = bySource[SourceId.SHOWBOX].orEmpty()
+        val sport = bySource[SourceId.SPORT_TV].orEmpty()
+
         val result = mutableListOf<HomeSection>()
-        val maxRows = lists.maxOfOrNull { it.size } ?: 0
-        for (i in 0 until maxRows) {
+        val usedKeys = HashSet<String>()
+
+        fun addShelf(id: String, title: String, source: SourceId, catalogId: String?, pools: List<List<MovieItem>>, maxItems: Int = 18) {
+            val merged = interleaveMoviesDeduplicated(pools, maxTotal = maxItems, excludeNormTitles = usedKeys)
+            if (merged.isNotEmpty()) {
+                merged.forEach { usedKeys.add(dedupKeyForMovie(it)) }
+                result += HomeSection(
+                    id = id,
+                    title = title,
+                    source = source,
+                    catalogId = catalogId,
+                    movies = merged
+                )
+            }
+        }
+
+        // 1. Thịnh hành hôm nay (CoBePhim Hot + KhoPhim Hot — richest ratings & backdrops for Netflix Hero!)
+        addShelf(
+            id = "curated_trending",
+            title = "Thịnh hành hôm nay",
+            source = SourceId.COBEPHIM,
+            catalogId = "hot",
+            pools = listOfNotNull(
+                coBe.firstOrNull { it.id == "cb_hot" }?.movies ?: coBe.firstOrNull()?.movies,
+                kho.firstOrNull { it.id == "kp_hot" }?.movies
+            )
+        )
+
+        // 2. Mới cập nhật (unified across KKPhim, VSMOV, NguonC, KhoPhim — 1 crisp shelf instead of 4!)
+        addShelf(
+            id = "curated_newest",
+            title = "Mới cập nhật",
+            source = SourceId.KKPHIM,
+            catalogId = "phim-moi-cap-nhat",
+            pools = listOfNotNull(
+                kk.firstOrNull { it.id == "kk_newest" }?.movies ?: kk.firstOrNull()?.movies,
+                vs.firstOrNull { it.id == "vs_newest" }?.movies ?: vs.firstOrNull()?.movies,
+                k20.firstOrNull { it.id == "nc_newest" }?.movies ?: k20.firstOrNull()?.movies,
+                kho.firstOrNull { it.id == "kp_newest" }?.movies ?: kho.firstOrNull()?.movies
+            )
+        )
+
+        // 3. Phim bộ đang hot (CoBePhim Weekly + NguonC Series)
+        addShelf(
+            id = "curated_series",
+            title = "Phim bộ đáng xem",
+            source = SourceId.K20,
+            catalogId = "phim-bo",
+            pools = listOfNotNull(
+                coBe.firstOrNull { it.id == "cb_weekly" }?.movies,
+                k20.firstOrNull { it.id == "nc_series" }?.movies
+            )
+        )
+
+        // 4. Phim lẻ đặc sắc (KKPhim + KhoPhim + VSMOV movies)
+        addShelf(
+            id = "curated_movies",
+            title = "Phim lẻ chọn lọc",
+            source = SourceId.KKPHIM,
+            catalogId = "phim-le",
+            pools = listOfNotNull(
+                kk.firstOrNull { it.id == "kk_movies" }?.movies,
+                kho.firstOrNull { it.id == "kp_movies" }?.movies,
+                vs.firstOrNull { it.id == "vs_movies" }?.movies
+            )
+        )
+
+        // 5. Chiếu rạp 4K Quốc tế (ShowBox 4K/1080p)
+        addShelf(
+            id = "curated_4k",
+            title = "Chiếu rạp Quốc tế 4K",
+            source = SourceId.SHOWBOX,
+            catalogId = "movie|top",
+            pools = showBox.map { it.movies }
+        )
+
+        // 6. Sport TV ALWAYS pushed strictly to the VERY BOTTOM shelf of Home!
+        if (sport.isNotEmpty()) {
+            val mergedSport = interleaveMoviesDeduplicated(sport.map { it.movies }, maxTotal = 16)
+            if (mergedSport.isNotEmpty()) {
+                result += HomeSection(
+                    id = "curated_sport_bottom",
+                    title = "Thể thao trực tiếp",
+                    source = SourceId.SPORT_TV,
+                    catalogId = "gv|football",
+                    movies = mergedSport
+                )
+            }
+        }
+
+        return result
+    }
+
+    private fun dedupKeyForMovie(movie: MovieItem): String {
+        val normTitle = normalizeCompareText(movie.title)
+        return if (normTitle.length >= 2) normTitle else movie.uniqueKey
+    }
+
+    internal fun interleaveMoviesDeduplicated(
+        lists: List<List<MovieItem>>,
+        maxTotal: Int = 24,
+        excludeNormTitles: Set<String> = emptySet()
+    ): List<MovieItem> {
+        if (lists.isEmpty()) return emptyList()
+        val seen = HashSet<String>(excludeNormTitles)
+        val result = ArrayList<MovieItem>(maxTotal.coerceAtMost(48))
+        val maxLen = lists.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
             for (list in lists) {
-                if (i < list.size) result += list[i]
+                if (i < list.size) {
+                    val m = list[i]
+                    val key = dedupKeyForMovie(m)
+                    if (seen.add(key)) {
+                        result += m
+                        if (result.size >= maxTotal) return result
+                    }
+                }
             }
         }
         return result

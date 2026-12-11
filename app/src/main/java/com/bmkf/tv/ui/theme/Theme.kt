@@ -5,25 +5,25 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-// Pure OLED Cinema & Apple TV Dark Palette
-val CinemaBackground = Color(0xFF050608)
-val CinemaSurface = Color(0xFF111319)
-val CinemaSurfaceElevated = Color(0xFF1B1F2A)
-val CinemaGlass = Color(0xCC181B23)
-val CinemaGlassStrong = Color(0xE812141B)
-val CinemaGlassPill = Color(0x26FFFFFF)
-val CinemaGlassRim = Color(0x24FFFFFF)
+// True Netflix TV & Apple TV+ Theater Dark Palette
+val CinemaBackground = Color(0xFF08090C)
+val CinemaSurface = Color(0xFF14161D)
+val CinemaSurfaceElevated = Color(0xFF1D202A)
+val CinemaGlass = Color(0xD912141B)
+val CinemaGlassStrong = Color(0xF00E1016)
+val CinemaGlassPill = Color(0x22FFFFFF)
+val CinemaGlassRim = Color(0x20FFFFFF)
 
-// Netflix Crimson & Warm Cinema Gold accents (used with restraint)
+// Netflix Crimson & Warm Cinema Gold accents (used with strict restraint)
 val CinemaAccent = Color(0xFFE50914)
 val CinemaGold = Color(0xFFF5C518)
 val CinemaLiveGreen = Color(0xFF22C55E)
 
 // Crisp 10-foot TV Typography Hierarchy
-val CinemaTextPrimary = Color(0xFFF8FAFC)
-val CinemaTextSecondary = Color(0xFFCBD5E1)
-val CinemaTextMuted = Color(0xFF8E97A8)
-val CinemaBorderSubtle = Color(0xFF242936)
+val CinemaTextPrimary = Color(0xFFF6F7F9)
+val CinemaTextSecondary = Color(0xFFC4CBD6)
+val CinemaTextMuted = Color(0xFF838C9E)
+val CinemaBorderSubtle = Color(0xFF252936)
 
 private val CinemaColorScheme = darkColorScheme(
     primary = Color.White,
