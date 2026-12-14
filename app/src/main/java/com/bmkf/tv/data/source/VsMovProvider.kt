@@ -103,13 +103,17 @@ class VsMovProvider(
     }
 
     override suspend fun resolveStream(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
+        val webOrigin = runCatching {
+            val uri = java.net.URI(baseUrl())
+            if (uri.scheme != null && uri.host != null) "${uri.scheme}://${uri.host}/" else "https://vsmov.com/"
+        }.getOrDefault("https://vsmov.com/")
         return StreamResolver.resolveDirectOrEmbed(
             label = episode.serverName.ifBlank { "VSMOV" },
             streamUrl = episode.streamUrl,
             embedUrl = episode.embedUrl,
             defaultHeaders = mapOf(
                 "User-Agent" to HttpClient.DEFAULT_USER_AGENT,
-                "Referer" to "https://vsmov.com/"
+                "Referer" to webOrigin
             ),
             k20BaseUrl = k20BaseUrlProvider()
         )

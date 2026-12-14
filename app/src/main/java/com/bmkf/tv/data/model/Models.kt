@@ -279,13 +279,13 @@ const val DEFAULT_SPORT_TV_URL =
 
 val DEFAULT_HIGHFLY_SPORT_URL: String = BuildConfig.DEFAULT_HIGHFLY_SPORT_URL
 
-const val DEFAULT_XOILAC_URL = "https://xoilacz.ca"
+const val DEFAULT_XOILAC_URL = "https://xoilaczlz.co"
 
-const val DEFAULT_GAVANG_URL = "https://gavang69.com/"
+const val DEFAULT_GAVANG_URL = "https://gavango.com/"
 
 const val DEFAULT_XOICHE_URL = "https://xoiche.live/"
 
-const val DEFAULT_COLATV_URL = "https://colatv111.live/"
+const val DEFAULT_COLATV_URL = "https://colatvwsi.cc/"
 
 const val DEFAULT_COBE_WEB_URL = "https://cobephim.rest"
 
@@ -300,7 +300,7 @@ val DEFAULT_KHOPHIM_API_KEY: String = BuildConfig.DEFAULT_KHOPHIM_API_KEY
 @Immutable
 @Serializable
 data class AppSettings(
-    val schemaVersion: Int = 9,
+    val schemaVersion: Int = 10,
     val enabledSources: Set<SourceId> = setOf(
         SourceId.KKPHIM,
         SourceId.VSMOV,
@@ -325,6 +325,9 @@ data class AppSettings(
     val gaVangUrl: String = DEFAULT_GAVANG_URL,
     val xoiCheUrl: String = DEFAULT_XOICHE_URL,
     val colaTvUrl: String = DEFAULT_COLATV_URL,
+    val autoSyncSourceDomains: Boolean = true,
+    val lastSourceSyncEpochMs: Long = 0L,
+    val lastAutoSyncedUrls: Map<String, String> = emptyMap(),
     val autoPlayNext: Boolean = true,
     val subtitleEnabled: Boolean = true,
     val subtitleTextScale: Float = 1.0f,

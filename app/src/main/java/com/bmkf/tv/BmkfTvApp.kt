@@ -9,8 +9,13 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.repository.MovieRepository
 import com.bmkf.tv.data.storage.LocalStorage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class BmkfTvApp : Application(), ImageLoaderFactory {
 
@@ -20,10 +25,15 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     lateinit var repository: MovieRepository
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         storage = LocalStorage(this)
         repository = MovieRepository(storage)
+        appScope.launch {
+            runCatching { SourceDirectorySync.syncNow(storage) }
+        }
     }
 
     override fun newImageLoader(): ImageLoader {

@@ -143,7 +143,7 @@ class LocalStorage(context: Context) {
         private const val KEY_HISTORY = "history_v1"
         private const val KEY_SETTINGS = "settings_v1"
         private const val MAX_HISTORY = 40
-        private const val CURRENT_SCHEMA_VERSION = 9
+        private const val CURRENT_SCHEMA_VERSION = 10
 
         internal fun migrateSettings(decoded: AppSettings, savedVersion: Int): AppSettings {
             val coBeNeedsUpgrade = decoded.coBeWebBaseUrl.isBlank() ||
@@ -151,8 +151,20 @@ class LocalStorage(context: Context) {
                 decoded.coBeWebBaseUrl.contains("cobephim.club", ignoreCase = true)
             val k20NeedsUpgrade = decoded.k20ManifestUrl.isBlank() ||
                 decoded.k20ManifestUrl.contains("sc.k-20.xyz", ignoreCase = true)
+            val xlNeedsUpgrade = decoded.xoiLacUrl.isBlank() ||
+                decoded.xoiLacUrl.contains("xoilacz.ca", ignoreCase = true)
+            val gvNeedsUpgrade = decoded.gaVangUrl.isBlank() ||
+                decoded.gaVangUrl.contains("gavang69.com", ignoreCase = true)
+            val clNeedsUpgrade = decoded.colaTvUrl.isBlank() ||
+                decoded.colaTvUrl.contains("colatv111.live", ignoreCase = true)
 
-            if (savedVersion >= CURRENT_SCHEMA_VERSION && !coBeNeedsUpgrade && !k20NeedsUpgrade) {
+            if (savedVersion >= CURRENT_SCHEMA_VERSION &&
+                !coBeNeedsUpgrade &&
+                !k20NeedsUpgrade &&
+                !xlNeedsUpgrade &&
+                !gvNeedsUpgrade &&
+                !clNeedsUpgrade
+            ) {
                 return decoded
             }
 
@@ -171,10 +183,10 @@ class LocalStorage(context: Context) {
                 khoPhimWebBaseUrl = decoded.khoPhimWebBaseUrl.ifBlank { DEFAULT_KHOPHIM_WEB_BASE },
                 sportTvUrl = decoded.sportTvUrl.ifBlank { DEFAULT_SPORT_TV_URL },
                 highFlySportUrl = decoded.highFlySportUrl.ifBlank { DEFAULT_HIGHFLY_SPORT_URL },
-                xoiLacUrl = decoded.xoiLacUrl.ifBlank { DEFAULT_XOILAC_URL },
-                gaVangUrl = decoded.gaVangUrl.ifBlank { DEFAULT_GAVANG_URL },
+                xoiLacUrl = if (xlNeedsUpgrade) DEFAULT_XOILAC_URL else decoded.xoiLacUrl,
+                gaVangUrl = if (gvNeedsUpgrade) DEFAULT_GAVANG_URL else decoded.gaVangUrl,
                 xoiCheUrl = decoded.xoiCheUrl.ifBlank { DEFAULT_XOICHE_URL },
-                colaTvUrl = decoded.colaTvUrl.ifBlank { DEFAULT_COLATV_URL }
+                colaTvUrl = if (clNeedsUpgrade) DEFAULT_COLATV_URL else decoded.colaTvUrl
             )
         }
     }

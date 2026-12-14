@@ -1,11 +1,18 @@
 # HANDOFF — BMKF TV (Android TV)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-11` — **Phiên bản:** `v3.2.0` (`versionCode = 16`), `schemaVersion = 9`.
-- **Trạng thái build, test & cài đặt TV:** 100% JUnit unit tests PASS + `0` cảnh báo `unslop-anything` (`detect.js`), biên dịch trên **Google Colab Pro** (`GDrive:ColabCache/android-cache.tar.zst`, đã dọn sạch file tạm & tắt VM). R8 Minified Release APK (`3.71 MB`, ký khớp `~/.android/debug.keystore`) đã lưu tại `/Users/dongnv/Downloads/BMKF-TV.apk` và cài sẵn trên **VINATV 4K** (`192.168.1.31:5555`), kiểm định đối chiếu trực tiếp với ảnh mẫu **Apple TV (tvOS 18)** đạt **SHIP — 100% PASS** mọi màn hình, `0` crash.
+- **Ngày cập nhật:** `2026-12-14` — **Phiên bản:** `v3.3.0` (`versionCode = 17`), `schemaVersion = 10`.
+- **Trạng thái build, test & cài đặt TV:**
+  - `assembleRelease` biên dịch trên **Google Colab Pro** (`GDrive:ColabCache/android-cache.tar.zst`, `BUILD SUCCESSFUL in 3m 12s`, đã tắt sạch VM `0` session), `aapt2` xác nhận `versionCode='17' versionName='3.3.0'`, `apksigner verify` PASS (v1/v2). R8 Minified Release APK (`3.72 MB`, ký khớp `~/.android/debug.keystore`) đã lưu tại `/Users/dongnv/Downloads/BMKF-TV.apk` và cài trực tiếp lên **VINATV 4K** (`192.168.1.31:5555`, `lastUpdateTime=2026-12-14 11:26:05`).
+  - JUnit `testDebugUnitTest` trong lần build trên đạt `31/32` PASS (`1` skipped là `LiveProvidersSmokeTest` khi `bmkf.liveSmoke=false`; `1` fail cũ ở `ProviderParsingTest.kt:861` do còn assert `schemaVersion == 9` — đã cập nhật lên `10` trong mã nguồn, cần chạy lại `testDebugUnitTest` ở lần build Colab kế tiếp).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
-## 2. Đã hoàn thành (Chuẩn kiến trúc Apple TV tvOS 18 — v3.2.0)
+## 2. Đã hoàn thành
+- **Tự động đồng bộ tên miền nguồn Phim & Bóng đá (`v3.3.0`, 2026-12-14):**
+  - Thêm `SourceDirectorySync.kt` + `SourceDirectorySyncTest.kt`: tự đồng bộ danh bạ 10 nguồn từ `https://car.nguyendong.cv/api/sources` (fallback `https://carhub-vf5.pages.dev/api/sources`) khi mở app (`BmkfTvApp.kt`), chỉ cập nhật URL đang khỏe và giữ nguyên manifest Stremio tùy chỉnh của người dùng.
+  - Nâng `AppSettings` lên `schemaVersion = 10` (`Models.kt`, `LocalStorage.kt`): cập nhật mặc định `xoilaczlz.co`, `gavango.com`, `colatvwsi.cc`, tự nâng cấp dữ liệu cũ từ `xoilacz.ca`/`gavang69.com`/`colatv111.live`; `VsMovProvider.kt` dùng Referer động theo domain hiện tại.
+  - `SettingsScreen.kt`: thêm công tắc *"Tự động cập nhật tên miền nguồn"* và nút *"Đồng bộ tên miền ngay"*.
+- **Chuẩn kiến trúc Apple TV tvOS 18 (`v3.2.0`):**
 - **Full-Bleed 100% 16:9 Cinema Hero & Detail (`HeroSpotlight.kt`, `HomeScreen.kt`, `DetailScreen.kt`):**
   - Ảnh nền phim tràn kín toàn bộ màn hình `1920×1080` (`16:9` thực, `Alignment.TopCenter`, tự chuyển `Fit` + nền ambient nếu nguồn chỉ có ảnh dọc `< 1.35`) — **0% cắt đầu/mặt**, không còn cột đen cố định ăn mép trái hay hộp poster đè nền.
   - Phủ chuyển sắc tối mượt nửa dưới kiểu tvOS 18; cụm tiêu đề + mô tả ngắn (rộng `45%` không đè cụm chấm tròn giữa) tự mờ đi (`alpha = 0`) khi bung sidebar hoặc cuộn xuống kệ dưới; nền tự hạ sáng `86%` obsidian khi cuộn xuống để toàn bộ phụ đề các kệ phim sắc nét tuyệt đối.

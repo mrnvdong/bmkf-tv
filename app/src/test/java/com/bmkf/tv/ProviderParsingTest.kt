@@ -858,7 +858,7 @@ class ProviderParsingTest {
             k20ManifestUrl = "https://sc.k-20.xyz/manifest.json"
         )
         val migrated = LocalStorage.migrateSettings(oldV8, savedVersion = 8)
-        assertEquals(9, migrated.schemaVersion)
+        assertEquals(10, migrated.schemaVersion)
         assertEquals(DEFAULT_COBE_WEB_URL, migrated.coBeWebBaseUrl)
         assertEquals(DEFAULT_NGUONC_API_URL, migrated.k20ManifestUrl)
 

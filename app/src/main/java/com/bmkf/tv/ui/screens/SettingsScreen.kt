@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -38,6 +39,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,7 +55,9 @@ import androidx.compose.ui.unit.sp
 import coil.Coil
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.VideoScaleMode
+import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.storage.LocalStorage
+import kotlinx.coroutines.launch
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.TvFilterChip
@@ -75,6 +79,7 @@ fun SettingsScreen(
     onRequestOpenMenu: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val settings by storage.settings.collectAsState()
 
     var kkUrl by remember(settings.kkPhimBaseUrl) { mutableStateOf(settings.kkPhimBaseUrl) }
@@ -248,10 +253,46 @@ fun SettingsScreen(
 
             item {
                 Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                    var isSyncingDomains by remember { mutableStateOf(false) }
+                    SettingsToggleRow(
+                        title = "Tự động cập nhật tên miền nguồn",
+                        subtitle = "Tự đồng bộ tên miền mới từ CarHub Worker khi nhà đài Phim/Bóng đá đổi domain",
+                        checked = settings.autoSyncSourceDomains,
+                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
+                        onToggle = {
+                            storage.updateSettings { it.copy(autoSyncSourceDomains = !it.autoSyncSourceDomains) }
+                        }
+                    )
+                    Spacer(Modifier.height(6.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        TvActionButton(
+                            label = if (isSyncingDomains) "Đang đồng bộ…" else "Đồng bộ tên miền ngay",
+                            icon = Icons.Rounded.Sync,
+                            primary = false,
+                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
+                            onClick = {
+                                if (isSyncingDomains) return@TvActionButton
+                                isSyncingDomains = true
+                                scope.launch {
+                                    val res = runCatching {
+                                        SourceDirectorySync.syncNow(storage, ignoreToggle = true)
+                                    }.getOrNull()
+                                    isSyncingDomains = false
+                                    savedBanner = if (res != null) {
+                                        if (res.changedFields.isNotEmpty()) {
+                                            "Đã cập nhật ${res.changedFields.size} tên miền mới (${res.healthyCount}/${res.totalCount} nguồn XANH)."
+                                        } else {
+                                            "Mọi nguồn đã là tên miền mới nhất (${res.healthyCount}/${res.totalCount} XANH)."
+                                        }
+                                    } else {
+                                        "Không thể kết nối máy chủ đồng bộ tên miền."
+                                    }
+                                }
+                            }
+                        )
                         TvActionButton(
                             label = if (showAdvancedUrls) "Ẩn cấu hình URL nâng cao" else "Cấu hình URL API nâng cao",
                             icon = if (showAdvancedUrls) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
