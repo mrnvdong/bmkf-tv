@@ -945,15 +945,20 @@ class MovieRepository(
             pools = showBox.map { it.movies }
         )
 
-        // 6. Sport TV ALWAYS pushed strictly to the VERY BOTTOM shelf of Home!
+        // 6. Sport TV ALWAYS pushed strictly to the VERY BOTTOM shelf of Home (using pre-merged 5-BLV match cards)!
         if (sport.isNotEmpty()) {
-            val mergedSport = interleaveMoviesDeduplicated(sport.map { it.movies }, maxTotal = 16)
+            val preMerged = sport.firstOrNull { it.id == "sport_merged_all" }?.movies.orEmpty()
+            val mergedSport = if (preMerged.isNotEmpty()) {
+                preMerged.take(16)
+            } else {
+                interleaveMoviesDeduplicated(sport.map { it.movies }, maxTotal = 16)
+            }
             if (mergedSport.isNotEmpty()) {
                 result += HomeSection(
                     id = "curated_sport_bottom",
-                    title = "Thể thao trực tiếp",
+                    title = "Thể thao trực tiếp · Gộp 5 Đài BLV",
                     source = SourceId.SPORT_TV,
-                    catalogId = "gv|football",
+                    catalogId = "all|merged",
                     movies = mergedSport
                 )
             }

@@ -21,8 +21,11 @@ object SportMatchMerger {
     const val MERGED_ID_PREFIX = "merged::"
     private const val MEMBER_DELIMITER = "|||"
 
+    private val LEADING_BRACKET_TAG_REGEX = Regex("""^\s*(?:\[[^\]]+]\s*|\([^)]+\)\s*)+""")
+    private val TRAILING_SCORE_PAREN_REGEX = Regex("""[\(\[]\s*\d{1,3}\s*[-:–]\s*\d{1,3}\s*[\)\]]""")
+    private val INLINE_SCORE_REGEX = Regex("""\b\d{1,2}\s*[-:]\s*\d{1,2}\b""")
     private val VS_SPLIT_REGEX = Regex(
-        """\s+(?:vs\.?|v\.s\.?|v|–|—|-)\s+""",
+        """\s+(?:vs\.?|v\.s\.?|v|–|—|-)\s+|\s+vs\.?\s*""",
         RegexOption.IGNORE_CASE
     )
     private val DATE_TIME_REGEX_1 = Regex("""(\d{1,2}):(\d{2})\s+(\d{1,2})/(\d{1,2})""")
@@ -109,7 +112,11 @@ object SportMatchMerger {
     }
 
     fun normalizeTeamToken(rawTeam: String): String {
-        val ascii = Normalizer.normalize(rawTeam.trim(), Normalizer.Form.NFD)
+        val noScore = rawTeam
+            .let { LEADING_BRACKET_TAG_REGEX.replace(it, " ") }
+            .let { TRAILING_SCORE_PAREN_REGEX.replace(it, " ") }
+            .let { INLINE_SCORE_REGEX.replace(it, " ") }
+        val ascii = Normalizer.normalize(noScore.trim(), Normalizer.Form.NFD)
             .replace(Regex("\\p{Mn}+"), "")
             .replace('đ', 'd')
             .replace('Đ', 'D')
@@ -118,7 +125,10 @@ object SportMatchMerger {
             .let { MULTI_SPACE_REGEX.replace(it, " ").trim() }
         if (cleaned.isEmpty()) return ""
 
-        val tokens = cleaned.split(' ').filter { it.isNotBlank() }
+        val tokens = cleaned.split(' ').filter { tok ->
+            tok.isNotBlank() && !tok.all(Char::isDigit)
+        }
+        if (tokens.isEmpty()) return ""
         // Keep youth/women markers ("u23", "u21", "u19", "w", "nu", "women") intact; drop generic "fc"/"clb" if > 1 token
         val filtered = if (tokens.size > 1) {
             tokens.filterNot { it in NOISE_CLUB_TOKENS }.ifEmpty { tokens }
@@ -129,12 +139,22 @@ object SportMatchMerger {
         return TEAM_ALIASES[joined] ?: joined
     }
 
+    fun sanitizeMatchDisplayTitle(rawTitle: String): String {
+        return rawTitle
+            .let { LEADING_BRACKET_TAG_REGEX.replace(it, "") }
+            .let { TRAILING_SCORE_PAREN_REGEX.replace(it, "") }
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+            .ifBlank { rawTitle.trim() }
+    }
+
     fun canonicalMatchSignature(
         title: String,
         kickoffHint: String = "",
         nowMs: Long = System.currentTimeMillis()
     ): String {
-        val parts = VS_SPLIT_REGEX.split(title.trim(), limit = 2)
+        val cleanTitle = sanitizeMatchDisplayTitle(title)
+        val parts = VS_SPLIT_REGEX.split(cleanTitle, limit = 2)
         val teamPairKey = if (parts.size == 2) {
             val a = normalizeTeamToken(parts[0])
             val b = normalizeTeamToken(parts[1])
@@ -298,6 +318,17 @@ object SportMatchMerger {
             val bestKickoff = members.firstNotNullOfOrNull {
                 it.item.episodeCurrent.takeIf { ep -> ep.isNotBlank() && !ep.equals("LIVE", true) }
             } ?: primary.episodeCurrent
+            val bestLiveScore = if (anyLive) {
+                members.firstNotNullOfOrNull { m ->
+                    TRAILING_SCORE_PAREN_REGEX.find(m.item.title)?.value?.trim()
+                }
+            } else null
+            val cleanBaseTitle = sanitizeMatchDisplayTitle(primary.title)
+            val mergedDisplayTitle = if (bestLiveScore != null) {
+                "$cleanBaseTitle $bestLiveScore"
+            } else {
+                cleanBaseTitle
+            }
 
             val providerNames = members.map { providerCompactName(it.providerKey) }
             val count = members.size
@@ -305,14 +336,19 @@ object SportMatchMerger {
             val qualityBadge = when {
                 anyLive && count > 1 -> "LIVE · $count ĐÀI"
                 anyLive -> "LIVE"
+                count > 1 && bestKickoff.isNotBlank() -> "$bestKickoff · $count ĐÀI"
                 count > 1 -> "$count ĐÀI BLV"
                 else -> primary.quality.ifBlank { bestKickoff }
             }
             val blvSummary = if (count > 1) {
-                "$count đài BLV: ${providerNames.joinToString(" · ")}"
+                "$count đài: ${providerNames.joinToString(" · ")}"
             } else {
                 providerDisplayNameForId(primary.id)
             }
+            val compactOrigin = listOfNotNull(
+                blvSummary,
+                primary.originTitle.takeIf { it.isNotBlank() }
+            ).joinToString(" · ")
 
             val kickoffEpoch = if (anyLive) {
                 0L
@@ -323,12 +359,14 @@ object SportMatchMerger {
             MergedSortable(
                 movie = primary.copy(
                     id = mergedId,
+                    title = mergedDisplayTitle,
+                    originTitle = compactOrigin,
                     posterUrl = bestHomeLogo,
                     backdropUrl = bestAwayLogo.ifBlank { bestHomeLogo },
                     quality = qualityBadge,
-                    episodeCurrent = if (anyLive) "LIVE" else bestKickoff,
+                    episodeCurrent = qualityBadge,
                     lang = blvSummary,
-                    description = "${primary.title} — $blvSummary"
+                    description = "$mergedDisplayTitle — $blvSummary"
                 ),
                 isLive = anyLive,
                 providerCount = count,

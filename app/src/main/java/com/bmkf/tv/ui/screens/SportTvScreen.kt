@@ -355,7 +355,13 @@ fun SportTvScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             AppleTvFormatBadge(
-                                text = if (isLive) "LIVE" else badge.ifBlank { "SPORT" },
+                                text = if (m != null && m.quality.contains("ĐÀI", true)) {
+                                    m.quality
+                                } else if (isLive) {
+                                    "LIVE"
+                                } else {
+                                    badge.ifBlank { "SPORT" }
+                                },
                                 isLive = isLive
                             )
                             val meta = listOfNotNull(
@@ -584,7 +590,12 @@ private fun AppleSportsMatchCard(
         homeArt.contains("thesports.com", true) ||
         awayArt.isNotBlank()
 
-    val rawBadge = cleanSportTabLabel(match.episodeCurrent.ifBlank { match.quality })
+    val preferredBadgeSource = if (match.quality.contains("ĐÀI", true)) {
+        match.quality
+    } else {
+        match.episodeCurrent.ifBlank { match.quality }
+    }
+    val rawBadge = cleanSportTabLabel(preferredBadgeSource)
     val isLive = match.quality.contains("LIVE", true) ||
         rawBadge.contains("LIVE", true) ||
         rawBadge.contains("'")

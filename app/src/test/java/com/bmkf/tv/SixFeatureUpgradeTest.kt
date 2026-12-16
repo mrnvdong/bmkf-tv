@@ -51,7 +51,7 @@ class SixFeatureUpgradeTest {
             MovieItem(
                 source = SourceId.SPORT_TV,
                 id = "xl::/truc-tiep/arsenal-manchester-united-123",
-                title = "CLB Arsenal vs MU",
+                title = "[Premier League] CLB Arsenal vs MU (2-1)",
                 quality = "22:30 16/12",
                 episodeCurrent = "22:30 16/12",
                 mediaType = MediaType.TV
@@ -76,6 +76,7 @@ class SixFeatureUpgradeTest {
         val senior = merged.first()
         assertTrue(SportMatchMerger.isMergedMatchId(senior.id))
         assertEquals("LIVE · 3 ĐÀI", senior.quality)
+        assertEquals("LIVE · 3 ĐÀI", senior.episodeCurrent)
         assertEquals("https://logo/ars.png", senior.posterUrl)
         assertEquals("https://logo/mu.png", senior.backdropUrl)
 
