@@ -133,7 +133,10 @@ data class EpisodeItem(
     fun findMatchingIndexIn(targetEpisodes: List<EpisodeItem>): Int {
         if (targetEpisodes.isEmpty()) return -1
         targetEpisodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { return it }
-        if (targetEpisodes.size == 1 && isFullMovieEpisodeLabel(name) && isFullMovieEpisodeLabel(targetEpisodes[0].name)) {
+        if (targetEpisodes.size == 1 &&
+            (isFullMovieEpisodeLabel(name) || episodeNumber <= 1) &&
+            (isFullMovieEpisodeLabel(targetEpisodes[0].name) || targetEpisodes[0].episodeNumber <= 1)
+        ) {
             return 0
         }
         if (slug.isNotBlank() && !slug.startsWith("showbox_")) {
@@ -247,10 +250,38 @@ internal fun isFullMovieEpisodeLabel(label: String): Boolean {
     val lower = label.trim().lowercase()
     return lower.isBlank() ||
         lower.contains("full") ||
+        lower.contains("multi-server") ||
+        lower.contains("quốc tế") ||
+        lower.contains("chính thức") ||
+        lower.contains("bản đẹp") ||
+        lower == "1" ||
+        lower == "01" ||
         lower == "hd" ||
         lower == "fhd" ||
+        lower == "4k" ||
+        lower == "1080p" ||
+        lower == "720p" ||
         lower == "vietsub" ||
-        lower == "thuyết minh"
+        lower == "thuyết minh" ||
+        lower == "lồng tiếng"
+}
+
+@Immutable
+@Serializable
+enum class VideoUpscaleMode(
+    val label: String,
+    val shortBadge: String,
+    val subtitle: String
+) {
+    OFF("Gốc (Tắt)", "", "Giữ nguyên độ phân giải gốc từ máy chủ (0% tải GPU)"),
+    FHD_1080P("Nâng 1080p FHD", "AI 1080p", "Khử mờ & tái tạo chi tiết sắc nét 480p/720p → 1080p"),
+    QHD_2K("Siêu nét 2K (CAS)", "AI 2K", "Nâng chi tiết 1080p → 2K bằng thuật toán FidelityFX CAS"),
+    CINEMA_2K("2K + Rạp chiếu", "2K HDR+", "Siêu nét 2K kết hợp tăng tương phản sâu & màu điện ảnh");
+
+    fun next(): VideoUpscaleMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
 }
 
 @Immutable
@@ -336,6 +367,7 @@ data class AppSettings(
     val subtitleEnabled: Boolean = true,
     val subtitleTextScale: Float = 1.0f,
     val defaultScaleMode: VideoScaleMode = VideoScaleMode.AUTO,
+    val defaultUpscaleMode: VideoUpscaleMode = VideoUpscaleMode.FHD_1080P,
     val safeColorMode: Boolean = true,
     val autoSwitchOnLag: Boolean = true,
     val hideAdultContent: Boolean = true,

@@ -113,6 +113,13 @@ class AiSubtitleController(
         }
     )
 
+    // Session RAM cache for parsed external .srt/.vtt tracks so toggling/switching subtitles is 0.0ms instant
+    private val directTrackCueCache: MutableMap<String, Array<TimedSubtitleCue>> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Array<TimedSubtitleCue>>(12, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Array<TimedSubtitleCue>>?): Boolean = size > 12
+        }
+    )
+
     private val _status = MutableStateFlow(AiSubtitleStatus())
     val status: StateFlow<AiSubtitleStatus> = _status.asStateFlow()
 
@@ -207,6 +214,86 @@ class AiSubtitleController(
                 if (latestEmbeddedOrigText == clean) {
                     latestEmbeddedViText = translated
                 }
+            }
+        }
+    }
+
+    /**
+     * Loads and displays an external `.srt` / `.vtt` [track] directly in the 60fps overlay
+     * WITHOUT touching ExoPlayer's MediaSource or reloading/rebuffering a single frame of video!
+     */
+    fun loadDirectExternalTrack(
+        track: SubtitleTrack,
+        onReady: ((cueCount: Int) -> Unit)? = null
+    ) {
+        activeJob?.cancel()
+        latestEmbeddedViText = ""
+        latestEmbeddedOrigText = ""
+
+        val ramCached = directTrackCueCache[track.url]
+        if (ramCached != null && ramCached.isNotEmpty()) {
+            synchronized(cuesLock) {
+                cues = ramCached
+            }
+            _status.value = AiSubtitleStatus(
+                isActive = true,
+                isDiscoveringOrLoading = false,
+                sourceTrackLabel = track.label,
+                translatedCues = ramCached.size,
+                totalCues = ramCached.size,
+                engineLabel = "direct-ram"
+            )
+            onReady?.invoke(ramCached.size)
+            return
+        }
+
+        synchronized(cuesLock) {
+            cues = emptyArray()
+        }
+        _status.value = AiSubtitleStatus(
+            isActive = true,
+            isDiscoveringOrLoading = true,
+            sourceTrackLabel = track.label
+        )
+
+        activeJob = scope.launch(Dispatchers.IO) {
+            try {
+                val rawSub = runCatching { HttpClient.getString(track.url) }.getOrNull().orEmpty()
+                val parsed = AiSubtitleEngine.parseSubtitleContent(rawSub)
+                if (parsed.isEmpty()) {
+                    _status.value = AiSubtitleStatus(
+                        isActive = false,
+                        isDiscoveringOrLoading = false,
+                        sourceTrackLabel = track.label,
+                        errorMessage = "Không đọc được dữ liệu phụ đề (${track.label})."
+                    )
+                    withContext(Dispatchers.Main) { onReady?.invoke(0) }
+                    return@launch
+                }
+                val directArray = parsed.map { it.copy(viText = it.sourceText) }.toTypedArray()
+                directTrackCueCache[track.url] = directArray
+                synchronized(cuesLock) {
+                    cues = directArray
+                }
+                _status.value = AiSubtitleStatus(
+                    isActive = true,
+                    isDiscoveringOrLoading = false,
+                    sourceTrackLabel = track.label,
+                    translatedCues = directArray.size,
+                    totalCues = directArray.size,
+                    engineLabel = "direct"
+                )
+                withContext(Dispatchers.Main) { onReady?.invoke(directArray.size) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _status.value = AiSubtitleStatus(
+                    isActive = false,
+                    isDiscoveringOrLoading = false,
+                    sourceTrackLabel = track.label,
+                    errorMessage = t.message
+                )
+                withContext(Dispatchers.Main) { onReady?.invoke(0) }
             }
         }
     }

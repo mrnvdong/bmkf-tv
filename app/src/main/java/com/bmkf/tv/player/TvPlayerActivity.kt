@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.KeyEvent
+import android.view.Surface
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -128,6 +130,7 @@ import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.model.VideoScaleMode
+import com.bmkf.tv.data.model.VideoUpscaleMode
 import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.MovieSpeedRegistry
@@ -179,6 +182,51 @@ private data class AudioTrackOption(
     val trackIndex: Int,
     val selected: Boolean
 )
+
+private data class EmbeddedTextTrackOption(
+    val id: String,
+    val label: String,
+    val group: TrackGroup,
+    val trackIndex: Int,
+    val selected: Boolean
+)
+
+private val PLAYER_SUBTITLE_SCALES = listOf(
+    0.85f to "Nhỏ",
+    1.0f to "Chuẩn",
+    1.25f to "Lớn",
+    1.5f to "Rất lớn"
+)
+
+private fun extractEmbeddedTextTrackOptions(tracks: Tracks): List<EmbeddedTextTrackOption> {
+    val result = mutableListOf<EmbeddedTextTrackOption>()
+    tracks.groups.forEachIndexed { gIdx, group ->
+        if (group.type != C.TRACK_TYPE_TEXT) return@forEachIndexed
+        for (tIdx in 0 until group.length) {
+            if (!group.isTrackSupported(tIdx)) continue
+            val fmt = group.getTrackFormat(tIdx)
+            val langRaw = fmt.language.orEmpty().trim().lowercase()
+            val langName = when {
+                langRaw.startsWith("vi") -> "Tiếng Việt (Nhúng)"
+                langRaw.startsWith("en") -> "English (Nhúng)"
+                langRaw.startsWith("zh") -> "Chinese (Nhúng)"
+                langRaw.startsWith("ko") -> "Korean (Nhúng)"
+                langRaw.startsWith("ja") -> "Japanese (Nhúng)"
+                !fmt.label.isNullOrBlank() -> "${fmt.label!!.trim()} (Nhúng)"
+                langRaw.isNotBlank() -> "${langRaw.uppercase()} (Nhúng)"
+                else -> "Phụ đề nhúng #${result.size + 1}"
+            }
+            result += EmbeddedTextTrackOption(
+                id = "txt_${gIdx}_$tIdx",
+                label = langName,
+                group = group.mediaTrackGroup,
+                trackIndex = tIdx,
+                selected = group.isTrackSelected(tIdx)
+            )
+        }
+    }
+    return result
+}
 
 private fun extractAudioTrackOptions(tracks: Tracks): List<AudioTrackOption> {
     val result = mutableListOf<AudioTrackOption>()
@@ -295,6 +343,13 @@ class TvPlayerActivity : AppCompatActivity() {
     private var keyHandler: ((KeyEvent) -> Boolean)? = null
     private var progressSaver: (() -> Unit)? = null
     private lateinit var playerView: PlayerView
+    private var glSuperResView: GlSuperResSurfaceView? = null
+    private var activeGlSurface: Surface? = null
+    private var activeGlBoundPlayer: ExoPlayer? = null
+    private var glHardwareUnsupported: Boolean = false
+    private var activeUpscaleMode: VideoUpscaleMode = VideoUpscaleMode.OFF
+    private var activeVideoSize: VideoSize = VideoSize.UNKNOWN
+    private var activeFallbackQuality: String = ""
     private var currentPlayer: ExoPlayer? = null
     private var retiredPlayer: ExoPlayer? = null
     private var deviceSupportsDv: Boolean = false
@@ -319,6 +374,8 @@ class TvPlayerActivity : AppCompatActivity() {
         val app = application as BmkfTvApp
         val settings = app.storage.settings.value
         deviceSupportsDv = VideoColorGuard.deviceSupportsDolbyVision(this)
+        activeUpscaleMode = settings.defaultUpscaleMode
+        activeFallbackQuality = payload.movie.quality
 
         val isLiveSport = payload.movie.source == SourceId.SPORT_TV
         val initialPlayer = createExoPlayer(
@@ -328,7 +385,7 @@ class TvPlayerActivity : AppCompatActivity() {
         )
         currentPlayer = initialPlayer
 
-        // Layer 0: Native Media3 PlayerView (MATCH_PARENT, hardware SurfaceView)
+        // Layer 0: Native Media3 PlayerView (MATCH_PARENT, hardware SurfaceView + GPU Super-Resolution overlay)
         playerView = PlayerView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -350,10 +407,44 @@ class TvPlayerActivity : AppCompatActivity() {
                     )
                 )
                 setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, 22f * settings.subtitleTextScale)
-                visibility = if (settings.subtitleEnabled) View.VISIBLE else View.GONE
+                visibility = View.GONE
             }
             player = initialPlayer
         }
+
+        val superResView = GlSuperResSurfaceView(
+            context = this,
+            onSurfaceReady = {
+                currentPlayer?.let { p ->
+                    syncVideoUpscaleOutput(p, activeUpscaleMode, activeVideoSize, activeFallbackQuality)
+                }
+            },
+            onGlFallbackRequired = {
+                glHardwareUnsupported = true
+                currentPlayer?.let { p ->
+                    syncVideoUpscaleOutput(p, VideoUpscaleMode.OFF, activeVideoSize, activeFallbackQuality)
+                }
+            }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+        }
+        glSuperResView = superResView
+        val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+        if (contentFrame != null) {
+            val videoIdx = playerView.videoSurfaceView?.let { contentFrame.indexOfChild(it) } ?: -1
+            if (videoIdx >= 0) {
+                contentFrame.addView(superResView, videoIdx + 1)
+            } else {
+                contentFrame.addView(superResView)
+            }
+        } else {
+            playerView.addView(superResView)
+        }
+        syncVideoUpscaleOutput(initialPlayer, activeUpscaleMode, activeVideoSize, activeFallbackQuality)
 
         // Layer 1: Transparent ComposeView strictly for HUD & TV Remote drawers
         val hudComposeView = ComposeView(this).apply {
@@ -381,8 +472,11 @@ class TvPlayerActivity : AppCompatActivity() {
                             val old = currentPlayer
                             old?.playWhenReady = false
                             old?.stop()
+                            activeGlSurface?.let { s -> runCatching { old?.clearVideoSurface(s) } }
+                            activeGlBoundPlayer = null
                             playerView.player = newPlayer
                             currentPlayer = newPlayer
+                            syncVideoUpscaleOutput(newPlayer, activeUpscaleMode, activeVideoSize, activeFallbackQuality)
                             retiredPlayer?.release()
                             retiredPlayer = old
                             newPlayer
@@ -394,6 +488,9 @@ class TvPlayerActivity : AppCompatActivity() {
                             }
                         },
                         onApplyAspect = ::applyAspectToPlayerView,
+                        onApplyUpscale = { player, mode, vSize ->
+                            syncVideoUpscaleOutput(player, mode, vSize, activeFallbackQuality)
+                        },
                         onRegisterKeyHandler = { keyHandler = it },
                         onRegisterProgressSaver = { progressSaver = it },
                         onOpenWebFallback = { url, referer, title ->
@@ -485,8 +582,67 @@ class TvPlayerActivity : AppCompatActivity() {
         }
 
         playerView.videoSurfaceView?.requestLayout()
+        glSuperResView?.requestLayout()
         playerView.requestLayout()
         return resolved
+    }
+
+    private fun syncVideoUpscaleOutput(
+        player: ExoPlayer,
+        mode: VideoUpscaleMode,
+        videoSize: VideoSize,
+        fallbackQualityHint: String
+    ): SuperResParams {
+        activeUpscaleMode = mode
+        if (videoSize.width > 0 && videoSize.height > 0) {
+            activeVideoSize = videoSize
+        }
+        val metrics = resources.displayMetrics
+        val panelW = playerView.width.takeIf { it > 0 } ?: metrics.widthPixels
+        val panelH = playerView.height.takeIf { it > 0 } ?: metrics.heightPixels
+        val effectiveMode = if (glHardwareUnsupported) VideoUpscaleMode.OFF else mode
+
+        val params = VideoSuperResolutionMath.computeParams(
+            mode = effectiveMode,
+            sourceWidth = activeVideoSize.width,
+            sourceHeight = activeVideoSize.height,
+            displayWidth = panelW,
+            displayHeight = panelH,
+            fallbackQualityHint = fallbackQualityHint
+        )
+
+        val glView = glSuperResView
+        if (params.active && glView != null) {
+            runCatching { glView.holder.setFixedSize(params.targetWidth, params.targetHeight) }
+            glView.updateUpscaleParameters(params, activeVideoSize.width, activeVideoSize.height)
+            if (glView.visibility != View.VISIBLE) {
+                glView.visibility = View.VISIBLE
+                runCatching { glView.onResume() }
+            }
+            val surf = glView.outputSurface
+            if (surf != null && surf.isValid && (activeGlSurface !== surf || activeGlBoundPlayer !== player)) {
+                (playerView.videoSurfaceView as? SurfaceView)?.let { sv ->
+                    runCatching { player.clearVideoSurfaceView(sv) }
+                }
+                runCatching { player.setVideoSurface(surf) }
+                activeGlSurface = surf
+                activeGlBoundPlayer = player
+            }
+        } else {
+            if (activeGlSurface != null) {
+                activeGlSurface?.let { surf -> runCatching { player.clearVideoSurface(surf) } }
+                activeGlSurface = null
+                (playerView.videoSurfaceView as? SurfaceView)?.let { sv ->
+                    runCatching { player.setVideoSurfaceView(sv) }
+                }
+                activeGlBoundPlayer = player
+            }
+            if (glView != null && glView.visibility != View.GONE) {
+                runCatching { glView.onPause() }
+                glView.visibility = View.GONE
+            }
+        }
+        return params
     }
 
     private fun computeNaturalAspectRatio(videoSize: VideoSize): Float? {
@@ -509,6 +665,9 @@ class TvPlayerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (glSuperResView?.visibility == View.VISIBLE) {
+            runCatching { glSuperResView?.onResume() }
+        }
         hideSystemBars()
     }
 
@@ -518,12 +677,20 @@ class TvPlayerActivity : AppCompatActivity() {
         runCatching { progressSaver?.invoke() }
         currentPlayer?.playWhenReady = false
         currentPlayer?.pause()
+        if (glSuperResView?.visibility == View.VISIBLE) {
+            runCatching { glSuperResView?.onPause() }
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
         progressSaver = null
         keyHandler = null
+        activeGlSurface?.let { surf -> runCatching { currentPlayer?.clearVideoSurface(surf) } }
+        activeGlSurface = null
+        activeGlBoundPlayer = null
+        glSuperResView?.releaseVideoSurface()
+        glSuperResView = null
         playerView.player = null
         retiredPlayer?.release()
         retiredPlayer = null
@@ -564,6 +731,7 @@ private fun TvPlayerHudOverlay(
     onRebuildPlayer: (preferSoftwareVideo: Boolean) -> ExoPlayer,
     onReleaseRetiredPlayer: (ExoPlayer) -> Unit,
     onApplyAspect: (VideoScaleMode, VideoSize) -> ResolvedAspectConfig,
+    onApplyUpscale: (ExoPlayer, VideoUpscaleMode, VideoSize) -> SuperResParams,
     onRegisterKeyHandler: ((KeyEvent) -> Boolean) -> Unit,
     onRegisterProgressSaver: (() -> Unit) -> Unit,
     onOpenWebFallback: (url: String, referer: String, title: String) -> Unit,
@@ -608,18 +776,52 @@ private fun TvPlayerHudOverlay(
 
     var subtitlesEnabled by remember { mutableStateOf(settings.subtitleEnabled) }
     var selectedSubtitleIdx by remember { mutableIntStateOf(0) }
+    var selectedEmbeddedTextId by remember { mutableStateOf<String?>(null) }
+    var useDirectExternalSubtitleOverlay by remember { mutableStateOf(false) }
+    var subtitleOffsetMs by remember { mutableLongStateOf(0L) }
+    var subtitleScale by remember { mutableFloatStateOf(settings.subtitleTextScale) }
     var aiDisplayMode by remember { mutableStateOf<AiSubDisplayMode?>(null) }
     var lastAutoSubSetupKey by remember { mutableStateOf("") }
     val aiController = remember { AiSubtitleController(app.cacheDir, scope) }
     val aiStatus by aiController.status.collectAsState()
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
+    var embeddedTextTracks by remember { mutableStateOf<List<EmbeddedTextTrackOption>>(emptyList()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var scaleMode by remember { mutableStateOf(settings.defaultScaleMode) }
+    var upscaleMode by remember { mutableStateOf(settings.defaultUpscaleMode) }
     var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
     var aspectStatusBadge by remember { mutableStateOf(settings.defaultScaleMode.label) }
+    var superResBadge by remember {
+        mutableStateOf(
+            VideoSuperResolutionMath.computeParams(
+                mode = settings.defaultUpscaleMode,
+                sourceWidth = 0,
+                sourceHeight = 0,
+                displayWidth = 1920,
+                displayHeight = 1080,
+                fallbackQualityHint = payload.movie.quality
+            ).hudResolutionBadge
+        )
+    }
 
     var nextEpisodeCountdown by remember { mutableIntStateOf(-1) }
-    var pendingResumeMs by remember { mutableLongStateOf(payload.resumePositionMs) }
+    val resumeGuard = remember {
+        val initialPos = if (!isLiveSport && payload.resumePositionMs > 0L) {
+            payload.resumePositionMs
+        } else if (!isLiveSport) {
+            val saved = app.storage.getWatchProgress(payload.movie.uniqueKey)
+            val initEp = payload.servers.getOrNull(payload.initialServerIndex)
+                ?.episodes?.getOrNull(payload.initialEpisodeIndex)
+            if (saved != null && initEp != null && saved.findMatchingEpisodeIndex(listOf(initEp)) == 0) {
+                saved.positionMs
+            } else {
+                0L
+            }
+        } else {
+            0L
+        }
+        PlayerResumeGuard(initialPos)
+    }
 
     val seekAccelerator = remember { SeekAccelerator() }
     val playPauseFocusRequester = remember { FocusRequester() }
@@ -654,11 +856,14 @@ private fun TvPlayerHudOverlay(
 
     fun persistProgress(playerSnapshot: ExoPlayer = exoPlayer) {
         val ep = currentEpisode ?: return
-        val pos = playerSnapshot.currentPosition.coerceAtLeast(0L)
         val dur = playerSnapshot.duration.coerceAtLeast(0L)
         // Ephemeral live sports channels (no VOD duration) should not pollute Netflix "Tiếp tục xem"
         if (isLiveSport && dur <= 0L) return
-        if (pos > 3_000L || dur > 0L) {
+        val pos = resumeGuard.safePositionToPersist(
+            livePlayerPosMs = playerSnapshot.currentPosition,
+            playbackState = playerSnapshot.playbackState
+        )
+        if (pos > 3_000L || (dur > 0L && pos > 0L)) {
             app.storage.saveWatchProgress(
                 WatchHistoryEntry(
                     movie = payload.movie,
@@ -681,6 +886,78 @@ private fun TvPlayerHudOverlay(
         aspectStatusBadge = resolved.statusBadge
     }
 
+    fun applyCurrentUpscale(
+        mode: VideoUpscaleMode = upscaleMode,
+        size: VideoSize = lastVideoSize,
+        targetPlayer: ExoPlayer = exoPlayer
+    ) {
+        val params = onApplyUpscale(targetPlayer, mode, size)
+        superResBadge = params.hudResolutionBadge
+    }
+
+    /**
+     * Zero-reload subtitle switcher: toggles/loads external `.srt`/`.vtt` tracks in our 60fps
+     * Compose overlay OR switches embedded MKV/HLS `C.TRACK_TYPE_TEXT` tracks via TrackSelector
+     * WITHOUT ever calling `prepareStream` or dropping 1ms of video buffer!
+     */
+    fun applyZeroReloadSubtitleSelection(
+        enabled: Boolean,
+        externalTrackIdx: Int = selectedSubtitleIdx,
+        embeddedOpt: EmbeddedTextTrackOption? = null,
+        showToast: Boolean = false
+    ) {
+        aiDisplayMode = null
+        subtitlesEnabled = enabled
+
+        if (!enabled) {
+            useDirectExternalSubtitleOverlay = false
+            selectedEmbeddedTextId = null
+            aiController.reset()
+            playerView.subtitleView?.visibility = View.GONE
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            if (showToast) toastBadgeText = "Đã tắt phụ đề"
+            return
+        }
+
+        val currentSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
+        if (embeddedOpt == null && currentSubs.isNotEmpty()) {
+            val safeIdx = externalTrackIdx.coerceIn(0, currentSubs.lastIndex)
+            val chosen = currentSubs[safeIdx]
+            selectedSubtitleIdx = safeIdx
+            selectedEmbeddedTextId = null
+            useDirectExternalSubtitleOverlay = true
+            playerView.subtitleView?.visibility = View.GONE
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            aiController.loadDirectExternalTrack(chosen) { count ->
+                if (showToast && count > 0) {
+                    toastBadgeText = "Phụ đề: ${chosen.label}"
+                }
+            }
+        } else {
+            useDirectExternalSubtitleOverlay = false
+            aiController.reset()
+            selectedEmbeddedTextId = embeddedOpt?.id
+            val builder = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            if (embeddedOpt != null) {
+                builder.setOverrideForType(TrackSelectionOverride(embeddedOpt.group, embeddedOpt.trackIndex))
+            }
+            exoPlayer.trackSelectionParameters = builder.build()
+            playerView.subtitleView?.visibility = View.VISIBLE
+            if (showToast) {
+                toastBadgeText = embeddedOpt?.let { "Phụ đề: ${it.label}" } ?: "Đã bật phụ đề tích hợp"
+            }
+        }
+    }
+
     fun prepareStream(source: StreamSource, startPositionMs: Long, targetPlayer: ExoPlayer = exoPlayer) {
         if (source.isWebViewFallback) {
             val referer = source.headers["Referer"].orEmpty()
@@ -692,6 +969,7 @@ private fun TvPlayerHudOverlay(
         errorMessage = null
         isBuffering = true
         audioTracks = emptyList()
+        embeddedTextTracks = emptyList()
 
         val okHttpFactory = OkHttpDataSource.Factory(HttpClient.okHttp).apply {
             val headers = HashMap<String, String>()
@@ -722,38 +1000,29 @@ private fun TvPlayerHudOverlay(
             )
         }
 
-        val useBuiltInSubtitleView = subtitlesEnabled && aiDisplayMode == null
-        if (useBuiltInSubtitleView && source.subtitles.isNotEmpty()) {
-            val chosen = source.subtitles.getOrNull(selectedSubtitleIdx) ?: source.subtitles.first()
-            val subMime = when {
-                chosen.mimeType.isNotBlank() -> chosen.mimeType
-                chosen.url.contains(".srt", ignoreCase = true) -> MimeTypes.APPLICATION_SUBRIP
-                else -> MimeTypes.TEXT_VTT
-            }
-            val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(chosen.url))
-                .setMimeType(subMime)
-                .setLanguage(chosen.language)
-                .setLabel(chosen.label)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            mediaItemBuilder.setSubtitleConfigurations(listOf(subConfig))
-        }
-
-        playerView.subtitleView?.visibility = if (useBuiltInSubtitleView) View.VISIBLE else View.GONE
+        // External subtitles are rendered via our zero-reload overlay; embedded text uses SubtitleView only when active
+        val showNativeEmbeddedSubView = subtitlesEnabled && aiDisplayMode == null && source.subtitles.isEmpty()
+        playerView.subtitleView?.visibility = if (showNativeEmbeddedSubView) View.VISIBLE else View.GONE
 
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
-        targetPlayer.setMediaSource(mediaSource)
-        targetPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
-        if (startPositionMs > 5_000L) {
-            targetPlayer.seekTo(startPositionMs)
+        if (!isLiveSport && startPositionMs > PlayerResumeGuard.MIN_VALID_RESUME_MS) {
+            targetPlayer.setMediaSource(mediaSource, startPositionMs)
+        } else {
+            targetPlayer.setMediaSource(mediaSource)
         }
+        targetPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
         targetPlayer.prepare()
         targetPlayer.playWhenReady = isInForeground()
+        applyCurrentUpscale(upscaleMode, lastVideoSize, targetPlayer)
     }
 
     fun switchDecoderMode(useSoftware: Boolean) {
+        val resume = resumeGuard.captureForSourceSwitch(
+            livePlayerPosMs = exoPlayer.currentPosition,
+            playbackState = exoPlayer.playbackState,
+            isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+        )
         persistProgress(exoPlayer)
-        val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
         preferSoftwareDecoder = useSoftware
         val rebuilt = onRebuildPlayer(useSoftware)
         exoPlayer = rebuilt
@@ -783,26 +1052,33 @@ private fun TvPlayerHudOverlay(
         }
         if (candidateServers.isEmpty()) return false
 
-        fun matchEpisodeInServer(srvIdx: Int): Int {
+        fun canMatchServer(srvIdx: Int): Boolean {
             val targetEps = payload.servers[srvIdx].episodes
-            val matched = currentEpisode?.findMatchingIndexIn(targetEps) ?: -1
-            if (matched >= 0) return matched
-            return if (targetEps.size == 1 && episodes.size == 1) 0 else -1
+            if ((currentEpisode?.findMatchingIndexIn(targetEps) ?: -1) >= 0) return true
+            if (payload.movie.mediaType == com.bmkf.tv.data.model.MediaType.MOVIE) return targetEps.isNotEmpty()
+            return (targetEps.size == 1 && episodes.size == 1) || episodeIndex in targetEps.indices
         }
 
         // Prefer Direct Native ExoPlayer servers over WebView-only fallback servers
         val chosenSrvIdx = candidateServers.firstOrNull { idx ->
-            matchEpisodeInServer(idx) >= 0 &&
+            canMatchServer(idx) &&
                 MovieSpeedRegistry.isDirectPlayableServer(payload.servers[idx], payload.movie.source)
         } ?: candidateServers.firstOrNull { idx ->
-            matchEpisodeInServer(idx) >= 0
+            canMatchServer(idx)
         } ?: return false
 
-        val chosenEpIdx = matchEpisodeInServer(chosenSrvIdx).coerceAtLeast(0)
-        val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs)
-        pendingResumeMs = resume
+        val switchRes = resumeGuard.resolveServerSwitch(
+            mediaType = payload.movie.mediaType,
+            currentEpisode = currentEpisode,
+            currentEpisodeIndex = episodeIndex,
+            currentServerEpisodes = episodes,
+            targetServerEpisodes = payload.servers[chosenSrvIdx].episodes,
+            livePlayerPosMs = exoPlayer.currentPosition,
+            playbackState = exoPlayer.playbackState,
+            isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+        )
         rebufferTimestamps = emptyList()
-        episodeIndex = chosenEpIdx
+        episodeIndex = switchRes.targetEpisodeIndex
         serverIndex = chosenSrvIdx
         toastBadgeText = "$reasonToast → ${cleanPlayerServerName(payload.servers[chosenSrvIdx].serverName)}"
         return true
@@ -820,10 +1096,14 @@ private fun TvPlayerHudOverlay(
             idx !in nextMarked && !streams[idx].isWebViewFallback
         }
         if (candidateIdx != null) {
+            val resume = resumeGuard.captureForSourceSwitch(
+                livePlayerPosMs = exoPlayer.currentPosition,
+                playbackState = exoPlayer.playbackState,
+                isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+            )
             activeStreamIndex = candidateIdx
             rebufferTimestamps = emptyList()
             toastBadgeText = reasonToast
-            val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
             prepareStream(streams[candidateIdx], resume)
             return true
         }
@@ -877,8 +1157,12 @@ private fun TvPlayerHudOverlay(
             isBenchmarking = false
             if (!isInForeground()) return@launch
             val bestIdx = ranked.indexOfFirst { !it.isWebViewFallback }.takeIf { it >= 0 } ?: 0
+            val resume = resumeGuard.captureForSourceSwitch(
+                livePlayerPosMs = exoPlayer.currentPosition,
+                playbackState = exoPlayer.playbackState,
+                isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+            )
             activeStreamIndex = bestIdx
-            val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
             prepareStream(ranked[bestIdx], resume)
             toastBadgeText = "Đã chọn luồng nhanh nhất: ${ranked[bestIdx].qualityLabel.ifBlank { ranked[bestIdx].name.take(28) }}"
         }
@@ -916,6 +1200,7 @@ private fun TvPlayerHudOverlay(
                     lastVideoSize = videoSize
                     playerView.post {
                         applyCurrentAspect(scaleMode, videoSize)
+                        applyCurrentUpscale(upscaleMode, videoSize, boundPlayer)
                     }
                 }
             }
@@ -924,6 +1209,7 @@ private fun TvPlayerHudOverlay(
                 if (lastVideoSize.width > 0 && lastVideoSize.height > 0) {
                     playerView.post {
                         applyCurrentAspect(scaleMode, lastVideoSize)
+                        applyCurrentUpscale(upscaleMode, lastVideoSize, boundPlayer)
                     }
                 }
             }
@@ -943,6 +1229,7 @@ private fun TvPlayerHudOverlay(
 
             override fun onTracksChanged(tracks: Tracks) {
                 audioTracks = extractAudioTrackOptions(tracks)
+                embeddedTextTracks = extractEmbeddedTextTrackOptions(tracks)
                 // Runtime purple-tint guard: detect Dolby Vision Profile 5 on non-DV TVs and auto-switch stream!
                 if (!settings.safeColorMode || deviceSupportsDv) return
                 var hasPurpleRisk = false
@@ -966,8 +1253,12 @@ private fun TvPlayerHudOverlay(
                         !VideoColorGuard.isPureDolbyVisionRisk(s.name) && !VideoColorGuard.isPureDolbyVisionRisk(s.url)
                     }
                     if (safeNextIdx != null) {
+                        val resume = resumeGuard.captureForSourceSwitch(
+                            livePlayerPosMs = boundPlayer.currentPosition,
+                            playbackState = boundPlayer.playbackState,
+                            isLiveStream = isLiveSport && boundPlayer.duration <= 0L
+                        )
                         activeStreamIndex = safeNextIdx
-                        val resume = exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs)
                         toastBadgeText = "Phát hiện Dolby Vision (tím màu) → Đổi luồng màu chuẩn"
                         prepareStream(streams[safeNextIdx], resume)
                     } else if (!preferSoftwareDecoder) {
@@ -983,7 +1274,6 @@ private fun TvPlayerHudOverlay(
                     val now = System.currentTimeMillis()
                     val recent = (rebufferTimestamps + now).filter { now - it <= 25_000L }
                     rebufferTimestamps = recent
-                    // 3+ rebuffer stutters within 25 seconds -> server is congested, auto-switch!
                     if (recent.size >= 3) {
                         if (switchToNextHealthyServer("Máy chủ giật liên tục")) {
                             return
@@ -991,6 +1281,14 @@ private fun TvPlayerHudOverlay(
                     }
                 }
                 isBuffering = nowBuffering
+                if (playbackState == Player.STATE_READY && !isLiveSport) {
+                    resumeGuard.consumePostReadySeekIfNeeded(
+                        actualPosMs = boundPlayer.currentPosition,
+                        durationMs = boundPlayer.duration
+                    )?.let { enforceMs ->
+                        boundPlayer.seekTo(enforceMs)
+                    }
+                }
                 if (playbackState == Player.STATE_ENDED) {
                     persistProgress()
                     val hasNext = episodeIndex + 1 < episodes.size
@@ -1008,17 +1306,25 @@ private fun TvPlayerHudOverlay(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val resume = resumeGuard.captureForSourceSwitch(
+                    livePlayerPosMs = boundPlayer.currentPosition,
+                    playbackState = boundPlayer.playbackState,
+                    isLiveStream = isLiveSport && boundPlayer.duration <= 0L
+                )
                 val nextNativeIdx = ((activeStreamIndex + 1) until streams.size).firstOrNull { idx ->
                     !streams[idx].isWebViewFallback
                 }
                 if (nextNativeIdx != null) {
                     activeStreamIndex = nextNativeIdx
-                    val resume = exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs)
                     prepareStream(streams[nextNativeIdx], resume)
                 } else if (trySwitchToNextEpisodeServer("Luồng lỗi")) {
-                    // Automatically hopped to next healthy EpisodeServer while preserving timestamp!
+                    // Automatically hopped to next healthy EpisodeServer while preserving exact timestamp!
+                } else if (upscaleMode != VideoUpscaleMode.OFF && error.errorCode in 4001..4005) {
+                    // Surface/Codec compatibility fallback: disable GL upscaler before falling back to SW decoder
+                    upscaleMode = VideoUpscaleMode.OFF
+                    applyCurrentUpscale(VideoUpscaleMode.OFF, lastVideoSize, boundPlayer)
+                    streams.getOrNull(activeStreamIndex)?.let { prepareStream(it, resume, boundPlayer) }
                 } else if (!preferSoftwareDecoder && error.errorCode in 4001..4005) {
-                    // Hardware decoder rejected format (e.g. 10-bit H.264 / unusual profile): auto-fallback to SW
                     switchDecoderMode(useSoftware = true)
                 } else {
                     val webFallbackIdx = ((activeStreamIndex + 1) until streams.size).firstOrNull { idx ->
@@ -1046,11 +1352,13 @@ private fun TvPlayerHudOverlay(
 
     fun activateAiSubtitle(mode: AiSubDisplayMode, fromAutoCheck: Boolean) {
         val currentSrc = streams.getOrNull(activeStreamIndex) ?: return
+        val wasDirectOverlay = useDirectExternalSubtitleOverlay
         subtitlesEnabled = true
+        useDirectExternalSubtitleOverlay = false
         aiDisplayMode = mode
         playerView.subtitleView?.visibility = View.GONE
 
-        if (aiController.hasLoadedExternalCues()) {
+        if (!wasDirectOverlay && aiController.hasLoadedExternalCues()) {
             toastBadgeText = mode.label
             return
         }
@@ -1073,13 +1381,14 @@ private fun TvPlayerHudOverlay(
                         }
                     }
                     if (fromAutoCheck) {
-                        // Found a genuine human Vietnamese subtitle on OpenSubtitles/Stravo!
+                        // Zero-reload attachment: loads the discovered Vietnamese .srt/.vtt directly in overlay!
+                        val viTrack = outcome.allTracks[outcome.bestViIndex]
                         aiDisplayMode = null
                         selectedSubtitleIdx = outcome.bestViIndex
-                        playerView.subtitleView?.visibility = View.VISIBLE
-                        val updatedSrc = currentSrc.copy(subtitles = outcome.allTracks)
-                        prepareStream(updatedSrc, exoPlayer.currentPosition.coerceAtLeast(0L))
-                        toastBadgeText = "Đã tự động gắn phụ đề Tiếng Việt"
+                        useDirectExternalSubtitleOverlay = true
+                        aiController.loadDirectExternalTrack(viTrack) { count ->
+                            if (count > 0) toastBadgeText = "Đã tự động gắn phụ đề Tiếng Việt"
+                        }
                     } else {
                         val foreignOrVi = AiSubtitleEngine.pickBestForeignTrackForAi(outcome.allTracks)
                             ?: outcome.allTracks[outcome.bestViIndex]
@@ -1122,7 +1431,7 @@ private fun TvPlayerHudOverlay(
         }
     }
 
-    // Automatic AI Vietsub trigger whenever a VOD movie/episode starts WITHOUT Vietnamese subtitles
+    // Automatic zero-reload Vietsub / AI Vietsub setup whenever a VOD stream starts
     LaunchedEffect(serverIndex, episodeIndex, activeStreamIndex, isResolving) {
         if (isResolving || isLiveSport) return@LaunchedEffect
         val src = streams.getOrNull(activeStreamIndex) ?: return@LaunchedEffect
@@ -1133,14 +1442,17 @@ private fun TvPlayerHudOverlay(
 
         aiController.reset()
         aiDisplayMode = null
+        useDirectExternalSubtitleOverlay = false
 
-        if (!subtitlesEnabled) return@LaunchedEffect
+        if (!subtitlesEnabled) {
+            applyZeroReloadSubtitleSelection(enabled = false)
+            return@LaunchedEffect
+        }
         if (AiSubtitleEngine.hasHumanVietnameseTrack(src.subtitles)) {
             val viIdx = src.subtitles.indexOfFirst {
-                AiSubtitleEngine.isVietnameseLangCode(it.language)
+                AiSubtitleEngine.isVietnameseLangCode(it.language) || it.label.contains("Tiếng Việt", ignoreCase = true)
             }.coerceAtLeast(0)
-            selectedSubtitleIdx = viIdx
-            playerView.subtitleView?.visibility = View.VISIBLE
+            applyZeroReloadSubtitleSelection(enabled = true, externalTrackIdx = viIdx)
             return@LaunchedEffect
         }
 
@@ -1151,6 +1463,10 @@ private fun TvPlayerHudOverlay(
         )
         if (!isDubbed && settings.aiAutoTranslateSubtitles) {
             activateAiSubtitle(AiSubDisplayMode.VI_ONLY, fromAutoCheck = true)
+        } else if (src.subtitles.isNotEmpty()) {
+            applyZeroReloadSubtitleSelection(enabled = true, externalTrackIdx = 0)
+        } else {
+            applyZeroReloadSubtitleSelection(enabled = true)
         }
     }
 
@@ -1174,7 +1490,6 @@ private fun TvPlayerHudOverlay(
             app.repository.resolveStreams(ep, dummyDetail)
         }.getOrElse { emptyList() }
 
-        // If NOT already tier-ordered by ShowBox, apply color-safety ordering on non-DV TVs
         val isShowBoxTiered = ep.slug == com.bmkf.tv.data.source.ShowBoxProvider.TIER_4K ||
             ep.slug == com.bmkf.tv.data.source.ShowBoxProvider.TIER_1080P
         val resolved = if (settings.safeColorMode && !isShowBoxTiered) {
@@ -1198,9 +1513,19 @@ private fun TvPlayerHudOverlay(
                 return@LaunchedEffect
             }
             activeStreamIndex = firstNativeIdx
-            val resume = pendingResumeMs
-            pendingResumeMs = 0L
+            // Keep pendingSeekMs alive in resumeGuard until STATE_READY confirms the new stream landed at minute-30!
+            val resume = resumeGuard.currentPendingSeekMs()
             prepareStream(resolved[firstNativeIdx], resume)
+        }
+    }
+
+    // Track confirmed ready position every 900ms (zero UI recomposition) so server switches never lose minute-30
+    LaunchedEffect(isPlaying, exoPlayer, isLiveSport) {
+        while (isPlaying && !isLiveSport) {
+            if (exoPlayer.playbackState == Player.STATE_READY) {
+                resumeGuard.onReadyPositionTick(exoPlayer.currentPosition, exoPlayer.duration)
+            }
+            delay(900L)
         }
     }
 
@@ -1248,6 +1573,8 @@ private fun TvPlayerHudOverlay(
         } else if (nextEpisodeCountdown == 0) {
             nextEpisodeCountdown = -1
             if (episodeIndex + 1 < episodes.size) {
+                resumeGuard.onEpisodeChanged(0L)
+                subtitleOffsetMs = 0L
                 episodeIndex += 1
             }
         }
@@ -1260,7 +1587,9 @@ private fun TvPlayerHudOverlay(
     fun seekBy(deltaMs: Long, quickScrub: Boolean = false) {
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         val maxTarget = if (dur > 0L) dur else Long.MAX_VALUE / 2
-        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxTarget)
+        val basePos = exoPlayer.currentPosition.takeIf { it > 0L } ?: resumeGuard.currentConfirmedMs()
+        val target = (basePos + deltaMs).coerceIn(0L, maxTarget)
+        resumeGuard.onUserSeek(target)
         exoPlayer.seekTo(target)
         val sec = deltaMs / 1000L
         toastBadgeText = if (sec > 0) "+${sec}s" else "${sec}s"
@@ -1337,6 +1666,8 @@ private fun TvPlayerHudOverlay(
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
                     if (episodeIndex + 1 < episodes.size) {
                         persistProgress()
+                        resumeGuard.onEpisodeChanged(0L)
+                        subtitleOffsetMs = 0L
                         episodeIndex += 1
                     }
                     true
@@ -1346,6 +1677,8 @@ private fun TvPlayerHudOverlay(
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                     if (episodeIndex > 0) {
                         persistProgress()
+                        resumeGuard.onEpisodeChanged(0L)
+                        subtitleOffsetMs = 0L
                         episodeIndex -= 1
                     }
                     true
@@ -1466,13 +1799,14 @@ private fun TvPlayerHudOverlay(
             }
         }
 
-        // Leaf 60fps AI Vietsub Cinema Overlay (recomposes ONLY when active dialogue cue changes!)
-        if (subtitlesEnabled && aiDisplayMode != null && !isPureLive && activeSheet == TvosPlayerSheet.NONE) {
+        // Leaf 60fps External & AI Vietsub Cinema Overlay (0ms toggle, recomposes ONLY when active dialogue cue changes!)
+        if (subtitlesEnabled && (aiDisplayMode != null || useDirectExternalSubtitleOverlay) && !isPureLive && activeSheet == TvosPlayerSheet.NONE) {
             AiSubtitleCaptionOverlay(
                 exoPlayer = exoPlayer,
                 aiController = aiController,
-                displayMode = aiDisplayMode!!,
-                textScale = settings.subtitleTextScale,
+                displayMode = aiDisplayMode ?: AiSubDisplayMode.VI_ONLY,
+                textScale = subtitleScale,
+                offsetMs = subtitleOffsetMs,
                 elevatedForHud = showControls || showQuickScrubBar || activeSheet != TvosPlayerSheet.NONE,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
@@ -1590,6 +1924,8 @@ private fun TvPlayerHudOverlay(
                         modifier = Modifier.focusRequester(upNextPlayFocusRequester),
                         onClick = {
                             nextEpisodeCountdown = -1
+                            resumeGuard.onEpisodeChanged(0L)
+                            subtitleOffsetMs = 0L
                             episodeIndex += 1
                         }
                     )
@@ -1668,10 +2004,18 @@ private fun TvPlayerHudOverlay(
                                 Spacer(Modifier.height(3.dp))
                             }
 
-                            val qualityTag = remember(lastVideoSize, payload.movie.quality) {
-                                when {
-                                    lastVideoSize.height >= 1800 || payload.movie.quality.contains("4K", ignoreCase = true) -> "4K"
-                                    else -> "HD"
+                            val qualityTag = remember(superResBadge, lastVideoSize, payload.movie.quality, upscaleMode) {
+                                if (superResBadge.isNotBlank()) {
+                                    superResBadge
+                                } else {
+                                    VideoSuperResolutionMath.computeParams(
+                                        mode = upscaleMode,
+                                        sourceWidth = lastVideoSize.width,
+                                        sourceHeight = lastVideoSize.height,
+                                        displayWidth = 1920,
+                                        displayHeight = 1080,
+                                        fallbackQualityHint = payload.movie.quality
+                                    ).hudResolutionBadge
                                 }
                             }
                             Row(
@@ -1715,6 +2059,8 @@ private fun TvPlayerHudOverlay(
                                     contentDescription = if (isLiveSport) "Trận trước" else "Tập trước",
                                     onClick = {
                                         persistProgress()
+                                        resumeGuard.onEpisodeChanged(0L)
+                                        subtitleOffsetMs = 0L
                                         episodeIndex -= 1
                                     }
                                 )
@@ -1741,6 +2087,10 @@ private fun TvPlayerHudOverlay(
                                     contentDescription = "Tua tới 10s",
                                     onClick = { seekBy(10_000L) }
                                 )
+                                TvosTransportPillButton(
+                                    label = "+85s",
+                                    onClick = { seekBy(85_000L) }
+                                )
                             }
                             if (episodeIndex + 1 < episodes.size) {
                                 TvosTransportIconButton(
@@ -1748,6 +2098,8 @@ private fun TvPlayerHudOverlay(
                                     contentDescription = if (isLiveSport) "Trận sau" else "Tập sau",
                                     onClick = {
                                         persistProgress()
+                                        resumeGuard.onEpisodeChanged(0L)
+                                        subtitleOffsetMs = 0L
                                         episodeIndex += 1
                                     }
                                 )
@@ -1771,12 +2123,12 @@ private fun TvPlayerHudOverlay(
                             }
                             TvosTransportPillButton(
                                 icon = Icons.Default.Tune,
-                                label = "Nguồn (${streams.size})",
+                                label = "Nguồn (${maxOf(streams.size, payload.servers.size)})",
                                 onClick = { activeSheet = TvosPlayerSheet.STREAMS }
                             )
                             TvosTransportPillButton(
                                 icon = Icons.Default.MoreHoriz,
-                                label = "Tùy chọn",
+                                label = "Hình ảnh",
                                 onClick = { activeSheet = TvosPlayerSheet.OPTIONS }
                             )
                         }
@@ -1811,11 +2163,16 @@ private fun TvPlayerHudOverlay(
                 activeStreamIndex = activeStreamIndex,
                 subtitlesEnabled = subtitlesEnabled,
                 selectedSubtitleIdx = selectedSubtitleIdx,
+                selectedEmbeddedTextId = selectedEmbeddedTextId,
+                embeddedTextTracks = embeddedTextTracks,
+                subtitleOffsetMs = subtitleOffsetMs,
+                subtitleScale = subtitleScale,
                 aiDisplayMode = aiDisplayMode,
                 aiStatus = aiStatus,
                 audioTracks = audioTracks,
                 playbackSpeed = playbackSpeed,
                 scaleMode = scaleMode,
+                upscaleMode = upscaleMode,
                 preferSoftwareDecoder = preferSoftwareDecoder,
                 onSelectTab = { activeSheet = it },
                 onSelectAudioTrack = { opt ->
@@ -1828,34 +2185,53 @@ private fun TvPlayerHudOverlay(
                 onSelectServer = { idx ->
                     val targetServer = payload.servers.getOrNull(idx)
                     val targetEps = targetServer?.episodes.orEmpty()
-                    val currentPos = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
-                    val prevEp = currentEpisode
                     persistProgress()
                     if (idx != serverIndex && targetEps.isNotEmpty()) {
                         failedServerIndices = emptySet()
-                        val matchedIdx = prevEp?.findMatchingIndexIn(targetEps) ?: -1
-                        if (matchedIdx >= 0) {
-                            pendingResumeMs = currentPos
-                            episodeIndex = matchedIdx
-                        } else {
-                            pendingResumeMs = 0L
-                            episodeIndex = episodeIndex.coerceIn(0, targetEps.lastIndex)
-                        }
+                        val switchRes = resumeGuard.resolveServerSwitch(
+                            mediaType = payload.movie.mediaType,
+                            currentEpisode = currentEpisode,
+                            currentEpisodeIndex = episodeIndex,
+                            currentServerEpisodes = episodes,
+                            targetServerEpisodes = targetEps,
+                            livePlayerPosMs = exoPlayer.currentPosition,
+                            playbackState = exoPlayer.playbackState,
+                            isLiveStream = isPureLive
+                        )
+                        episodeIndex = switchRes.targetEpisodeIndex
                         serverIndex = idx
-                        toastBadgeText = "Đã chuyển sang ${cleanPlayerServerName(targetServer?.serverName.orEmpty())}"
+                        val srvLabel = cleanPlayerServerName(targetServer?.serverName.orEmpty())
+                        toastBadgeText = if (!isPureLive && switchRes.resumePositionMs > 2_000L) {
+                            "Đổi sang $srvLabel · Tiếp tục tại ${formatTime(switchRes.resumePositionMs)}"
+                        } else {
+                            "Đã chuyển sang $srvLabel"
+                        }
                     }
                 },
                 onSelectEpisode = { idx ->
-                    persistProgress()
-                    failedServerIndices = emptySet()
-                    episodeIndex = idx
+                    if (idx != episodeIndex) {
+                        persistProgress()
+                        failedServerIndices = emptySet()
+                        resumeGuard.onEpisodeChanged(0L)
+                        subtitleOffsetMs = 0L
+                        episodeIndex = idx
+                    }
                     activeSheet = TvosPlayerSheet.NONE
                 },
                 onSelectStream = { idx ->
+                    val resume = resumeGuard.captureForSourceSwitch(
+                        livePlayerPosMs = exoPlayer.currentPosition,
+                        playbackState = exoPlayer.playbackState,
+                        isLiveStream = isPureLive
+                    )
                     activeStreamIndex = idx
                     rebufferTimestamps = emptyList()
-                    val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
-                    streams.getOrNull(idx)?.let { prepareStream(it, resume) }
+                    streams.getOrNull(idx)?.let { chosen ->
+                        prepareStream(chosen, resume)
+                        if (!isPureLive && resume > 2_000L) {
+                            toastBadgeText = "Đổi nguồn · Tiếp tục tại ${formatTime(resume)}"
+                        }
+                    }
                     activeSheet = TvosPlayerSheet.NONE
                 },
                 onBenchmarkStreams = {
@@ -1863,18 +2239,41 @@ private fun TvPlayerHudOverlay(
                     rebenchmarkStreamsNow()
                 },
                 onToggleSubtitles = { enabled, subIdx ->
-                    aiController.reset()
-                    aiDisplayMode = null
-                    subtitlesEnabled = enabled
-                    selectedSubtitleIdx = subIdx
-                    playerView.subtitleView?.visibility = if (enabled) View.VISIBLE else View.GONE
-                    val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    streams.getOrNull(activeStreamIndex)?.let { prepareStream(it, resume) }
+                    applyZeroReloadSubtitleSelection(
+                        enabled = enabled,
+                        externalTrackIdx = subIdx,
+                        embeddedOpt = null,
+                        showToast = true
+                    )
+                    activeSheet = TvosPlayerSheet.NONE
+                },
+                onSelectEmbeddedText = { embOpt ->
+                    applyZeroReloadSubtitleSelection(
+                        enabled = true,
+                        embeddedOpt = embOpt,
+                        showToast = true
+                    )
                     activeSheet = TvosPlayerSheet.NONE
                 },
                 onSelectAiSubMode = { mode ->
                     activateAiSubtitle(mode, fromAutoCheck = false)
                     activeSheet = TvosPlayerSheet.NONE
+                },
+                onAdjustSubtitleOffset = { deltaMs, resetToZero ->
+                    val next = if (resetToZero) 0L else (subtitleOffsetMs + deltaMs).coerceIn(-15_000L, 15_000L)
+                    subtitleOffsetMs = next
+                    val sec = next / 1000.0
+                    toastBadgeText = if (next == 0L) {
+                        "Đồng bộ phụ đề: Chuẩn (0.0s)"
+                    } else {
+                        String.format(Locale.US, "Lệch phụ đề: %+.1fs", sec)
+                    }
+                },
+                onSelectSubtitleScale = { nextScale, label ->
+                    subtitleScale = nextScale
+                    playerView.subtitleView?.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, 22f * nextScale)
+                    app.storage.updateSettings { it.copy(subtitleTextScale = nextScale) }
+                    toastBadgeText = "Cỡ chữ phụ đề: $label"
                 },
                 onSelectSpeed = { spd ->
                     playbackSpeed = spd
@@ -1886,6 +2285,12 @@ private fun TvPlayerHudOverlay(
                     val resolved = onApplyAspect(nextMode, lastVideoSize)
                     aspectStatusBadge = resolved.statusBadge
                     toastBadgeText = "Khung hình: ${resolved.statusBadge}"
+                },
+                onSelectUpscaleMode = { nextUpscale ->
+                    upscaleMode = nextUpscale
+                    applyCurrentUpscale(nextUpscale, lastVideoSize, exoPlayer)
+                    app.storage.updateSettings { it.copy(defaultUpscaleMode = nextUpscale) }
+                    toastBadgeText = "Nâng nét Video: ${nextUpscale.label}"
                 },
                 onToggleDecoder = { useSw ->
                     if (useSw != preferSoftwareDecoder) {
@@ -2018,11 +2423,16 @@ private fun TvosPlayerBottomSheet(
     activeStreamIndex: Int,
     subtitlesEnabled: Boolean,
     selectedSubtitleIdx: Int,
+    selectedEmbeddedTextId: String?,
+    embeddedTextTracks: List<EmbeddedTextTrackOption>,
+    subtitleOffsetMs: Long,
+    subtitleScale: Float,
     aiDisplayMode: AiSubDisplayMode?,
     aiStatus: AiSubtitleStatus,
     audioTracks: List<AudioTrackOption>,
     playbackSpeed: Float,
     scaleMode: VideoScaleMode,
+    upscaleMode: VideoUpscaleMode,
     preferSoftwareDecoder: Boolean,
     onSelectTab: (TvosPlayerSheet) -> Unit,
     onSelectAudioTrack: (AudioTrackOption) -> Unit,
@@ -2031,9 +2441,13 @@ private fun TvosPlayerBottomSheet(
     onSelectStream: (Int) -> Unit,
     onBenchmarkStreams: () -> Unit,
     onToggleSubtitles: (Boolean, Int) -> Unit,
+    onSelectEmbeddedText: (EmbeddedTextTrackOption?) -> Unit,
     onSelectAiSubMode: (AiSubDisplayMode) -> Unit,
+    onAdjustSubtitleOffset: (deltaMs: Long, resetToZero: Boolean) -> Unit,
+    onSelectSubtitleScale: (Float, String) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectScaleMode: (VideoScaleMode) -> Unit,
+    onSelectUpscaleMode: (VideoUpscaleMode) -> Unit,
     onToggleDecoder: (Boolean) -> Unit
 ) {
     val firstFocus = remember { FocusRequester() }
@@ -2048,7 +2462,7 @@ private fun TvosPlayerBottomSheet(
         runCatching { firstFocus.requestFocus() }
     }
 
-    val availableTabs = remember(episodesCountKey(payload, serverIndex), isPureLive, isLiveSport, streams.size) {
+    val availableTabs = remember(episodesCountKey(payload, serverIndex), isPureLive, isLiveSport, streams.size, payload.servers.size) {
         buildList {
             if ((payload.servers.getOrNull(serverIndex)?.episodes?.size ?: 0) > 1 || payload.servers.size > 1) {
                 add(TvosPlayerSheet.EPISODES to if (isLiveSport) "Trận & Kênh" else "Tập & Máy chủ")
@@ -2056,7 +2470,7 @@ private fun TvosPlayerBottomSheet(
             if (!isPureLive) {
                 add(TvosPlayerSheet.SUBTITLES to "Phụ đề")
             }
-            add(TvosPlayerSheet.STREAMS to "Nguồn phát (${streams.size})")
+            add(TvosPlayerSheet.STREAMS to "Nguồn phát (${maxOf(streams.size, payload.servers.size)})")
             add(TvosPlayerSheet.OPTIONS to "Hình ảnh & Tốc độ")
         }
     }
@@ -2064,11 +2478,11 @@ private fun TvosPlayerBottomSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(258.dp)
+            .height(274.dp)
             .clip(RoundedCornerShape(24.dp))
             .background(CinemaGlassStrong)
             .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(24.dp))
-            .padding(horizontal = 24.dp, vertical = 18.dp)
+            .padding(horizontal = 24.dp, vertical = 16.dp)
     ) {
         // Top Segmented tvOS Tab Pill Bar
         Row(
@@ -2169,9 +2583,71 @@ private fun TvosPlayerBottomSheet(
                     aiStatus.totalCues > 0 && aiStatus.translatedCues < aiStatus.totalCues ->
                         "Đang dịch AI ${aiStatus.progressPercent}% (${aiStatus.translatedCues}/${aiStatus.totalCues} câu)"
                     aiStatus.totalCues > 0 ->
-                        "Đã dịch 100% (${aiStatus.totalCues} câu)"
+                        "Đã sẵn sàng 100% (${aiStatus.totalCues} câu)"
                     else -> null
                 }
+                val offsetLabel = if (subtitleOffsetMs == 0L) {
+                    "Chuẩn 0.0s"
+                } else {
+                    String.format(Locale.US, "%+.1fs", subtitleOffsetMs / 1000.0)
+                }
+
+                // Live Subtitle Sync Offset & Text Size Strip (0ms live update, zero video reload)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Đồng bộ:",
+                            color = CinemaTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        TvosSheetOptionPill(
+                            label = "-0.5s",
+                            selected = false,
+                            onClick = { onAdjustSubtitleOffset(-500L, false) }
+                        )
+                        TvosSheetOptionPill(
+                            label = offsetLabel,
+                            selected = subtitleOffsetMs != 0L,
+                            onClick = { onAdjustSubtitleOffset(0L, true) }
+                        )
+                        TvosSheetOptionPill(
+                            label = "+0.5s",
+                            selected = false,
+                            onClick = { onAdjustSubtitleOffset(500L, false) }
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Cỡ chữ:",
+                            color = CinemaTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        PLAYER_SUBTITLE_SCALES.forEach { (sc, scLabel) ->
+                            val isScaleSel = kotlin.math.abs(sc - subtitleScale) < 0.05f
+                            TvosSheetOptionPill(
+                                label = scLabel,
+                                selected = isScaleSel,
+                                onClick = { onSelectSubtitleScale(sc, scLabel) }
+                            )
+                        }
+                    }
+                }
+
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f),
@@ -2180,9 +2656,9 @@ private fun TvosPlayerBottomSheet(
                     item(key = "sub_off") {
                         TvosSheetCheckCard(
                             title = "Tắt phụ đề",
-                            subtitle = "Ẩn toàn bộ phụ đề trên khung hình",
+                            subtitle = "Ẩn phụ đề tức thì (không tải lại video)",
                             selected = !subtitlesEnabled,
-                            cardWidth = 210.dp,
+                            cardWidth = 204.dp,
                             modifier = if (!subtitlesEnabled) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onToggleSubtitles(false, 0) }
                         )
@@ -2193,7 +2669,7 @@ private fun TvosPlayerBottomSheet(
                             title = AiSubDisplayMode.VI_ONLY.label,
                             subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.VI_ONLY.subtitle,
                             selected = isSel,
-                            cardWidth = 236.dp,
+                            cardWidth = 232.dp,
                             modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onSelectAiSubMode(AiSubDisplayMode.VI_ONLY) }
                         )
@@ -2204,30 +2680,18 @@ private fun TvosPlayerBottomSheet(
                             title = AiSubDisplayMode.BILINGUAL.label,
                             subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.BILINGUAL.subtitle,
                             selected = isSel,
-                            cardWidth = 236.dp,
+                            cardWidth = 232.dp,
                             modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onSelectAiSubMode(AiSubDisplayMode.BILINGUAL) }
                         )
                     }
-                    if (activeSubs.isEmpty()) {
-                        item(key = "sub_embedded") {
-                            val isSel = subtitlesEnabled && aiDisplayMode == null
-                            TvosSheetCheckCard(
-                                title = "Phụ đề tích hợp gốc",
-                                subtitle = "Hiển thị nguyên bản phụ đề trong luồng video",
-                                selected = isSel,
-                                cardWidth = 228.dp,
-                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                                onClick = { onToggleSubtitles(true, 0) }
-                            )
-                        }
-                    } else {
+                    if (activeSubs.isNotEmpty()) {
                         val safeSubIdx = selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
                         itemsIndexed(activeSubs) { idx, sub ->
-                            val isSel = subtitlesEnabled && aiDisplayMode == null && idx == safeSubIdx
+                            val isSel = subtitlesEnabled && aiDisplayMode == null && selectedEmbeddedTextId == null && idx == safeSubIdx
                             TvosSheetCheckCard(
                                 title = sub.label,
-                                subtitle = sub.language.uppercase(),
+                                subtitle = "${sub.language.uppercase()} · Nạp tức thì",
                                 selected = isSel,
                                 cardWidth = 204.dp,
                                 modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
@@ -2235,10 +2699,50 @@ private fun TvosPlayerBottomSheet(
                             )
                         }
                     }
+                    if (embeddedTextTracks.isNotEmpty()) {
+                        itemsIndexed(embeddedTextTracks, key = { _, t -> t.id }) { _, emb ->
+                            val isSel = subtitlesEnabled && aiDisplayMode == null && (selectedEmbeddedTextId == emb.id || (activeSubs.isEmpty() && emb.selected))
+                            TvosSheetCheckCard(
+                                title = emb.label,
+                                subtitle = "Phụ đề nhúng trong luồng video",
+                                selected = isSel,
+                                cardWidth = 216.dp,
+                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
+                                onClick = { onSelectEmbeddedText(emb) }
+                            )
+                        }
+                    } else if (activeSubs.isEmpty()) {
+                        item(key = "sub_embedded") {
+                            val isSel = subtitlesEnabled && aiDisplayMode == null
+                            TvosSheetCheckCard(
+                                title = "Phụ đề tích hợp gốc",
+                                subtitle = "Hiển thị nguyên bản phụ đề trong luồng video",
+                                selected = isSel,
+                                cardWidth = 220.dp,
+                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
+                                onClick = { onSelectEmbeddedText(null) }
+                            )
+                        }
+                    }
                 }
             }
 
             TvosPlayerSheet.STREAMS -> {
+                if (payload.servers.size > 1) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 10.dp)
+                    ) {
+                        itemsIndexed(payload.servers) { idx, srv ->
+                            TvosSheetOptionPill(
+                                label = cleanPlayerServerName(srv.serverName),
+                                selected = idx == serverIndex,
+                                onClick = { onSelectServer(idx) }
+                            )
+                        }
+                    }
+                }
+
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f),
@@ -2248,10 +2752,10 @@ private fun TvosPlayerBottomSheet(
                         item(key = "stream_benchmark") {
                             TvosSheetCheckCard(
                                 title = "Đo tốc độ tự động",
-                                subtitle = "Kiểm tra băng thông các máy chủ & chọn nguồn mượt nhất",
+                                subtitle = "Đo băng thông & nhảy sang nguồn mượt nhất (giữ nguyên phút đang xem)",
                                 selected = false,
                                 leadingIcon = Icons.Default.Bolt,
-                                cardWidth = 248.dp,
+                                cardWidth = 252.dp,
                                 modifier = Modifier.focusRequester(firstFocus),
                                 onClick = onBenchmarkStreams
                             )
@@ -2263,13 +2767,13 @@ private fun TvosPlayerBottomSheet(
                             title = stream.name,
                             subtitle = when {
                                 stream.isWebViewFallback -> "Trình phát Web dự phòng"
-                                stream.isDash -> "Luồng MPEG-DASH Native"
-                                stream.isHls -> "Luồng HLS Native"
+                                stream.isDash -> "Luồng MPEG-DASH · Giữ vị trí xem"
+                                stream.isHls -> "Luồng HLS Native · Giữ vị trí xem"
                                 else -> "Luồng trực tiếp MP4 / MKV"
                             },
                             selected = isSel,
                             cardWidth = 228.dp,
-                            modifier = if (streams.size <= 1 && idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                            modifier = if (streams.size <= 1 && payload.servers.size <= 1 && idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onSelectStream(idx) }
                         )
                     }
@@ -2279,30 +2783,30 @@ private fun TvosPlayerBottomSheet(
             TvosPlayerSheet.OPTIONS -> {
                 val speeds = remember { listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
                 LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    if (audioTracks.size > 1) {
-                        item(key = "opt_audio") {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Text(
-                                    text = "Âm thanh",
-                                    color = CinemaTextSecondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.width(104.dp)
-                                )
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    itemsIndexed(audioTracks, key = { _, a -> a.id }) { _, opt ->
-                                        TvosSheetOptionPill(
-                                            label = opt.label,
-                                            selected = opt.selected,
-                                            onClick = { onSelectAudioTrack(opt) }
-                                        )
-                                    }
+                    item(key = "opt_upscale") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Nâng nét AI",
+                                color = CinemaTextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(VideoUpscaleMode.entries) { _, upMode ->
+                                    val isSel = upMode == upscaleMode
+                                    TvosSheetOptionPill(
+                                        label = upMode.label,
+                                        selected = isSel,
+                                        modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
+                                        onClick = { onSelectUpscaleMode(upMode) }
+                                    )
                                 }
                             }
                         }
@@ -2326,9 +2830,34 @@ private fun TvosPlayerBottomSheet(
                                     TvosSheetOptionPill(
                                         label = mode.label,
                                         selected = isSel,
-                                        modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
                                         onClick = { onSelectScaleMode(mode) }
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    if (audioTracks.size > 1) {
+                        item(key = "opt_audio") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = "Âm thanh",
+                                    color = CinemaTextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.width(104.dp)
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    itemsIndexed(audioTracks, key = { _, a -> a.id }) { _, opt ->
+                                        TvosSheetOptionPill(
+                                            label = opt.label,
+                                            selected = opt.selected,
+                                            onClick = { onSelectAudioTrack(opt) }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2649,19 +3178,21 @@ private fun AiSubtitleCaptionOverlay(
     aiController: AiSubtitleController,
     displayMode: AiSubDisplayMode,
     textScale: Float,
+    offsetMs: Long,
     elevatedForHud: Boolean,
     modifier: Modifier = Modifier
 ) {
     var activeCaption by remember { mutableStateOf<ActiveAiCaption?>(null) }
 
-    LaunchedEffect(exoPlayer, aiController, displayMode) {
+    LaunchedEffect(exoPlayer, aiController, displayMode, offsetMs) {
         while (true) {
             val pos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
-            val next = aiController.getCaptionAt(pos, displayMode)
+            val shiftedPos = (pos - offsetMs).coerceAtLeast(0L)
+            val next = aiController.getCaptionAt(shiftedPos, displayMode)
             if (next != activeCaption) {
                 activeCaption = next
             }
-            delay(180L)
+            delay(150L)
         }
     }
 

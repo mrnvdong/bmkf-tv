@@ -1,26 +1,25 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói & AI Dịch Phụ đề Việt)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-16` — **Phiên bản:** `v3.9.0` (`versionCode = 23`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
+- **Ngày cập nhật:** `2026-12-16` — **Phiên bản:** `v4.0.0` (`versionCode = 24`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
 - **Build, Test & Unslop Audit (`colab-build-guard` trần 5 phút + dọn sạch daemon):**
   - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`)**.
-  - **`66/66` Unit Tests Suite (`65` active + `1` optional liveSmoke skipped, `0` failed)** + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v3.9.0-release.apk` (**`4.0 MB`**, SHA-256 `79cf5598f0e4570ea5a0b9086f8f8bc76a6af926eff6afe3c81a78d2e41f6a43`).
-- **Triển khai & Kiểm định thực tế trên VINATV 4K (`192.168.1.31:5555`, Android 9 / SDK 28, 2 GB RAM):**
-  - Đã cài đặt trực tiếp `v3.9.0` (`0` crash, Visual QA `PASS`), xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK lên Telegram `@nguyendong1988`.
+  - **`68/68` Unit Tests Suite (`67` active + `1` optional liveSmoke skipped, `0` failed)** + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v4.0.0-release.apk` (**`4.0 MB`**, SHA-256 `6534361ec27990f5...`).
+- **Triển khai & Kiểm định thực tế trên VINATV 4K (`192.168.1.31:5555`, Android 9 / SDK 28, ARM Mali-470 MP OpenGL ES 2.0):**
+  - Đã cài đặt trực tiếp `v4.0.0` (`0` crash, Visual QA `PASS (SHIP)` trên cả khung hình `1080P → 2K`, đổi phụ đề `0ms` và đổi Server giữ đúng mốc `02:31`), xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK lên Telegram `@nguyendong1988` (`message_id: 1281`).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
 ## 2. Đã hoàn thành
-- **`v3.9.0` — Nâng cấp Bộ lọc Phim 18+ Đa Tầng & Khóa Trẻ Em PIN 4 Số (`AdultContentFilter.kt`, `assets/adult_slugs_seed.txt`, `KkPhimProvider.kt`, `KhoPhimProvider.kt`, `MovieRepository.kt`, `ParentalPinManager.kt`, `ParentalPinDialog.kt`, `SettingsScreen.kt`, `LocalStorage.kt`):**
-  - **Bộ lọc 18+ 5 lớp từ `0ms`:** Nhúng sẵn **986** mã slug & tựa gốc `phim-18` (quét toàn bộ 62 trang NguonC + KKPhim) nạp tức thì khi khởi động kèm bộ nhớ học bền vững trên đĩa + đồng bộ định kỳ 15 phút; chuyển API mới cập nhật KKPhim sang `/v1/api/danh-sach/phim-moi-cap-nhat` để giữ đủ nhãn `category: phim-18`; khớp chéo bỏ hậu tố năm/chất lượng (`-2008`, `-fhd`), đối chiếu chéo chi tiết nguồn đối tác và bổ sung regex tiếng Việt có dấu (`bạn tình`, `dục vọng`, `khiêu dâm`, `Vivamax`...) không chặn nhầm phim gia đình/tình cảm chính thống (*Bản Tình Ca Mùa Đông*, *Hoan Lạc Tụng*).
-  - **Khóa Trẻ Em bằng mật khẩu PIN 4 số (`ParentalPinManager` + `ParentalPinDialog` chuẩn tvOS 18):** Bắt buộc tạo/nhập mã PIN 4 chữ số (băm SHA-256 kèm salt, hỗ trợ cả D-Pad 3×4 và phím số cứng trên Remote, tạm khóa 30s nếu nhập sai 5 lần) mới được tắt `Chế độ Gia đình (Ẩn 18+)`; **tự động khóa lại mỗi lần bật TV từ đầu** và **giữ nguyên mật khẩu PIN khi bấm `Khôi phục cấu hình gốc`** để trẻ em không thể tự xóa mật khẩu.
-- **`v3.8.0` — Đồng bộ 100% Tính năng Thông minh từ BMK TV Home (Trợ lý Giọng nói Tiếng Việt + Remote QR HTTPS `box.nguyendong.cv/tv-remote`, Watchdog Wi-Fi Android 9, Kệ Thể thao FAST/VN 24/7 + `Mở SportzX`, Chẩn đoán Sức khỏe Nguồn).**
-- **`v3.7.0` — AI Tự Động Dịch Phụ Đề Tiếng Việt Khi Thiếu Sub Việt & `AI Song ngữ Việt · Gốc`.**
-- **`v3.6.0` — Hệ thống Tự động Cập nhật Từ xa (Remote OTA Auto-Update) Toàn cầu 24/7.**
-- **`v3.5.0` — Đại tu Giao diện Apple TV+ tvOS 18 Obsidian Cinema & Tối ưu 60fps (`-95% RenderTarget`).**
+- **`v4.0.0` — Đại tu Trình phát Điện ảnh: Đổi Phụ đề `0ms` Không Reload, Giữ Chính xác Mốc Thời gian Khi Đổi Nguồn & Nâng nét Video AI GPU CAS (`TvPlayerActivity.kt`, `VideoSuperResolution.kt`, `PlayerResumeGuard.kt`, `AiSubtitleEngine.kt`, `Models.kt`, `SettingsScreen.kt`):**
+  - **Đổi / tắt / đồng bộ phụ đề `0.00ms` hoàn toàn không tải lại video:** Tách toàn bộ phụ đề rời (`.srt`/`.vtt` + AI Vietsub) sang bộ đệm RAM `directTrackCueCache` + lớp vẽ `AiSubtitleCaptionOverlay` 60fps và điều khiển phụ đề nhúng MKV/HLS qua `TrackSelectionOverride` (không bao giờ gọi lại `prepareStream`), bổ sung thanh **`Đồng bộ lệch phụ đề (-15s..+15s, bước ±0.5s)`** & **`Cỡ chữ trực tiếp`** ngay trong bảng Phụ đề.
+  - **Giữ chính xác từng giây đang xem khi đổi Server / Nguồn phát (`PlayerResumeGuard`):** Khóa an toàn vị trí xem thực tế (`confirmedPositionMs` + `pendingSeekMs`), không bị ghi đè về `00:00` khi luồng cũ đơ/lỗi/`stop()`, nạp trực tiếp `setMediaSource(mediaSource, startPositionMs)` kèm kiểm chứng cưỡng bức `seekTo` ngay tại `STATE_READY` cho các máy chủ HLS bướng bỉnh, đồng thời đưa thanh chọn nhanh toàn bộ **Máy chủ** lên ngay đầu tab **`Nguồn phát`** + nút bỏ qua mở đầu **`+85s`**.
+  - **Nâng nét Video AI Thời gian thực bằng GPU (`GlSuperResSurfaceView` — OpenGL ES 2.0 FidelityFX CAS):** Nâng cấp trực tiếp khung hình giải mã phần cứng zero-copy `GL_TEXTURE_EXTERNAL_OES` với 4 chế độ chuyển tức thì `0ms` (`Gốc (Tắt)` · `Nâng 1080p FHD` · `Siêu nét 2K (CAS)` · `2K + Rạp chiếu`), tự động giới hạn FBO thông minh theo màn hình TV để tiết kiệm VRAM trên hộp 2 GB RAM và tự bypass cho luồng `4K UHD` gốc.
+- **`v3.9.0` — Bộ lọc Phim 18+ 5 Lớp (~1.000 mã `phim-18` nạp từ `0ms`) & Khóa Trẻ Em PIN 4 Số (`ParentalPinManager`, `ParentalPinDialog`).**
+- **`v3.8.0` – `v3.5.0` — Đồng bộ Trợ lý Giọng nói Tiếng Việt + QR Remote HTTPS, AI Dịch Phụ đề Việt, Tự cập nhật OTA 24/7 & Giao diện Apple TV+ tvOS 18 60fps.**
 
 ## 3. Quyết định đã chốt & Không làm ngược lại
-- **Mọi bản phát hành mới của BMKF TV đều build qua `~/.local/bin/colab-build-guard --max-total 300 --max-stall 90` (ký `~/.android/debug.keystore`) rồi đẩy lên OTA qua `./scripts/publish_ota.sh --notes "..." --telegram`.**
-- **Không dùng `Modifier.blur()`, không xóa `parentalPinHash` trong `resetSettings()`, không commit `local.properties` hay `.apk`, giữ repo `mrnvdong/bmkf-tv` ở chế độ `--private`.**
+- **Mọi bản phát hành mới của BMKF TV đều build qua `~/.local/bin/colab-build-guard` (ký `~/.android/debug.keystore`) rồi đẩy lên OTA qua `./scripts/publish_ota.sh --notes "..." --telegram`.**
+- **Không gọi `prepareStream` khi bật/tắt/đổi phụ đề; dùng OpenGL ES 2.0 (`GLSL ES 1.00`, zero depth buffer, `RENDERMODE_WHEN_DIRTY`) cho `GlSuperResSurfaceView` để tương thích 100% GPU `Mali-470 MP`; giữ repo `mrnvdong/bmkf-tv` ở chế độ `--private`.**
 
 ## 4. Lệnh phát hành OTA & Link chia sẻ cố định
 ```bash
