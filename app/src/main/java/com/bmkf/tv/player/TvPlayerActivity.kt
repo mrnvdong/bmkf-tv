@@ -348,6 +348,7 @@ class TvPlayerActivity : AppCompatActivity() {
     private var activeGlBoundPlayer: ExoPlayer? = null
     private var glHardwareUnsupported: Boolean = false
     private var activeUpscaleMode: VideoUpscaleMode = VideoUpscaleMode.OFF
+    private var activeContentType: UpscaleContentType = UpscaleContentType.VOD_CINEMA
     private var activeVideoSize: VideoSize = VideoSize.UNKNOWN
     private var activeFallbackQuality: String = ""
     private var currentPlayer: ExoPlayer? = null
@@ -378,6 +379,7 @@ class TvPlayerActivity : AppCompatActivity() {
         activeFallbackQuality = payload.movie.quality
 
         val isLiveSport = payload.movie.source == SourceId.SPORT_TV
+        activeContentType = if (isLiveSport) UpscaleContentType.LIVE_SPORT else UpscaleContentType.VOD_CINEMA
         val initialPlayer = createExoPlayer(
             preferSoftwareVideo = false,
             blockDolbyVision = settings.safeColorMode && !deviceSupportsDv,
@@ -608,7 +610,8 @@ class TvPlayerActivity : AppCompatActivity() {
             sourceHeight = activeVideoSize.height,
             displayWidth = panelW,
             displayHeight = panelH,
-            fallbackQualityHint = fallbackQualityHint
+            fallbackQualityHint = fallbackQualityHint,
+            contentType = activeContentType
         )
 
         val glView = glSuperResView
@@ -791,6 +794,7 @@ private fun TvPlayerHudOverlay(
     var upscaleMode by remember { mutableStateOf(settings.defaultUpscaleMode) }
     var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
     var aspectStatusBadge by remember { mutableStateOf(settings.defaultScaleMode.label) }
+    val upscaleContentType = if (isLiveSport) UpscaleContentType.LIVE_SPORT else UpscaleContentType.VOD_CINEMA
     var superResBadge by remember {
         mutableStateOf(
             VideoSuperResolutionMath.computeParams(
@@ -799,7 +803,8 @@ private fun TvPlayerHudOverlay(
                 sourceHeight = 0,
                 displayWidth = 1920,
                 displayHeight = 1080,
-                fallbackQualityHint = payload.movie.quality
+                fallbackQualityHint = payload.movie.quality,
+                contentType = upscaleContentType
             ).hudResolutionBadge
         )
     }
@@ -854,11 +859,14 @@ private fun TvPlayerHudOverlay(
         }
     }
 
+    fun isLiveBroadcast(p: ExoPlayer = exoPlayer): Boolean =
+        isLiveSport && (p.isCurrentMediaItemLive || p.isCurrentMediaItemDynamic || p.duration <= 0L)
+
     fun persistProgress(playerSnapshot: ExoPlayer = exoPlayer) {
         val ep = currentEpisode ?: return
         val dur = playerSnapshot.duration.coerceAtLeast(0L)
-        // Ephemeral live sports channels (no VOD duration) should not pollute Netflix "Tiếp tục xem"
-        if (isLiveSport && dur <= 0L) return
+        // Ephemeral live sports channels (including rolling HLS DVR playlists) should not pollute "Tiếp tục xem"
+        if (isLiveBroadcast(playerSnapshot)) return
         val pos = resumeGuard.safePositionToPersist(
             livePlayerPosMs = playerSnapshot.currentPosition,
             playbackState = playerSnapshot.playbackState
@@ -1020,7 +1028,7 @@ private fun TvPlayerHudOverlay(
         val resume = resumeGuard.captureForSourceSwitch(
             livePlayerPosMs = exoPlayer.currentPosition,
             playbackState = exoPlayer.playbackState,
-            isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+            isLiveStream = isLiveBroadcast()
         )
         persistProgress(exoPlayer)
         preferSoftwareDecoder = useSoftware
@@ -1075,7 +1083,7 @@ private fun TvPlayerHudOverlay(
             targetServerEpisodes = payload.servers[chosenSrvIdx].episodes,
             livePlayerPosMs = exoPlayer.currentPosition,
             playbackState = exoPlayer.playbackState,
-            isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+            isLiveStream = isLiveBroadcast()
         )
         rebufferTimestamps = emptyList()
         episodeIndex = switchRes.targetEpisodeIndex
@@ -1099,7 +1107,7 @@ private fun TvPlayerHudOverlay(
             val resume = resumeGuard.captureForSourceSwitch(
                 livePlayerPosMs = exoPlayer.currentPosition,
                 playbackState = exoPlayer.playbackState,
-                isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+                isLiveStream = isLiveBroadcast()
             )
             activeStreamIndex = candidateIdx
             rebufferTimestamps = emptyList()
@@ -1160,7 +1168,7 @@ private fun TvPlayerHudOverlay(
             val resume = resumeGuard.captureForSourceSwitch(
                 livePlayerPosMs = exoPlayer.currentPosition,
                 playbackState = exoPlayer.playbackState,
-                isLiveStream = isLiveSport && exoPlayer.duration <= 0L
+                isLiveStream = isLiveBroadcast()
             )
             activeStreamIndex = bestIdx
             prepareStream(ranked[bestIdx], resume)
@@ -1256,7 +1264,7 @@ private fun TvPlayerHudOverlay(
                         val resume = resumeGuard.captureForSourceSwitch(
                             livePlayerPosMs = boundPlayer.currentPosition,
                             playbackState = boundPlayer.playbackState,
-                            isLiveStream = isLiveSport && boundPlayer.duration <= 0L
+                            isLiveStream = isLiveBroadcast(boundPlayer)
                         )
                         activeStreamIndex = safeNextIdx
                         toastBadgeText = "Phát hiện Dolby Vision (tím màu) → Đổi luồng màu chuẩn"
@@ -1309,7 +1317,7 @@ private fun TvPlayerHudOverlay(
                 val resume = resumeGuard.captureForSourceSwitch(
                     livePlayerPosMs = boundPlayer.currentPosition,
                     playbackState = boundPlayer.playbackState,
-                    isLiveStream = isLiveSport && boundPlayer.duration <= 0L
+                    isLiveStream = isLiveBroadcast(boundPlayer)
                 )
                 val nextNativeIdx = ((activeStreamIndex + 1) until streams.size).firstOrNull { idx ->
                     !streams[idx].isWebViewFallback
@@ -1697,7 +1705,7 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                     if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
-                        if (isLiveSport && exoPlayer.duration <= 0L) {
+                        if (isLiveBroadcast()) {
                             showControls = true
                         } else {
                             seekBy(seekAccelerator.nextDeltaMs(-1), quickScrub = true)
@@ -1710,7 +1718,7 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
-                        if (isLiveSport && exoPlayer.duration <= 0L) {
+                        if (isLiveBroadcast()) {
                             toastBadgeText = "Đang phát trực tiếp"
                         } else {
                             seekBy(seekAccelerator.nextDeltaMs(1), quickScrub = true)
@@ -1738,7 +1746,7 @@ private fun TvPlayerHudOverlay(
                         // Authentic tvOS Swipe-Down gesture opens the floating frosted-glass info/options sheet!
                         activeSheet = when {
                             episodes.size > 1 || payload.servers.size > 1 -> TvosPlayerSheet.EPISODES
-                            !(isLiveSport && exoPlayer.duration <= 0L) -> TvosPlayerSheet.SUBTITLES
+                            !(isLiveBroadcast()) -> TvosPlayerSheet.SUBTITLES
                             else -> TvosPlayerSheet.STREAMS
                         }
                         true
@@ -1764,7 +1772,7 @@ private fun TvPlayerHudOverlay(
         } else {
             cleanMovieTitle
         }
-        val isPureLive = isLiveSport && exoPlayer.duration <= 0L
+        val isPureLive = isLiveBroadcast()
 
         if (isResolving || isBuffering || isBenchmarking) {
             Box(
@@ -2004,7 +2012,7 @@ private fun TvPlayerHudOverlay(
                                 Spacer(Modifier.height(3.dp))
                             }
 
-                            val qualityTag = remember(superResBadge, lastVideoSize, payload.movie.quality, upscaleMode) {
+                            val qualityTag = remember(superResBadge, lastVideoSize, payload.movie.quality, upscaleMode, upscaleContentType) {
                                 if (superResBadge.isNotBlank()) {
                                     superResBadge
                                 } else {
@@ -2014,7 +2022,8 @@ private fun TvPlayerHudOverlay(
                                         sourceHeight = lastVideoSize.height,
                                         displayWidth = 1920,
                                         displayHeight = 1080,
-                                        fallbackQualityHint = payload.movie.quality
+                                        fallbackQualityHint = payload.movie.quality,
+                                        contentType = upscaleContentType
                                     ).hudResolutionBadge
                                 }
                             }
@@ -2119,6 +2128,19 @@ private fun TvPlayerHudOverlay(
                                     icon = Icons.Default.ClosedCaption,
                                     label = "Phụ đề",
                                     onClick = { activeSheet = TvosPlayerSheet.SUBTITLES }
+                                )
+                            }
+                            if (isLiveSport) {
+                                TvosTransportPillButton(
+                                    icon = Icons.Default.Bolt,
+                                    label = upscaleMode.pillLabel,
+                                    onClick = {
+                                        val nextUpscale = upscaleMode.next()
+                                        upscaleMode = nextUpscale
+                                        applyCurrentUpscale(nextUpscale, lastVideoSize, exoPlayer)
+                                        app.storage.updateSettings { it.copy(defaultUpscaleMode = nextUpscale) }
+                                        toastBadgeText = "Nâng nét AI: ${nextUpscale.label} ($superResBadge)"
+                                    }
                                 )
                             }
                             TvosTransportPillButton(
@@ -2311,6 +2333,9 @@ private fun PlayerProgressBar(
     var posMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(0L)) }
     var durMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.duration.coerceAtLeast(0L)) }
     var bufMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.bufferedPosition.coerceAtLeast(0L)) }
+    var dynamicLive by remember(exoPlayer) {
+        mutableStateOf(exoPlayer.isCurrentMediaItemLive || exoPlayer.isCurrentMediaItemDynamic)
+    }
 
     LaunchedEffect(exoPlayer, activeScrub) {
         val pollMs = if (activeScrub) 400L else 800L
@@ -2318,11 +2343,12 @@ private fun PlayerProgressBar(
             posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             durMs = exoPlayer.duration.coerceAtLeast(0L)
             bufMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+            dynamicLive = exoPlayer.isCurrentMediaItemLive || exoPlayer.isCurrentMediaItemDynamic
             delay(pollMs)
         }
     }
 
-    val isLive = isLiveSport && durMs <= 0L
+    val isLive = isLiveSport && (dynamicLive || durMs <= 0L)
     val progress = when {
         isLive -> 1f
         durMs > 0L -> (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
@@ -2391,7 +2417,11 @@ private fun PlayerProgressBar(
             )
             if (!activeScrub) {
                 Text(
-                    text = "▼ Nhấn Xuống để mở Tập phim, Phụ đề & Tùy chọn",
+                    text = if (isLiveSport) {
+                        "▼ Nhấn Xuống để mở Danh sách trận, Nguồn phát & Hình ảnh"
+                    } else {
+                        "▼ Nhấn Xuống để mở Tập phim, Phụ đề & Tùy chọn"
+                    },
                     color = CinemaTextMuted.copy(alpha = 0.78f),
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium
@@ -2399,8 +2429,8 @@ private fun PlayerProgressBar(
             }
             Text(
                 text = when {
-                    durMs > 0L -> SeekAccelerator.formatRemaining(posMs, durMs)
                     isLive -> "LIVE"
+                    durMs > 0L -> SeekAccelerator.formatRemaining(posMs, durMs)
                     else -> "--:--"
                 },
                 color = CinemaTextSecondary,

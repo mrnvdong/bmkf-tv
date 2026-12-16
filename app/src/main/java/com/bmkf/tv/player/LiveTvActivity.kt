@@ -8,6 +8,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.view.KeyEvent
+import android.view.Surface
+import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -84,6 +87,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -106,6 +110,7 @@ import com.bmkf.tv.data.livetv.ResolvedLiveStream
 import com.bmkf.tv.data.livetv.ResolvedStreamType
 import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.LiveStreamMirror
+import com.bmkf.tv.data.model.VideoUpscaleMode
 import com.bmkf.tv.data.model.VoiceIntent
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.voice.VietnameseIntentParser
@@ -150,6 +155,15 @@ private val BottomEpgScrim = Brush.verticalGradient(
 class LiveTvActivity : AppCompatActivity() {
 
     private lateinit var playerView: PlayerView
+    private var glSuperResView: GlSuperResSurfaceView? = null
+    private var activeGlSurface: Surface? = null
+    private var activeGlBoundPlayer: ExoPlayer? = null
+    private var glHardwareUnsupported: Boolean = false
+    private var activeUpscaleMode: VideoUpscaleMode = VideoUpscaleMode.FHD_1080P
+    private var activeVideoSize: VideoSize = VideoSize.UNKNOWN
+    private var activeContentType: UpscaleContentType = UpscaleContentType.LIVE_TV
+    private var activeFallbackQuality: String = "HD"
+    private var activeChannelBypassGl: Boolean = false
     private var exoPlayer: ExoPlayer? = null
     private var keyHandler: ((KeyEvent) -> Boolean)? = null
     @Volatile
@@ -166,8 +180,10 @@ class LiveTvActivity : AppCompatActivity() {
         val app = application as BmkfTvApp
         val initialChannelId = intent.getStringExtra(EXTRA_CHANNEL_ID)
         val openDrawerInitially = intent.getBooleanExtra(EXTRA_OPEN_DRAWER, false)
-        val safeColor = app.storage.settings.value.safeColorMode
+        val settings = app.storage.settings.value
+        val safeColor = settings.safeColorMode
         val deviceSupportsDv = VideoColorGuard.deviceSupportsDolbyVision(this)
+        activeUpscaleMode = settings.defaultUpscaleMode
 
         val player = buildLiveExoPlayer(blockDolbyVision = safeColor && !deviceSupportsDv)
         exoPlayer = player
@@ -183,6 +199,36 @@ class LiveTvActivity : AppCompatActivity() {
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
             this.player = player
         }
+
+        val superResView = GlSuperResSurfaceView(
+            context = this,
+            onSurfaceReady = {
+                exoPlayer?.let { p -> syncLiveVideoUpscaleOutput(p) }
+            },
+            onGlFallbackRequired = {
+                glHardwareUnsupported = true
+                exoPlayer?.let { p -> syncLiveVideoUpscaleOutput(p) }
+            }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+        }
+        glSuperResView = superResView
+        val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+        if (contentFrame != null) {
+            val videoIdx = playerView.videoSurfaceView?.let { contentFrame.indexOfChild(it) } ?: -1
+            if (videoIdx >= 0) {
+                contentFrame.addView(superResView, videoIdx + 1)
+            } else {
+                contentFrame.addView(superResView)
+            }
+        } else {
+            playerView.addView(superResView)
+        }
+        syncLiveVideoUpscaleOutput(player)
 
         val hudComposeView = ComposeView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -202,15 +248,21 @@ class LiveTvActivity : AppCompatActivity() {
                         externalChannelTick = externalChannelTick.intValue,
                         onPlayResolved = { resolved -> playResolvedStream(player, resolved) },
                         onStopPlayback = { player.stop() },
-                        onCycleAspect = {
-                            val nextMode = if (playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
-                                AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            } else {
-                                AspectRatioFrameLayout.RESIZE_MODE_FILL
+                        onCycleAspect = { cycleLiveAspectRatio() },
+                        onSyncUpscale = { mode, vSize, channel, bypassGl ->
+                            activeUpscaleMode = mode
+                            activeVideoSize = vSize
+                            activeChannelBypassGl = bypassGl
+                            if (channel != null) {
+                                activeContentType = VideoSuperResolutionMath.detectLiveChannelContentType(
+                                    channelName = channel.name,
+                                    groupName = channel.curatedGroup
+                                )
+                                activeFallbackQuality = channel.qualityBadge.ifBlank { "HD" }
                             }
-                            playerView.resizeMode = nextMode
-                            if (nextMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) "Đầy màn hình 16:9" else "Tỷ lệ gốc"
+                            syncLiveVideoUpscaleOutput(player)
                         },
+                        onPostToVideoView = { block -> playerView.post(block) },
                         onVolumeStep = { delta -> adjustSystemVolume(delta) },
                         onExitToHome = { finish() },
                         onRegisterKeyHandler = { handler -> keyHandler = handler }
@@ -225,6 +277,82 @@ class LiveTvActivity : AppCompatActivity() {
             addView(hudComposeView)
         }
         setContentView(root)
+    }
+
+    private fun cycleLiveAspectRatio(): String {
+        val nextMode = if (playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT
+        } else {
+            AspectRatioFrameLayout.RESIZE_MODE_FILL
+        }
+        playerView.resizeMode = nextMode
+        val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+        if (contentFrame != null) {
+            contentFrame.resizeMode = nextMode
+            if (activeVideoSize.width > 0 && activeVideoSize.height > 0) {
+                val sar = activeVideoSize.pixelWidthHeightRatio.takeIf { it.isFinite() && it in 0.5f..2.5f } ?: 1f
+                contentFrame.setAspectRatio((activeVideoSize.width.toFloat() * sar) / activeVideoSize.height.toFloat())
+            }
+            contentFrame.requestLayout()
+        }
+        playerView.videoSurfaceView?.requestLayout()
+        glSuperResView?.requestLayout()
+        playerView.requestLayout()
+        return if (nextMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) "Đầy 16:9" else "Tỷ lệ gốc"
+    }
+
+    private fun syncLiveVideoUpscaleOutput(player: ExoPlayer): SuperResParams {
+        val metrics = resources.displayMetrics
+        val panelW = playerView.width.takeIf { it > 0 } ?: metrics.widthPixels
+        val panelH = playerView.height.takeIf { it > 0 } ?: metrics.heightPixels
+        val effectiveMode = if (glHardwareUnsupported || activeChannelBypassGl) {
+            VideoUpscaleMode.OFF
+        } else {
+            activeUpscaleMode
+        }
+
+        val params = VideoSuperResolutionMath.computeParams(
+            mode = effectiveMode,
+            sourceWidth = activeVideoSize.width,
+            sourceHeight = activeVideoSize.height,
+            displayWidth = panelW,
+            displayHeight = panelH,
+            fallbackQualityHint = activeFallbackQuality,
+            contentType = activeContentType
+        )
+
+        val glView = glSuperResView
+        if (params.active && glView != null) {
+            runCatching { glView.holder.setFixedSize(params.targetWidth, params.targetHeight) }
+            glView.updateUpscaleParameters(params, activeVideoSize.width, activeVideoSize.height)
+            if (glView.visibility != View.VISIBLE) {
+                glView.visibility = View.VISIBLE
+                runCatching { glView.onResume() }
+            }
+            val surf = glView.outputSurface
+            if (surf != null && surf.isValid && (activeGlSurface !== surf || activeGlBoundPlayer !== player)) {
+                (playerView.videoSurfaceView as? SurfaceView)?.let { sv ->
+                    runCatching { player.clearVideoSurfaceView(sv) }
+                }
+                runCatching { player.setVideoSurface(surf) }
+                activeGlSurface = surf
+                activeGlBoundPlayer = player
+            }
+        } else {
+            if (activeGlSurface != null) {
+                activeGlSurface?.let { surf -> runCatching { player.clearVideoSurface(surf) } }
+                activeGlSurface = null
+                (playerView.videoSurfaceView as? SurfaceView)?.let { sv ->
+                    runCatching { player.setVideoSurfaceView(sv) }
+                }
+                activeGlBoundPlayer = player
+            }
+            if (glView != null && glView.visibility != View.GONE) {
+                runCatching { glView.onPause() }
+                glView.visibility = View.GONE
+            }
+        }
+        return params
     }
 
     private fun buildLiveExoPlayer(blockDolbyVision: Boolean): ExoPlayer {
@@ -315,6 +443,7 @@ class LiveTvActivity : AppCompatActivity() {
         }
 
         Log.i(TAG, "Playing ${resolved.streamType} [${resolved.mirror.sourceLabel}] -> ${resolved.finalUrl}")
+        syncLiveVideoUpscaleOutput(player)
         player.stop()
         player.setMediaSource(mediaSource)
         player.prepare()
@@ -357,6 +486,9 @@ class LiveTvActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (glSuperResView?.visibility == View.VISIBLE) {
+            runCatching { glSuperResView?.onResume() }
+        }
         hideSystemBars()
     }
 
@@ -365,14 +497,23 @@ class LiveTvActivity : AppCompatActivity() {
         stopSignal.intValue++
         exoPlayer?.playWhenReady = false
         exoPlayer?.pause()
+        if (glSuperResView?.visibility == View.VISIBLE) {
+            runCatching { glSuperResView?.onPause() }
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        keyHandler = null
+        activeGlSurface?.let { surf -> runCatching { exoPlayer?.clearVideoSurface(surf) } }
+        activeGlSurface = null
+        activeGlBoundPlayer = null
+        glSuperResView?.releaseVideoSurface()
+        glSuperResView = null
         playerView.player = null
         exoPlayer?.release()
         exoPlayer = null
+        super.onDestroy()
     }
 
     private fun hideSystemBars() {
@@ -411,6 +552,8 @@ private fun LiveTvHudScreen(
     onPlayResolved: (ResolvedLiveStream) -> Unit,
     onStopPlayback: () -> Unit,
     onCycleAspect: () -> String,
+    onSyncUpscale: (VideoUpscaleMode, VideoSize, LiveChannel?, Boolean) -> SuperResParams,
+    onPostToVideoView: (() -> Unit) -> Unit,
     onVolumeStep: (Int) -> Unit,
     onExitToHome: () -> Unit,
     onRegisterKeyHandler: ((KeyEvent) -> Boolean) -> Unit
@@ -432,7 +575,25 @@ private fun LiveTvHudScreen(
     var activeMirrors by remember { mutableStateOf<List<LiveStreamMirror>>(emptyList()) }
     var activeMirrorIdx by remember { mutableIntStateOf(0) }
     var activeResolvedType by remember { mutableStateOf<ResolvedStreamType?>(null) }
+    var lastResolvedStream by remember { mutableStateOf<ResolvedLiveStream?>(null) }
     var tuningJob by remember { mutableStateOf<Job?>(null) }
+
+    var upscaleMode by remember { mutableStateOf(settings.defaultUpscaleMode) }
+    var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
+    var channelBypassGl by remember { mutableStateOf(false) }
+    var aspectShortLabel by remember { mutableStateOf("Đầy 16:9") }
+    var liveQualityBadge by remember {
+        mutableStateOf(
+            VideoSuperResolutionMath.computeParams(
+                mode = settings.defaultUpscaleMode,
+                sourceWidth = 0,
+                sourceHeight = 0,
+                displayWidth = 1920,
+                displayHeight = 1080,
+                contentType = UpscaleContentType.LIVE_TV
+            ).hudResolutionBadge
+        )
+    }
 
     var selectedGroupIndex by remember { mutableIntStateOf(0) }
     var drawerVisible by remember { mutableStateOf(openDrawerInitially) }
@@ -447,6 +608,31 @@ private fun LiveTvHudScreen(
 
     val drawerFocusRequester = remember { FocusRequester() }
     val channelListState = rememberLazyListState()
+
+    fun refreshLiveUpscale(
+        mode: VideoUpscaleMode = upscaleMode,
+        size: VideoSize = lastVideoSize,
+        ch: LiveChannel? = currentChannel,
+        bypass: Boolean = channelBypassGl
+    ): SuperResParams {
+        val params = onSyncUpscale(mode, size, ch, bypass)
+        liveQualityBadge = params.hudResolutionBadge
+        return params
+    }
+
+    fun applyLiveUpscaleSelection(nextMode: VideoUpscaleMode, prefix: String = "Nâng nét AI") {
+        upscaleMode = nextMode
+        channelBypassGl = false
+        val params = refreshLiveUpscale(mode = nextMode, bypass = false)
+        app.storage.updateSettings { it.copy(defaultUpscaleMode = nextMode) }
+        epgVisible = true
+        hudInteractionTick++
+        toastMessage = "$prefix: ${nextMode.label} (${params.hudResolutionBadge})"
+    }
+
+    fun cycleLiveUpscaleMode() {
+        applyLiveUpscaleSelection(upscaleMode.next())
+    }
 
     fun tuneFromMirrorIndex(channel: LiveChannel, mirrors: List<LiveStreamMirror>, startIndex: Int) {
         tuningJob?.cancel()
@@ -473,6 +659,7 @@ private fun LiveTvHudScreen(
                 is MirrorRaceResult.Found -> {
                     activeMirrorIdx = result.mirrorIndex
                     activeResolvedType = result.stream.streamType
+                    lastResolvedStream = result.stream
                     if (result.mirrorIndex != startIndex) {
                         toastMessage = "Đã tự chuyển sang nguồn ${result.mirrorIndex + 1}/${mirrors.size} (${result.stream.mirror.sourceLabel})"
                     }
@@ -494,6 +681,10 @@ private fun LiveTvHudScreen(
         activeMirrors = ordered
         activeMirrorIdx = 0
         activeResolvedType = null
+        lastResolvedStream = null
+        lastVideoSize = VideoSize.UNKNOWN
+        channelBypassGl = false
+        refreshLiveUpscale(mode = upscaleMode, size = VideoSize.UNKNOWN, ch = channel, bypass = false)
         app.storage.saveLastChannelId(channel.id)
         app.updateRemoteNowPlaying("Live TV: ${channel.name}")
         epgVisible = true
@@ -553,9 +744,24 @@ private fun LiveTvHudScreen(
         }
     }
 
-    // Listen to ExoPlayer runtime playback errors & auto-failover to next mirror cleanly!
+    // Listen to ExoPlayer runtime video size, first frame & playback errors (with GL surface safety net + multi-mirror failover)
     LaunchedEffect(player) {
         val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    lastVideoSize = videoSize
+                    onPostToVideoView {
+                        refreshLiveUpscale(size = videoSize)
+                    }
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                onPostToVideoView {
+                    refreshLiveUpscale(size = lastVideoSize)
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     isBuffering = false
@@ -572,6 +778,17 @@ private fun LiveTvHudScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 val ch = currentChannel ?: return
+                val replayTarget = lastResolvedStream
+                if (!channelBypassGl &&
+                    upscaleMode != VideoUpscaleMode.OFF &&
+                    replayTarget != null &&
+                    (error.errorCode in 4001..4005 || error.errorCode in 6000..6008)
+                ) {
+                    channelBypassGl = true
+                    refreshLiveUpscale(bypass = true)
+                    onPlayResolved(replayTarget)
+                    return
+                }
                 val failedMirror = activeMirrors.getOrNull(activeMirrorIdx)
                 if (failedMirror != null) {
                     app.liveTvRepository.markMirrorFailed(ch.id, failedMirror.url)
@@ -667,7 +884,19 @@ private fun LiveTvHudScreen(
                 is VoiceIntent.ChannelStep -> zapRelative(intent.delta)
                 is VoiceIntent.VolumeStep -> onVolumeStep(intent.delta)
                 VoiceIntent.GoHome -> onExitToHome()
-                else -> Unit
+                else -> {
+                    val lower = transcript.lowercase()
+                    when {
+                        lower.contains("tắt nâng nét") || lower.contains("tat nang net") ->
+                            applyLiveUpscaleSelection(VideoUpscaleMode.OFF, "Giọng nói")
+                        lower.contains("thể thao") && (lower.contains("nét") || lower.contains("2k")) ->
+                            applyLiveUpscaleSelection(VideoUpscaleMode.SPORT_2K, "Giọng nói")
+                        lower.contains("2k") || lower.contains("siêu nét") || lower.contains("sieu net") ->
+                            applyLiveUpscaleSelection(VideoUpscaleMode.QHD_2K, "Giọng nói")
+                        lower.contains("1080") || lower.contains("nâng nét") || lower.contains("nang net") ->
+                            applyLiveUpscaleSelection(VideoUpscaleMode.FHD_1080P, "Giọng nói")
+                    }
+                }
             }
         }
     }
@@ -788,7 +1017,14 @@ private fun LiveTvHudScreen(
                 }
                 KeyEvent.KEYCODE_INFO -> {
                     val modeLabel = onCycleAspect()
+                    aspectShortLabel = modeLabel
                     toastMessage = "Khung hình: $modeLabel"
+                    true
+                }
+                KeyEvent.KEYCODE_CAPTIONS,
+                KeyEvent.KEYCODE_PROG_YELLOW,
+                KeyEvent.KEYCODE_PROG_BLUE -> {
+                    cycleLiveUpscaleMode()
                     true
                 }
                 else -> false
@@ -972,6 +1208,9 @@ private fun LiveTvHudScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             AppleTvFormatBadge(text = protoTag)
+                            if (liveQualityBadge.isNotBlank() && !liveQualityBadge.equals(protoTag, ignoreCase = true)) {
+                                AppleTvFormatBadge(text = liveQualityBadge)
+                            }
                             Text(
                                 text = if (drawerVisible) {
                                     "Nguồn ${activeMirrorIdx + 1}/$mirrorCount"
@@ -1109,7 +1348,101 @@ private fun LiveTvHudScreen(
                     )
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
+
+                // Instant 0ms GPU AI Upscale, Aspect Ratio & Mirror Quick-Toggle Strip for 6-Button TV Remotes
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    item(key = "quick_ai_upscale") {
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val aiActive = upscaleMode != VideoUpscaleMode.OFF && !channelBypassGl
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    when {
+                                        focused -> Color.White
+                                        aiActive -> CinemaGlassActive
+                                        else -> CinemaGlassPill
+                                    }
+                                )
+                                .border(
+                                    width = 0.75.dp,
+                                    color = if (aiActive && !focused) Color.White.copy(alpha = 0.28f) else Color.Transparent,
+                                    shape = RoundedCornerShape(50)
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    cycleLiveUpscaleMode()
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = upscaleMode.pillLabel,
+                                color = if (focused) CinemaBackground else CinemaTextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    item(key = "quick_aspect") {
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (focused) Color.White else CinemaGlassPill)
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    val label = onCycleAspect()
+                                    aspectShortLabel = label
+                                    epgVisible = true
+                                    hudInteractionTick++
+                                    toastMessage = "Khung hình: $label"
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = aspectShortLabel,
+                                color = if (focused) CinemaBackground else CinemaTextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                        }
+                    }
+
+                    if (activeMirrors.size > 1) {
+                        item(key = "quick_mirror") {
+                            val interaction = remember { MutableInteractionSource() }
+                            val focused by interaction.collectIsFocusedAsState()
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (focused) Color.White else CinemaGlassPill)
+                                    .clickable(interactionSource = interaction, indication = null) {
+                                        switchToNextMirrorManually()
+                                        epgVisible = true
+                                        hudInteractionTick++
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "Nguồn ${activeMirrorIdx + 1}/${activeMirrors.size}",
+                                    color = if (focused) CinemaBackground else CinemaTextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
 
                 LazyRow(
                     modifier = Modifier

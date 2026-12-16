@@ -438,7 +438,7 @@ fun SettingsScreen(
             item(key = "opt_video_upscale") {
                 SettingBentoCard(
                     title = "Nâng nét Video AI (Upscale)",
-                    subtitle = "Tái tạo chi tiết sắc nét 720p → 1080p / 1080p → 2K bằng GPU CAS",
+                    subtitle = "Áp dụng cho Phim, Truyền hình (Live TV) & Thể thao trực tiếp (720p → 1080p / 2K GPU CAS)",
                     valueLabel = settings.defaultUpscaleMode.label,
                     isToggleOn = settings.defaultUpscaleMode != com.bmkf.tv.data.model.VideoUpscaleMode.OFF,
                     onClick = {

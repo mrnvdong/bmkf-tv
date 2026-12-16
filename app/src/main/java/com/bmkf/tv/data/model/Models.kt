@@ -271,12 +271,14 @@ internal fun isFullMovieEpisodeLabel(label: String): Boolean {
 enum class VideoUpscaleMode(
     val label: String,
     val shortBadge: String,
+    val pillLabel: String,
     val subtitle: String
 ) {
-    OFF("Gốc (Tắt)", "", "Giữ nguyên độ phân giải gốc từ máy chủ (0% tải GPU)"),
-    FHD_1080P("Nâng 1080p FHD", "AI 1080p", "Khử mờ & tái tạo chi tiết sắc nét 480p/720p → 1080p"),
-    QHD_2K("Siêu nét 2K (CAS)", "AI 2K", "Nâng chi tiết 1080p → 2K bằng thuật toán FidelityFX CAS"),
-    CINEMA_2K("2K + Rạp chiếu", "2K HDR+", "Siêu nét 2K kết hợp tăng tương phản sâu & màu điện ảnh");
+    OFF("Gốc (Tắt)", "", "AI: Tắt", "Giữ nguyên độ phân giải gốc từ máy chủ (0% tải GPU)"),
+    FHD_1080P("Nâng 1080p FHD", "AI 1080p", "AI 1080p", "Khử mờ & tái tạo chi tiết sắc nét 480p/720p → 1080p"),
+    QHD_2K("Siêu nét 2K (CAS)", "AI 2K", "AI 2K", "Nâng chi tiết 720p/1080p → 2K bằng thuật toán FidelityFX CAS"),
+    SPORT_2K("2K + Thể thao", "2K SPORT", "2K Thể thao", "Rõ nét mặt cỏ, số áo & bảng tỉ số 60fps — chống viền sáng"),
+    CINEMA_2K("2K + Rạp chiếu", "2K HDR+", "2K Rạp", "Siêu nét 2K kết hợp tăng tương phản sâu & màu điện ảnh");
 
     fun next(): VideoUpscaleMode {
         val all = entries

@@ -9,6 +9,7 @@ import android.opengl.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import android.view.SurfaceHolder
 import com.bmkf.tv.data.model.VideoUpscaleMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -16,6 +17,12 @@ import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+
+enum class UpscaleContentType {
+    VOD_CINEMA,
+    LIVE_TV,
+    LIVE_SPORT
+}
 
 data class SuperResParams(
     val active: Boolean,
@@ -25,10 +32,27 @@ data class SuperResParams(
     val subPixelPitchScale: Float,
     val contrastBoost: Float,
     val vibrance: Float,
-    val hudResolutionBadge: String
+    val hudResolutionBadge: String,
+    val antiHaloGuard: Float = 0f
 )
 
 object VideoSuperResolutionMath {
+
+    private val SPORT_CHANNEL_KEYWORDS = listOf(
+        "thể thao", "the thao", "sport", "football", "bóng đá", "bong da",
+        "fifa", "espn", "bein", "dazn", "golf", "tennis", "ufc", "wwe",
+        "premier", "bundesliga", "laliga", "serie a", "k+pm", "red bull",
+        "mutv", "real madrid", "racing", "motor", "cba", "nba"
+    )
+
+    fun detectLiveChannelContentType(channelName: String, groupName: String = ""): UpscaleContentType {
+        val hay = "$channelName $groupName".lowercase()
+        return if (SPORT_CHANNEL_KEYWORDS.any { hay.contains(it) }) {
+            UpscaleContentType.LIVE_SPORT
+        } else {
+            UpscaleContentType.LIVE_TV
+        }
+    }
 
     fun sourceHeightLabel(sourceHeight: Int, fallbackQualityHint: String = ""): String {
         return when {
@@ -39,7 +63,8 @@ object VideoSuperResolutionMath {
             sourceHeight >= 440 -> "480p"
             sourceHeight > 0 -> "${sourceHeight}p"
             fallbackQualityHint.contains("4K", ignoreCase = true) -> "4K"
-            fallbackQualityHint.contains("1080", ignoreCase = true) -> "1080p"
+            fallbackQualityHint.contains("1080", ignoreCase = true) ||
+                fallbackQualityHint.equals("FHD", ignoreCase = true) -> "1080p"
             fallbackQualityHint.contains("720", ignoreCase = true) -> "720p"
             else -> "HD"
         }
@@ -51,7 +76,8 @@ object VideoSuperResolutionMath {
         sourceHeight: Int,
         displayWidth: Int,
         displayHeight: Int,
-        fallbackQualityHint: String = ""
+        fallbackQualityHint: String = "",
+        contentType: UpscaleContentType = UpscaleContentType.VOD_CINEMA
     ): SuperResParams {
         val srcLabel = sourceHeightLabel(sourceHeight, fallbackQualityHint)
         val panelW = displayWidth.takeIf { it > 0 } ?: 1920
@@ -66,12 +92,13 @@ object VideoSuperResolutionMath {
                 subPixelPitchScale = 1f,
                 contrastBoost = 0f,
                 vibrance = 0f,
-                hudResolutionBadge = srcLabel
+                hudResolutionBadge = srcLabel,
+                antiHaloGuard = 0f
             )
         }
 
         // Native 4K UHD streams bypass 1080p/2K upscaling to preserve zero-copy hardware overlay
-        if (sourceHeight >= 1800 && mode != VideoUpscaleMode.CINEMA_2K) {
+        if (sourceHeight >= 1800 && mode != VideoUpscaleMode.CINEMA_2K && mode != VideoUpscaleMode.SPORT_2K) {
             return SuperResParams(
                 active = false,
                 targetWidth = panelW,
@@ -80,8 +107,15 @@ object VideoSuperResolutionMath {
                 subPixelPitchScale = 1f,
                 contrastBoost = 0f,
                 vibrance = 0f,
-                hudResolutionBadge = "4K UHD"
+                hudResolutionBadge = "4K UHD",
+                antiHaloGuard = 0f
             )
+        }
+
+        val defaultAntiHalo = when (contentType) {
+            UpscaleContentType.LIVE_SPORT -> 0.58f
+            UpscaleContentType.LIVE_TV -> 0.45f
+            UpscaleContentType.VOD_CINEMA -> 0.16f
         }
 
         return when (mode) {
@@ -97,11 +131,12 @@ object VideoSuperResolutionMath {
                     active = true,
                     targetWidth = outW,
                     targetHeight = outH,
-                    sharpness = if (sourceHeight in 1..850) 0.66f else 0.48f,
-                    subPixelPitchScale = 1.0f,
-                    contrastBoost = 0f,
-                    vibrance = 0f,
-                    hudResolutionBadge = badge
+                    sharpness = if (sourceHeight in 1..850) 0.68f else 0.50f,
+                    subPixelPitchScale = if (contentType == UpscaleContentType.LIVE_SPORT) 0.92f else 1.0f,
+                    contrastBoost = if (contentType == UpscaleContentType.LIVE_SPORT) 0.025f else 0f,
+                    vibrance = if (contentType == UpscaleContentType.LIVE_SPORT) 0.05f else 0f,
+                    hudResolutionBadge = badge,
+                    antiHaloGuard = defaultAntiHalo
                 )
             }
 
@@ -117,9 +152,32 @@ object VideoSuperResolutionMath {
                     targetHeight = outH,
                     sharpness = 0.82f,
                     subPixelPitchScale = 0.78f,
-                    contrastBoost = 0.03f,
-                    vibrance = 0f,
-                    hudResolutionBadge = badge
+                    contrastBoost = if (contentType == UpscaleContentType.LIVE_SPORT) 0.04f else 0.03f,
+                    vibrance = if (contentType == UpscaleContentType.LIVE_SPORT) 0.06f else 0f,
+                    hudResolutionBadge = badge,
+                    antiHaloGuard = defaultAntiHalo
+                )
+            }
+
+            VideoUpscaleMode.SPORT_2K -> {
+                val allow2kBuffer = panelH >= 1440 || panelW >= 2560
+                val outW = if (allow2kBuffer) 2560 else 1920
+                val outH = if (allow2kBuffer) 1440 else 1080
+                val badge = when {
+                    sourceHeight >= 1800 -> "4K SPORT"
+                    sourceHeight > 0 -> "$srcLabel → 2K SPORT"
+                    else -> "2K SPORT"
+                }
+                SuperResParams(
+                    active = true,
+                    targetWidth = outW,
+                    targetHeight = outH,
+                    sharpness = 0.85f,
+                    subPixelPitchScale = 0.76f,
+                    contrastBoost = 0.055f,
+                    vibrance = 0.14f,
+                    hudResolutionBadge = badge,
+                    antiHaloGuard = 0.72f
                 )
             }
 
@@ -136,7 +194,8 @@ object VideoSuperResolutionMath {
                     subPixelPitchScale = 0.75f,
                     contrastBoost = 0.085f,
                     vibrance = 0.12f,
-                    hudResolutionBadge = badge
+                    hudResolutionBadge = badge,
+                    antiHaloGuard = 0.24f
                 )
             }
 
@@ -186,11 +245,17 @@ class GlSuperResSurfaceView(
         renderer.subPixelPitchScale = params.subPixelPitchScale
         renderer.contrastBoost = params.contrastBoost
         renderer.vibrance = params.vibrance
+        renderer.antiHaloGuard = params.antiHaloGuard
         if (sourceVideoWidth > 0 && sourceVideoHeight > 0) {
             renderer.srcWidth = sourceVideoWidth.toFloat()
             renderer.srcHeight = sourceVideoHeight.toFloat()
         }
         requestRender()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        releaseVideoSurface()
+        super.surfaceDestroyed(holder)
     }
 
     fun releaseVideoSurface() {
@@ -208,6 +273,7 @@ class GlSuperResSurfaceView(
         @Volatile var subPixelPitchScale: Float = 1.0f
         @Volatile var contrastBoost: Float = 0f
         @Volatile var vibrance: Float = 0f
+        @Volatile var antiHaloGuard: Float = 0.2f
 
         private val frameAvailable = AtomicBoolean(false)
         private val stMatrix = FloatArray(16)
@@ -223,6 +289,7 @@ class GlSuperResSurfaceView(
         private var uSharpnessLoc = -1
         private var uContrastLoc = -1
         private var uVibranceLoc = -1
+        private var uAntiHaloLoc = -1
 
         private val quadVertices: FloatBuffer = ByteBuffer
             .allocateDirect(QUAD_COORDS.size * 4)
@@ -270,6 +337,7 @@ class GlSuperResSurfaceView(
             uSharpnessLoc = GLES20.glGetUniformLocation(prog, "uSharpness")
             uContrastLoc = GLES20.glGetUniformLocation(prog, "uContrastBoost")
             uVibranceLoc = GLES20.glGetUniformLocation(prog, "uVibrance")
+            uAntiHaloLoc = GLES20.glGetUniformLocation(prog, "uAntiHalo")
 
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
@@ -330,6 +398,7 @@ class GlSuperResSurfaceView(
             GLES20.glUniform1f(uSharpnessLoc, sharpness.coerceIn(0f, 1f))
             GLES20.glUniform1f(uContrastLoc, contrastBoost.coerceIn(0f, 0.25f))
             GLES20.glUniform1f(uVibranceLoc, vibrance.coerceIn(0f, 0.35f))
+            GLES20.glUniform1f(uAntiHaloLoc, antiHaloGuard.coerceIn(0f, 0.95f))
 
             quadVertices.position(0)
             GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
@@ -346,9 +415,12 @@ class GlSuperResSurfaceView(
         }
 
         fun releaseSurfaceObjects() {
+            val oldSurf = outputSurface
+            outputSurface = null
             val st = surfaceTexture
             surfaceTexture = null
             runCatching { st?.setOnFrameAvailableListener(null) }
+            runCatching { oldSurf?.release() }
             runCatching { st?.release() }
         }
 
@@ -407,6 +479,7 @@ class GlSuperResSurfaceView(
             uniform float uSharpness;
             uniform float uContrastBoost;
             uniform float uVibrance;
+            uniform float uAntiHalo;
 
             void main() {
                 vec3 c = texture2D(uVideoTex, vTexCoord).rgb;
@@ -430,10 +503,15 @@ class GlSuperResSurfaceView(
                 float mnL = min(lc, min(min(ln, ls), min(lw, le)));
                 float mxL = max(lc, max(max(ln, ls), max(lw, le)));
 
+                float edgeSpan = mxL - mnL;
+                float haloT = clamp((edgeSpan - 0.30) / 0.42, 0.0, 1.0);
+                float haloSmooth = haloT * haloT * (3.0 - 2.0 * haloT);
+                float haloDamp = 1.0 - (uAntiHalo * haloSmooth);
+
                 float amp = clamp(min(mnL, 1.0 - mxL) / max(mxL, 0.0001), 0.0, 1.0);
                 amp = sqrt(amp);
                 float peak = -1.0 / mix(8.0, 4.6, uSharpness);
-                float weight = amp * peak;
+                float weight = amp * peak * haloDamp;
                 float rcpW = 1.0 / (1.0 + 4.0 * weight);
 
                 vec3 outRgb = clamp((c + (n + s + w + e) * weight) * rcpW, 0.0, 1.0);
@@ -441,6 +519,8 @@ class GlSuperResSurfaceView(
                 if (uContrastBoost > 0.001) {
                     vec3 curved = outRgb * outRgb * (3.0 - 2.0 * outRgb);
                     outRgb = mix(outRgb, curved, uContrastBoost);
+                }
+                if (uVibrance > 0.001) {
                     float maxCh = max(outRgb.r, max(outRgb.g, outRgb.b));
                     float minCh = min(outRgb.r, min(outRgb.g, outRgb.b));
                     float sat = maxCh - minCh;

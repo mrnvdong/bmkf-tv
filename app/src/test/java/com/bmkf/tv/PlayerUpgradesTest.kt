@@ -5,6 +5,7 @@ import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.VideoUpscaleMode
 import com.bmkf.tv.player.PlayerResumeGuard
+import com.bmkf.tv.player.UpscaleContentType
 import com.bmkf.tv.player.VideoSuperResolutionMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -108,5 +109,63 @@ class PlayerUpgradesTest {
         )
         assertFalse(native4k.active)
         assertEquals("4K UHD", native4k.hudResolutionBadge)
+    }
+
+    @Test
+    fun `live tv and live sport AI upscaling engages sport anti-halo guard, pitch clarity, and channel detection`() {
+        assertEquals(
+            UpscaleContentType.LIVE_SPORT,
+            VideoSuperResolutionMath.detectLiveChannelContentType("VTVcab ON Football HD", "Thể thao")
+        )
+        assertEquals(
+            UpscaleContentType.LIVE_SPORT,
+            VideoSuperResolutionMath.detectLiveChannelContentType("beIN SPORTS XTRA", "FAST Quốc tế")
+        )
+        assertEquals(
+            UpscaleContentType.LIVE_TV,
+            VideoSuperResolutionMath.detectLiveChannelContentType("VTV1 HD", "VTV")
+        )
+
+        val vodFhd = VideoSuperResolutionMath.computeParams(
+            mode = VideoUpscaleMode.FHD_1080P,
+            sourceWidth = 1280,
+            sourceHeight = 720,
+            displayWidth = 1920,
+            displayHeight = 1080,
+            contentType = UpscaleContentType.VOD_CINEMA
+        )
+        val liveTvFhd = VideoSuperResolutionMath.computeParams(
+            mode = VideoUpscaleMode.FHD_1080P,
+            sourceWidth = 1280,
+            sourceHeight = 720,
+            displayWidth = 1920,
+            displayHeight = 1080,
+            contentType = UpscaleContentType.LIVE_TV
+        )
+        val liveSport2k = VideoSuperResolutionMath.computeParams(
+            mode = VideoUpscaleMode.SPORT_2K,
+            sourceWidth = 1280,
+            sourceHeight = 720,
+            displayWidth = 1920,
+            displayHeight = 1080,
+            contentType = UpscaleContentType.LIVE_SPORT
+        )
+
+        assertTrue(liveTvFhd.active)
+        assertEquals("720p → 1080p", liveTvFhd.hudResolutionBadge)
+        assertTrue(liveTvFhd.antiHaloGuard > vodFhd.antiHaloGuard)
+
+        assertTrue(liveSport2k.active)
+        assertEquals("720p → 2K SPORT", liveSport2k.hudResolutionBadge)
+        assertTrue(liveSport2k.antiHaloGuard >= 0.70f)
+        assertTrue(liveSport2k.vibrance >= 0.12f)
+        assertTrue(liveSport2k.sharpness >= 0.84f)
+
+        // Verify all 5 modes cycle cleanly in 0ms UI pill order
+        assertEquals(VideoUpscaleMode.FHD_1080P, VideoUpscaleMode.OFF.next())
+        assertEquals(VideoUpscaleMode.QHD_2K, VideoUpscaleMode.FHD_1080P.next())
+        assertEquals(VideoUpscaleMode.SPORT_2K, VideoUpscaleMode.QHD_2K.next())
+        assertEquals(VideoUpscaleMode.CINEMA_2K, VideoUpscaleMode.SPORT_2K.next())
+        assertEquals(VideoUpscaleMode.OFF, VideoUpscaleMode.CINEMA_2K.next())
     }
 }
