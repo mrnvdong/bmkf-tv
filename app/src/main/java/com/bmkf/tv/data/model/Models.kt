@@ -301,6 +301,50 @@ enum class VideoScaleMode(val label: String) {
     }
 }
 
+@Immutable
+@Serializable
+enum class DialogueBoostMode(
+    val label: String,
+    val shortBadge: String,
+    val pillLabel: String,
+    val targetGainMb: Int
+) {
+    OFF("Chuẩn gốc (0 dB)", "", "Thoại: Gốc", 0),
+    CLEAR_VOICE("Rõ lời thoại (+6 dB)", "VOICE+", "Rõ thoại +6dB", 600),
+    NIGHT_CINEMA("Đêm khuya (+10 dB)", "ĐÊM +10dB", "Đêm +10dB", 1000);
+
+    fun next(): DialogueBoostMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
+@Immutable
+@Serializable
+data class SportReminderEntry(
+    val matchKey: String,
+    val matchId: String,
+    val title: String,
+    val league: String = "",
+    val posterUrl: String = "",
+    val backdropUrl: String = "",
+    val kickoffText: String = "",
+    val kickoffEpochMs: Long = 0L,
+    val notified: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Immutable
+@Serializable
+data class RemoteCastCommand(
+    val type: String, // "movie" | "channel" | "sport" | "url"
+    val source: String = "",
+    val id: String = "",
+    val title: String = "",
+    val url: String = "",
+    val posterUrl: String = ""
+)
+
 const val DEFAULT_VMTTV_URL =
     "https://raw.githubusercontent.com/vuminhthanh12/vuminhthanh12/refs/heads/main/vmttv"
 
@@ -376,7 +420,10 @@ data class AppSettings(
     val parentalPinHash: String = "",
     val autoUpdateApp: Boolean = true,
     val skippedUpdateVersionCode: Int = 0,
-    val aiAutoTranslateSubtitles: Boolean = true
+    val aiAutoTranslateSubtitles: Boolean = true,
+    val defaultDialogueBoostMode: DialogueBoostMode = DialogueBoostMode.OFF,
+    val watchSyncCode: String = "",
+    val lastWatchSyncEpochMs: Long = 0L
 )
 
 @Immutable

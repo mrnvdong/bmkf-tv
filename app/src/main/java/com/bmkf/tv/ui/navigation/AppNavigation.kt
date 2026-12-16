@@ -10,8 +10,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -46,11 +48,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.model.EpisodeItem
+import com.bmkf.tv.data.model.EpisodeServer
 import com.bmkf.tv.data.model.HomeSection
 import com.bmkf.tv.data.model.LiveChannel
+import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.data.model.SportReminderEntry
 import com.bmkf.tv.data.model.VoiceIntent
 import com.bmkf.tv.data.model.VoiceUiState
 import com.bmkf.tv.data.voice.TvVoiceRecognizer
@@ -69,6 +75,8 @@ import com.bmkf.tv.ui.screens.SportTvScreen
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGlassStrong
+import com.bmkf.tv.ui.theme.CinemaLiveGreen
+import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -114,6 +122,7 @@ fun BmkfTvRoot(
     var searchInitialQuery by remember { mutableStateOf("") }
     var sportSearchQuery by remember { mutableStateOf<String?>(null) }
     var isQuickLoading by remember { mutableStateOf(false) }
+    var activeKickoffBanner by remember { mutableStateOf<SportReminderEntry?>(null) }
 
     var voiceState by remember { mutableStateOf(VoiceUiState(lanBridgeUrl = preferredRemoteUrl)) }
     var autoExecuteJob by remember { mutableStateOf<Job?>(null) }
@@ -433,6 +442,30 @@ fun BmkfTvRoot(
     }
 
     LaunchedEffect(Unit) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            val due = app.storage.sportReminders.value.firstOrNull { r ->
+                !r.notified &&
+                    r.kickoffEpochMs > 0L &&
+                    now >= r.kickoffEpochMs - 5L * 60_000L &&
+                    now <= r.kickoffEpochMs + 45L * 60_000L
+            }
+            if (due != null) {
+                app.storage.markSportReminderNotified(due.matchKey)
+                activeKickoffBanner = due
+            }
+            delay(20_000L)
+        }
+    }
+
+    LaunchedEffect(activeKickoffBanner?.matchKey) {
+        if (activeKickoffBanner != null) {
+            delay(14_000L)
+            activeKickoffBanner = null
+        }
+    }
+
+    LaunchedEffect(Unit) {
         app.incomingRemoteKeys.collect { key ->
             when (key) {
                 "TAB_HOME" -> {
@@ -616,6 +649,56 @@ fun BmkfTvRoot(
             handleQuickPlay(movie)
         } else {
             activeDetailMovie = movie
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        app.incomingCastCommands.collect { cmd ->
+            dismissVoice(voiceRecognizer)
+            when (cmd.type) {
+                "channel" -> {
+                    val ch = app.liveTvRepository.findById(cmd.id)
+                        ?: app.liveTvRepository.visibleChannels().firstOrNull {
+                            it.id.equals(cmd.id, true) || it.name.equals(cmd.title, true)
+                        }
+                    if (ch != null) onLaunchLiveTv(ch)
+                }
+                "url" -> {
+                    val cleanTitle = cmd.title.ifBlank { "Luồng phát từ Điện thoại" }
+                    val ep = EpisodeItem(
+                        id = "cast_direct_${System.currentTimeMillis()}",
+                        name = cleanTitle,
+                        serverName = "Điện thoại Cast",
+                        streamUrl = cmd.url
+                    )
+                    val mv = MovieItem(
+                        source = SourceId.KKPHIM,
+                        id = ep.id,
+                        title = cleanTitle,
+                        quality = "CAST",
+                        mediaType = MediaType.MOVIE
+                    )
+                    onLaunchPlayer(
+                        PlayerLaunchPayload(
+                            movie = mv,
+                            servers = listOf(EpisodeServer(serverName = "Điện thoại Cast", episodes = listOf(ep)))
+                        )
+                    )
+                }
+                "movie", "sport" -> {
+                    val src = runCatching { SourceId.valueOf(cmd.source.uppercase()) }
+                        .getOrDefault(if (cmd.type == "sport") SourceId.SPORT_TV else SourceId.KKPHIM)
+                    handleQuickPlay(
+                        MovieItem(
+                            source = src,
+                            id = cmd.id,
+                            title = cmd.title.ifBlank { cmd.id },
+                            posterUrl = cmd.posterUrl,
+                            mediaType = if (src == SourceId.SPORT_TV) MediaType.TV else MediaType.MOVIE
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -821,6 +904,63 @@ fun BmkfTvRoot(
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            }
+        }
+
+        // Kickoff Reminder Apple TV+ Corner Notification Banner
+        AnimatedVisibility(
+            visible = activeKickoffBanner != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 68.dp, end = 36.dp)
+                .zIndex(18f)
+        ) {
+            val due = activeKickoffBanner
+            if (due != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(CinemaGlassStrong)
+                        .border(1.dp, CinemaLiveGreen, RoundedCornerShape(18.dp))
+                        .clickable {
+                            activeKickoffBanner = null
+                            handleQuickPlay(
+                                MovieItem(
+                                    source = SourceId.SPORT_TV,
+                                    id = due.matchId,
+                                    title = due.title,
+                                    posterUrl = due.posterUrl,
+                                    backdropUrl = due.backdropUrl,
+                                    mediaType = MediaType.TV
+                                )
+                            )
+                        }
+                        .padding(horizontal = 18.dp, vertical = 12.dp)
+                ) {
+                    Column {
+                        Text(
+                            text = "SẮP BÓNG LĂN  ·  ${due.kickoffText}",
+                            color = CinemaLiveGreen,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = due.title,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Vào tab Thể Thao hoặc chọn để xem trực tiếp",
+                            color = CinemaTextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
                 }
             }
         }

@@ -796,6 +796,21 @@ class MovieRepository(
     }
 
     suspend fun resolveStreams(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
+        // 0. Direct URL Cast from Phone Co-Pilot Web Remote (.m3u8 / .mp4 / .mkv / .mpd)
+        if (episode.id.startsWith("cast_direct") && episode.streamUrl.isNotBlank()) {
+            val url = episode.streamUrl.trim()
+            val lower = url.lowercase()
+            val isDash = lower.contains(".mpd")
+            val isHls = !isDash && (lower.contains(".m3u8") || (!lower.contains(".mp4") && !lower.contains(".mkv") && !lower.contains(".webm")))
+            return listOf(
+                StreamSource(
+                    name = episode.serverName.ifBlank { "Luồng từ Điện thoại" },
+                    url = url,
+                    isHls = isHls,
+                    isDash = isDash
+                )
+            )
+        }
         // 1. Direct routing when user picks any International 4K/1080P/NoTorrent/MovieBox/4KHDHub server on ANY source
         if (ShowBoxProvider.isAddonTierSlug(episode.slug)) {
             val stremioType = if (episode.k20VideoId.contains(":")) "series" else "movie"

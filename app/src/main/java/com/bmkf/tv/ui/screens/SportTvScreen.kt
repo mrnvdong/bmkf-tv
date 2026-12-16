@@ -34,9 +34,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import android.content.Intent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SportsSoccer
+import com.bmkf.tv.data.model.SportReminderEntry
+import com.bmkf.tv.data.source.SportMatchMerger
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -152,6 +156,8 @@ fun SportTvScreen(
     val scope = rememberCoroutineScope()
     val allLiveChannels by app.liveTvRepository.allChannels.collectAsState()
     val epgMap by app.liveTvRepository.epgByChannel.collectAsState()
+    val reminders by app.storage.sportReminders.collectAsState()
+    val remindedKeys = remember(reminders) { reminders.map { it.matchKey }.toSet() }
     val sportzXLaunchIntent = remember(context) {
         runCatching {
             context.packageManager.getLeanbackLaunchIntentForPackage(SPORTZX_PACKAGE)
@@ -218,6 +224,28 @@ fun SportTvScreen(
             errorMessage = "Không tải được lịch thi đấu: ${err.message.orEmpty()}"
             isLoading = false
         }
+    }
+
+    fun toggleReminderForMatch(match: MovieItem) {
+        val sig = SportMatchMerger.canonicalMatchSignature(
+            title = match.title,
+            kickoffHint = match.episodeCurrent.ifBlank { match.originTitle }
+        )
+        val kickoffMs = SportMatchMerger.parseKickoffEpochMs(
+            match.episodeCurrent.ifBlank { match.originTitle }
+        )
+        app.storage.toggleSportReminder(
+            SportReminderEntry(
+                matchKey = sig,
+                matchId = match.id,
+                title = prettifyCardTitle(match.title),
+                league = match.originTitle,
+                posterUrl = match.posterUrl,
+                backdropUrl = match.backdropUrl,
+                kickoffText = match.episodeCurrent.ifBlank { match.quality },
+                kickoffEpochMs = kickoffMs
+            )
+        )
     }
 
     fun launchMatch(match: MovieItem) {
@@ -352,6 +380,18 @@ fun SportTvScreen(
                                     emphasized = true,
                                     onClick = { launchMatch(m) }
                                 )
+                                if (!isLive && !FreeGlobalSportsCatalog.isFastItemId(m.id)) {
+                                    val mSig = SportMatchMerger.canonicalMatchSignature(
+                                        title = m.title,
+                                        kickoffHint = m.episodeCurrent.ifBlank { m.originTitle }
+                                    )
+                                    val isReminded = mSig in remindedKeys
+                                    AppleGlassButton(
+                                        text = if (isReminded) "Đã hẹn nhắc" else "Nhắc bóng lăn",
+                                        icon = if (isReminded) Icons.Rounded.NotificationsActive else Icons.Rounded.Notifications,
+                                        onClick = { toggleReminderForMatch(m) }
+                                    )
+                                }
                             }
                             AppleGlassButton(
                                 text = "Cập nhật lịch",
@@ -441,8 +481,15 @@ fun SportTvScreen(
                             key = { idx, m -> "${selectedTabId}_${idx}_${m.uniqueKey}" },
                             contentType = { _, _ -> "sport_match_16_9" }
                         ) { _, match ->
+                            val matchSig = remember(match.title, match.episodeCurrent) {
+                                SportMatchMerger.canonicalMatchSignature(
+                                    title = match.title,
+                                    kickoffHint = match.episodeCurrent.ifBlank { match.originTitle }
+                                )
+                            }
                             AppleSportsMatchCard(
                                 match = match,
+                                isReminded = matchSig in remindedKeys,
                                 onFocused = { focusedMatch = match },
                                 onClick = { launchMatch(match) }
                             )
@@ -513,6 +560,7 @@ fun SportTvScreen(
 @Composable
 private fun AppleSportsMatchCard(
     match: MovieItem,
+    isReminded: Boolean = false,
     onFocused: () -> Unit,
     onClick: () -> Unit
 ) {
@@ -698,6 +746,25 @@ private fun AppleSportsMatchCard(
                         text = badge,
                         color = Color.White,
                         fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            if (isReminded && !isLive) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(CinemaLiveGreen)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "ĐÃ HẸN",
+                        color = CinemaBackground,
+                        fontSize = 9.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1
                     )

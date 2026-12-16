@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature
@@ -61,7 +62,9 @@
             android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation"
             android:exported="false"
             android:launchMode="singleTop"
+            android:resizeableActivity="true"
             android:screenOrientation="landscape"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.BmkfTv.Player" />
 
         <activity
@@ -69,7 +72,9 @@
             android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation"
             android:exported="false"
             android:launchMode="singleTop"
+            android:resizeableActivity="true"
             android:screenOrientation="landscape"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.BmkfTv.Player" />
 
         <activity

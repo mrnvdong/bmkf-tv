@@ -18,14 +18,19 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.bmkf.tv.data.livetv.LiveTvRepository
+import com.bmkf.tv.data.model.RemoteCastCommand
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.repository.MovieRepository
 import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.storage.LocalStorage
+import com.bmkf.tv.data.sync.CloudWatchSyncManager
 import com.bmkf.tv.data.update.AppUpdateManager
 import com.bmkf.tv.data.voice.CloudTvRemoteClient
 import com.bmkf.tv.data.voice.LanVoiceBridgeServer
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +79,12 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     private val _incomingRemoteKeys = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val incomingRemoteKeys: SharedFlow<String> = _incomingRemoteKeys.asSharedFlow()
 
+    private val _incomingCastCommands = MutableSharedFlow<RemoteCastCommand>(extraBufferCapacity = 8)
+    val incomingCastCommands: SharedFlow<RemoteCastCommand> = _incomingCastCommands.asSharedFlow()
+
+    @Volatile
+    private var currentNowPlayingLabel: String = "BMKF TV"
+
     private val _lanBridgeUrl = MutableStateFlow<String?>(null)
     val lanBridgeUrl: StateFlow<String?> = _lanBridgeUrl.asStateFlow()
 
@@ -107,6 +118,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         super.onCreate()
         AdultContentFilter.initialize(this)
         storage = LocalStorage(this)
+        CloudWatchSyncManager.attachAutoSync(storage, "BMKF TV")
         repository = MovieRepository(storage)
         liveTvRepository = LiveTvRepository(this, storage)
         updateManager = AppUpdateManager(this, storage)
@@ -122,6 +134,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                 }
                 val latest = storage.settings.value
                 runCatching { AdultContentFilter.syncRemoteAdultSlugs(latest.kkPhimBaseUrl, latest.k20ManifestUrl) }
+                if (latest.watchSyncCode.length >= 4) {
+                    runCatching { CloudWatchSyncManager.syncNow(storage, "BMKF TV") }
+                }
                 runCatching { updateManager.checkForUpdate(manual = false) }
                 delay(15L * 60L * 1000L)
             }
@@ -267,7 +282,89 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     }
 
     fun updateRemoteNowPlaying(label: String) {
+        currentNowPlayingLabel = label
         cloudRemoteClient?.updateNowPlaying(label)
+    }
+
+    private fun buildPhoneCoPilotStatusJson(): String {
+        val favIds = storage.favoriteChannelIds.value.toSet()
+        val allCh = liveTvRepository.visibleChannels()
+        val quickChannels = (allCh.filter { it.id in favIds } + allCh).distinctBy { it.id }.take(12)
+        val cw = storage.history.value.take(10)
+        return buildJsonObject {
+            put("ok", JsonPrimitive(true))
+            put("appName", JsonPrimitive("BMKF TV"))
+            put("nowPlaying", JsonPrimitive(currentNowPlayingLabel))
+            put("popularChannels", buildJsonArray {
+                quickChannels.forEach { ch ->
+                    add(buildJsonObject {
+                        put("id", JsonPrimitive(ch.id))
+                        put("title", JsonPrimitive(ch.name))
+                        put("poster", JsonPrimitive(ch.logoUrl))
+                    })
+                }
+            })
+            put("continueWatching", buildJsonArray {
+                cw.forEach { h ->
+                    val min = (h.positionMs / 60_000L).coerceAtLeast(0L)
+                    add(buildJsonObject {
+                        put("source", JsonPrimitive(h.movie.source.name))
+                        put("id", JsonPrimitive(h.movie.id))
+                        put("title", JsonPrimitive(h.movie.title))
+                        put("poster", JsonPrimitive(h.movie.posterUrl))
+                        put("subtitle", JsonPrimitive("${h.episodeName} · Đang xem phút $min"))
+                    })
+                }
+            })
+        }.toString()
+    }
+
+    private suspend fun buildPhoneCoPilotSearchJson(query: String): String {
+        val clean = query.trim()
+        val qLower = clean.lowercase()
+        val matchingChannels = liveTvRepository.visibleChannels()
+            .filter { ch ->
+                ch.name.lowercase().contains(qLower) ||
+                    ch.id.lowercase().contains(qLower) ||
+                    ch.curatedGroup.lowercase().contains(qLower)
+            }
+            .take(10)
+        val (movies, sports) = repository.searchUnified(clean)
+        return buildJsonObject {
+            put("ok", JsonPrimitive(true))
+            put("channels", buildJsonArray {
+                matchingChannels.forEach { ch ->
+                    add(buildJsonObject {
+                        put("id", JsonPrimitive(ch.id))
+                        put("title", JsonPrimitive(ch.name))
+                        put("subtitle", JsonPrimitive("${ch.curatedGroup} · ${ch.qualityBadge}"))
+                        put("poster", JsonPrimitive(ch.logoUrl))
+                    })
+                }
+            })
+            put("sports", buildJsonArray {
+                sports.take(12).forEach { sp ->
+                    add(buildJsonObject {
+                        put("source", JsonPrimitive(sp.source.name))
+                        put("id", JsonPrimitive(sp.id))
+                        put("title", JsonPrimitive(sp.title))
+                        put("subtitle", JsonPrimitive(listOf(sp.quality, sp.lang, sp.originTitle).filter { it.isNotBlank() }.joinToString(" · ")))
+                        put("poster", JsonPrimitive(sp.posterUrl))
+                    })
+                }
+            })
+            put("movies", buildJsonArray {
+                movies.take(18).forEach { mv ->
+                    add(buildJsonObject {
+                        put("source", JsonPrimitive(mv.source.name))
+                        put("id", JsonPrimitive(mv.id))
+                        put("title", JsonPrimitive(mv.title))
+                        put("subtitle", JsonPrimitive(listOf(mv.source.displayName, mv.year, mv.quality, mv.episodeCurrent).filter { it.isNotBlank() }.joinToString(" · ")))
+                        put("poster", JsonPrimitive(mv.posterUrl))
+                    })
+                }
+            })
+        }.toString()
     }
 
     fun syncLanVoiceBridgeState(enabled: Boolean) {
@@ -279,6 +376,15 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                     },
                     onKeyReceived = { key ->
                         handleIncomingRemoteKey(key)
+                    },
+                    onCastReceived = { castCmd ->
+                        _incomingCastCommands.tryEmit(castCmd)
+                    },
+                    onStatusRequested = {
+                        buildPhoneCoPilotStatusJson()
+                    },
+                    onSearchRequested = { q ->
+                        buildPhoneCoPilotSearchJson(q)
                     }
                 )
                 lanBridgeServer = server
@@ -298,6 +404,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                     },
                     onRemoteKey = { key ->
                         handleIncomingRemoteKey(key)
+                    },
+                    onCastCommand = { castCmd ->
+                        _incomingCastCommands.tryEmit(castCmd)
                     }
                 )
                 cloudRemoteClient = client

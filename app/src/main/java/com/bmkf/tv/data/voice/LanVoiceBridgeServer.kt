@@ -1,5 +1,7 @@
 package com.bmkf.tv.data.voice
 
+import com.bmkf.tv.data.model.RemoteCastCommand
+import com.bmkf.tv.data.network.HttpClient
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -7,6 +9,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
@@ -17,13 +24,16 @@ import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Ultra-lightweight (< 1 MB RAM, zero external deps) LAN HTTP voice & remote keyboard bridge.
- * Acts as zero-internet local fallback alongside the HTTPS Cloud TV Remote (`box.nguyendong.cv/tv-remote`).
+ * Ultra-lightweight (< 1 MB RAM, zero external deps) LAN HTTP Co-Pilot Cast, Search, Voice & Remote Bridge.
+ * Turning any phone browser scanning the TV QR code into an instant Movie/LiveTV/Sport chooser + Direct URL Caster!
  */
 class LanVoiceBridgeServer(
     private val port: Int = DEFAULT_PORT,
     private val onCommandReceived: (String) -> Unit,
-    private val onKeyReceived: (String) -> Unit = {}
+    private val onKeyReceived: (String) -> Unit = {},
+    private val onCastReceived: (RemoteCastCommand) -> Unit = {},
+    private val onStatusRequested: () -> String = { """{"ok":true}""" },
+    private val onSearchRequested: suspend (String) -> String = { """{"ok":true,"movies":[],"sports":[],"channels":[]}""" }
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
@@ -77,7 +87,7 @@ class LanVoiceBridgeServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 4_000
+            client.soTimeout = 5_000
             val input = BufferedInputStream(client.getInputStream())
             val requestLine = readHttpLine(input) ?: return
             val parts = requestLine.split(" ")
@@ -100,11 +110,51 @@ class LanVoiceBridgeServer(
                 return
             }
 
-            val bodyText = if (method.equals("POST", true) && contentLength in 1..4096) {
+            val bodyText = if (method.equals("POST", true) && contentLength in 1..16_384) {
                 readExactUtf8(input, contentLength).trim()
             } else ""
 
+            val pathOnly = target.substringBefore('?')
             when {
+                pathOnly == "/api/status" || pathOnly == "/status" -> {
+                    val json = runCatching { onStatusRequested() }.getOrDefault("""{"ok":true}""")
+                    writeHttp(out, "200 OK", "application/json; charset=utf-8", json)
+                }
+
+                pathOnly == "/api/search" || pathOnly == "/search" -> {
+                    val query = extractQueryParam(target, setOf("q", "query")).trim()
+                    if (query.isEmpty()) {
+                        writeHttp(
+                            out,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            """{"ok":true,"movies":[],"sports":[],"channels":[]}"""
+                        )
+                    } else {
+                        val json = runBlocking {
+                            withTimeoutOrNull(4_200L) {
+                                runCatching { onSearchRequested(query) }.getOrNull()
+                            }
+                        } ?: """{"ok":false,"error":"Timeout"}"""
+                        writeHttp(out, "200 OK", "application/json; charset=utf-8", json)
+                    }
+                }
+
+                pathOnly == "/api/cast" || pathOnly == "/cast" -> {
+                    val parsed = parseCastPayload(target, bodyText)
+                    if (parsed != null) {
+                        onCastReceived(parsed)
+                        writeHttp(out, "200 OK", "application/json; charset=utf-8", """{"ok":true}""")
+                    } else {
+                        writeHttp(
+                            out,
+                            "400 Bad Request",
+                            "application/json; charset=utf-8",
+                            """{"ok":false,"error":"Invalid cast payload"}"""
+                        )
+                    }
+                }
+
                 target.startsWith("/cmd") -> {
                     val queryParam = extractQueryParam(target, setOf("q", "text", "cmd"))
                     val command = (queryParam.ifBlank { bodyText }).trim()
@@ -130,6 +180,38 @@ class LanVoiceBridgeServer(
                     writeHttp(out, "200 OK", "text/html; charset=utf-8", MOBILE_REMOTE_HTML)
                 }
             }
+        }
+    }
+
+    internal fun parseCastPayload(target: String, bodyText: String): RemoteCastCommand? {
+        if (bodyText.startsWith("{")) {
+            val obj = runCatching { HttpClient.json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
+            if (obj != null) {
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val source = obj["source"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val poster = obj["posterUrl"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                return validateCastCommand(
+                    RemoteCastCommand(type, source, id, title, url, poster)
+                )
+            }
+        }
+        val qType = extractQueryParam(target, setOf("type")).trim().lowercase()
+        val qUrl = extractQueryParam(target, setOf("url")).trim()
+        val qId = extractQueryParam(target, setOf("id")).trim()
+        val qSource = extractQueryParam(target, setOf("source")).trim()
+        val qTitle = extractQueryParam(target, setOf("title")).trim()
+        return validateCastCommand(RemoteCastCommand(qType, qSource, qId, qTitle, qUrl))
+    }
+
+    private fun validateCastCommand(cmd: RemoteCastCommand): RemoteCastCommand? {
+        return when (cmd.type) {
+            "url" -> if (cmd.url.startsWith("http://", true) || cmd.url.startsWith("https://", true)) cmd else null
+            "channel" -> if (cmd.id.isNotBlank()) cmd else null
+            "movie", "sport" -> if (cmd.id.isNotBlank()) cmd else null
+            else -> null
         }
     }
 
@@ -193,6 +275,8 @@ class LanVoiceBridgeServer(
             append("Content-Type: ").append(contentType).append("\r\n")
             append("Content-Length: ").append(bytes.size).append("\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("Access-Control-Allow-Headers: Content-Type\r\n")
             append("Connection: close\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.US_ASCII))
@@ -232,80 +316,190 @@ class LanVoiceBridgeServer(
             <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-            <title>BMK TV Voice Remote</title>
+            <title>BMK TV Co-Pilot & Cast</title>
             <style>
-              *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
-              body{margin:0;min-height:100vh;background:#080a0f;color:#f5f7fa;display:flex;flex-direction:column;align-items:center;padding:24px 18px}
-              h1{font-size:20px;margin:4px 0 6px;font-weight:700;letter-spacing:-.2px}
-              p{margin:0 0 22px;color:#94a3b8;font-size:13px;text-align:center}
-              #micBtn{width:132px;height:132px;border-radius:50%;border:2px solid rgba(255,255,255,.22);background:#1d4ed8;color:#fff;font-size:16px;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.45);cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;transition:transform .15s}
-              #micBtn.listening{background:#dc2626;transform:scale(1.06);box-shadow:0 0 0 10px rgba(255,255,255,.16)}
-              #status{margin:16px 0;min-height:22px;font-size:14px;color:#38bdf8;text-align:center}
-              form{width:100%;max-width:420px;display:flex;gap:8px;margin-bottom:20px}
-              input{flex:1;padding:13px 15px;border-radius:14px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.08);color:#fff;font-size:15px;outline:none}
-              button.send{padding:0 18px;border-radius:14px;border:0;background:#fff;color:#080a0f;font-weight:700;font-size:14px}
-              .grid{width:100%;max-width:420px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-              .chip{padding:12px 8px;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.07);color:#f8fafc;font-size:13px;font-weight:600;cursor:pointer}
+              *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif;-webkit-tap-highlight-color:transparent}
+              body{margin:0;min-height:100vh;background:#080a0f;color:#f5f7fa;display:flex;flex-direction:column;align-items:center;padding:16px 14px 36px}
+              .wrap{width:100%;max-width:460px}
+              .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+              h1{font-size:19px;margin:0;font-weight:800;letter-spacing:-.3px}
+              .pill-live{font-size:11px;font-weight:700;padding:4px 10px;border-radius:99px;background:rgba(16,185,129,.16);color:#34d399;border:1px solid rgba(52,211,153,.3)}
+              .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;background:rgba(255,255,255,.06);padding:5px;border-radius:16px;margin-bottom:14px}
+              .tab{padding:10px 6px;border-radius:12px;border:0;background:transparent;color:#94a3b8;font-size:13px;font-weight:700;cursor:pointer}
+              .tab.active{background:#fff;color:#080a0f}
+              #status{margin:0 0 12px;min-height:20px;font-size:13px;color:#38bdf8;font-weight:600}
+              .pane{display:none}
+              .pane.active{display:block}
+              form.row{display:flex;gap:8px;margin-bottom:14px}
+              input,textarea{width:100%;padding:12px 14px;border-radius:14px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.07);color:#fff;font-size:15px;outline:none}
+              button.primary{padding:12px 16px;border-radius:14px;border:0;background:#fff;color:#080a0f;font-weight:800;font-size:14px;cursor:pointer;white-space:nowrap}
+              .sec-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:#94a3b8;margin:14px 0 8px}
+              .cards{display:flex;flex-direction:column;gap:8px}
+              .card{display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:15px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1)}
+              .thumb{width:46px;height:62px;border-radius:9px;object-fit:cover;background:#141822;flex-shrink:0}
+              .thumb.tv{width:52px;height:40px;object-fit:contain;padding:4px}
+              .meta{flex:1;min-width:0}
+              .ctitle{font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+              .csub{font-size:12px;color:#94a3b8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+              .cast-btn{padding:9px 13px;border-radius:11px;border:0;background:#2563eb;color:#fff;font-size:12.5px;font-weight:700;cursor:pointer;flex-shrink:0}
+              .cast-btn:active{background:#1d4ed8;transform:scale(.97)}
+              .chips{display:flex;flex-wrap:wrap;gap:7px}
+              .chip{padding:10px 12px;border-radius:13px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.07);color:#f8fafc;font-size:13px;font-weight:600;cursor:pointer}
               .chip:active{background:#fff;color:#080a0f}
+              .dpad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+              .dpad .chip{padding:15px 8px;font-size:14px;font-weight:700}
+              #micBtn{width:112px;height:112px;margin:8px auto 14px;border-radius:50%;border:2px solid rgba(255,255,255,.22);background:#1d4ed8;color:#fff;font-size:14px;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px}
+              #micBtn.listening{background:#dc2626;transform:scale(1.06)}
             </style>
             </head>
             <body>
-              <h1>BMK TV Voice Remote</h1>
-              <p>Nói tiếng Việt hoặc gõ lệnh trực tiếp tới TV qua Wi-Fi nội bộ</p>
-              <button id="micBtn" type="button" aria-label="Nói tiếng Việt"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg><span>Nhấn để nói</span></button>
-              <div id="status">Sẵn sàng nhận lệnh (Wi-Fi nội bộ)</div>
-              <form id="f"><input id="q" placeholder="VD: Mở VTV3, Tìm phim Hành động..." autocomplete="off"><button class="send" type="submit">Gửi</button></form>
-              <div class="grid" style="margin-bottom:14px">
-                <button class="chip" onclick="sendKey('BACK')">Quay lại</button>
-                <button class="chip" onclick="sendKey('UP')">▲</button>
-                <button class="chip" onclick="sendKey('HOME')">Trang chủ</button>
-                <button class="chip" onclick="sendKey('LEFT')">◀</button>
-                <button class="chip" style="background:#fff;color:#080a0f" onclick="sendKey('OK')">OK</button>
-                <button class="chip" onclick="sendKey('RIGHT')">▶</button>
-                <button class="chip" onclick="sendKey('VOL_DOWN')">Vol -</button>
-                <button class="chip" onclick="sendKey('DOWN')">▼</button>
-                <button class="chip" onclick="sendKey('VOL_UP')">Vol +</button>
+            <div class="wrap">
+              <div class="top">
+                <h1 id="appTitle">BMK TV Co-Pilot</h1>
+                <span class="pill-live" id="nowBadge">Đã kết nối TV</span>
               </div>
-              <div class="grid">
-                <button class="chip" onclick="send('Mở VTV1')">VTV1 HD</button>
-                <button class="chip" onclick="send('Mở VTV3')">VTV3 HD</button>
-                <button class="chip" onclick="send('Mở HTV7')">HTV7 HD</button>
-                <button class="chip" onclick="send('Mở kho phim')">Kho Phim</button>
-                <button class="chip" onclick="send('Xem bóng đá')">Sport TV</button>
-                <button class="chip" onclick="send('Mở YouTube')">YouTube</button>
+              <div class="tabs">
+                <button class="tab active" onclick="switchTab('browse',this)">Chọn Phim & Kênh</button>
+                <button class="tab" onclick="switchTab('url',this)">Bắn Link Video</button>
+                <button class="tab" onclick="switchTab('remote',this)">Điều khiển</button>
               </div>
+              <div id="status">Chọn phim, kênh TV hoặc trận bóng trên điện thoại để phát ngay lên TV</div>
+
+              <div id="pane-browse" class="pane active">
+                <form class="row" id="searchForm">
+                  <input id="sq" placeholder="Tìm phim, VTV3, HBO, Ngoại Hạng Anh..." autocomplete="off">
+                  <button class="primary" type="submit">Tìm</button>
+                </form>
+                <div id="searchResults"></div>
+                <div id="quickSection">
+                  <div class="sec-title">Kênh Truyền hình mở nhanh</div>
+                  <div id="quickChannels" class="chips"></div>
+                  <div class="sec-title" id="cwTitle" style="display:none">Tiếp tục xem trên TV</div>
+                  <div id="continueCards" class="cards"></div>
+                </div>
+              </div>
+
+              <div id="pane-url" class="pane">
+                <div class="sec-title">Bắn trực tiếp luồng .M3U8 / .MP4 / .MPD lên TV</div>
+                <input id="castUrl" placeholder="https://example.com/stream/master.m3u8" autocomplete="off" style="margin-bottom:10px">
+                <input id="castTitle" placeholder="Tên hiển thị trên TV (tuỳ chọn)" autocomplete="off" style="margin-bottom:12px">
+                <button class="primary" style="width:100%;padding:14px" onclick="castCustomUrl()">Phát ngay lên màn hình TV</button>
+              </div>
+
+              <div id="pane-remote" class="pane">
+                <button id="micBtn" type="button"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg><span>Nhấn nói</span></button>
+                <form class="row" id="cmdForm">
+                  <input id="cmdQ" placeholder="VD: Mở VTV1, Tìm phim Mai..." autocomplete="off">
+                  <button class="primary" type="submit">Gửi lệnh</button>
+                </form>
+                <div class="dpad">
+                  <button class="chip" onclick="sendKey('BACK')">Quay lại</button>
+                  <button class="chip" onclick="sendKey('UP')">▲</button>
+                  <button class="chip" onclick="sendKey('HOME')">Trang chủ</button>
+                  <button class="chip" onclick="sendKey('LEFT')">◀</button>
+                  <button class="chip" style="background:#fff;color:#080a0f" onclick="sendKey('OK')">OK</button>
+                  <button class="chip" onclick="sendKey('RIGHT')">▶</button>
+                  <button class="chip" onclick="sendKey('VOL_DOWN')">Vol -</button>
+                  <button class="chip" onclick="sendKey('DOWN')">▼</button>
+                  <button class="chip" onclick="sendKey('VOL_UP')">Vol +</button>
+                </div>
+                <div class="dpad">
+                  <button class="chip" onclick="sendKey('CH_DOWN')">Kênh -</button>
+                  <button class="chip" onclick="sendKey('PLAY_PAUSE')">Phát / Dừng</button>
+                  <button class="chip" onclick="sendKey('CH_UP')">Kênh +</button>
+                </div>
+              </div>
+            </div>
             <script>
-              const st=document.getElementById('status'),btn=document.getElementById('micBtn'),inp=document.getElementById('q');
-              async function send(text){
+              const st=document.getElementById('status');
+              function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+              function switchTab(id,el){
+                document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+                document.querySelectorAll('.pane').forEach(p=>p.classList.remove('active'));
+                el.classList.add('active');
+                document.getElementById('pane-'+id).classList.add('active');
+              }
+              async function castItem(payload){
+                st.textContent='Đang bắn lên TV: '+(payload.title||payload.id)+'...';
+                try{
+                  const r=await fetch('/api/cast',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+                  if(r.ok) st.textContent='Đã phát trên TV: '+(payload.title||payload.id);
+                  else st.textContent='TV chưa mở được nội dung này';
+                }catch(e){st.textContent='Lỗi kết nối Wi-Fi tới TV';}
+              }
+              function renderCardList(items,type){
+                return items.map(it=>{
+                  const p=JSON.stringify({type:type,source:it.source||'',id:it.id,title:it.title,posterUrl:it.poster||''}).replace(/'/g,'&#39;');
+                  const cls=type==='channel'?'thumb tv':'thumb';
+                  const img=it.poster?'<img class="'+cls+'" src="'+esc(it.poster)+'" loading="lazy" onerror="this.style.display=\'none\'">':'';
+                  return '<div class="card">'+img+'<div class="meta"><div class="ctitle">'+esc(it.title)+'</div><div class="csub">'+esc(it.subtitle||'')+'</div></div><button class="cast-btn" onclick=\'castItem('+p+')\'>Phát lên TV</button></div>';
+                }).join('');
+              }
+              async function loadStatus(){
+                try{
+                  const r=await fetch('/api/status');
+                  const d=await r.json();
+                  if(d.appName) document.getElementById('appTitle').textContent=d.appName+' Co-Pilot';
+                  if(d.nowPlaying) document.getElementById('nowBadge').textContent=d.nowPlaying;
+                  const chs=d.popularChannels||[];
+                  document.getElementById('quickChannels').innerHTML=chs.map(c=>{
+                    const p=JSON.stringify({type:'channel',id:c.id,title:c.title}).replace(/'/g,'&#39;');
+                    return '<button class="chip" onclick=\'castItem('+p+')\'>'+esc(c.title)+'</button>';
+                  }).join('');
+                  const cw=d.continueWatching||[];
+                  if(cw.length){
+                    document.getElementById('cwTitle').style.display='block';
+                    document.getElementById('continueCards').innerHTML=renderCardList(cw,'movie');
+                  }
+                }catch(e){}
+              }
+              document.getElementById('searchForm').onsubmit=async e=>{
+                e.preventDefault();
+                const q=document.getElementById('sq').value.trim();
+                if(!q)return;
+                st.textContent='Đang tìm "'+q+'" trên toàn bộ kho nguồn TV...';
+                const box=document.getElementById('searchResults');
+                try{
+                  const r=await fetch('/api/search?q='+encodeURIComponent(q));
+                  const d=await r.json();
+                  let html='';
+                  if(d.channels&&d.channels.length) html+='<div class="sec-title">Kênh Truyền hình ('+d.channels.length+')</div><div class="cards">'+renderCardList(d.channels,'channel')+'</div>';
+                  if(d.sports&&d.sports.length) html+='<div class="sec-title">Thể thao Trực tiếp ('+d.sports.length+')</div><div class="cards">'+renderCardList(d.sports,'sport')+'</div>';
+                  if(d.movies&&d.movies.length) html+='<div class="sec-title">Phim Điện ảnh & Bộ ('+d.movies.length+')</div><div class="cards">'+renderCardList(d.movies,'movie')+'</div>';
+                  box.innerHTML=html||'<div class="sec-title">Không tìm thấy kết quả phù hợp</div>';
+                  st.textContent='Chạm "Phát lên TV" ở mục bất kỳ để mở ngay';
+                }catch(err){st.textContent='Lỗi tìm kiếm trên TV';}
+              };
+              function castCustomUrl(){
+                const u=document.getElementById('castUrl').value.trim();
+                const t=document.getElementById('castTitle').value.trim()||'Luồng từ Điện thoại';
+                if(!u.startsWith('http')){st.textContent='Hãy dán link bắt đầu bằng http:// hoặc https://';return;}
+                castItem({type:'url',url:u,title:t});
+              }
+              async function sendCmd(text){
                 if(!text||!text.trim())return;
                 st.textContent='Đang gửi: "'+text+'"...';
-                try{
-                  await fetch('/cmd',{method:'POST',body:text.trim()});
-                  st.textContent='Đã gửi lệnh: '+text;
-                  inp.value='';
-                }catch(e){st.textContent='Lỗi kết nối TV';}
+                try{await fetch('/cmd',{method:'POST',body:text.trim()});st.textContent='Đã gửi: '+text;}
+                catch(e){st.textContent='Lỗi kết nối TV';}
               }
               async function sendKey(k){
                 try{await fetch('/key?k='+encodeURIComponent(k),{method:'POST'});st.textContent='Phím: '+k;}
                 catch(e){st.textContent='Lỗi kết nối TV';}
               }
-              document.getElementById('f').onsubmit=e=>{e.preventDefault();send(inp.value);};
-              const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+              document.getElementById('cmdForm').onsubmit=e=>{e.preventDefault();const inp=document.getElementById('cmdQ');sendCmd(inp.value);inp.value='';};
+              const SR=window.SpeechRecognition||window.webkitSpeechRecognition,mic=document.getElementById('micBtn');
               let rec=null;
-              btn.onclick=()=>{
-                if(!SR){st.textContent='Trình duyệt không hỗ trợ Mic web — hãy gõ phím ở ô dưới!';return;}
-                if(rec){rec.stop();rec=null;btn.classList.remove('listening');return;}
+              mic.onclick=()=>{
+                if(!SR){st.textContent='Trình duyệt không bật Mic trên HTTP LAN — hãy dùng ô Tìm hoặc Gõ lệnh!';return;}
+                if(rec){rec.stop();rec=null;mic.classList.remove('listening');return;}
                 rec=new SR();rec.lang='vi-VN';rec.interimResults=true;
-                btn.classList.add('listening');st.textContent='Đang nghe tiếng Việt...';
-                rec.onresult=e=>{
-                  const t=Array.from(e.results).map(r=>r[0].transcript).join('');
-                  st.textContent='"'+t+'"';
-                  if(e.results[e.results.length-1].isFinal){send(t);}
-                };
-                rec.onerror=()=>{st.textContent='Không nghe rõ — bấm lại để nói';btn.classList.remove('listening');rec=null;};
-                rec.onend=()=>{btn.classList.remove('listening');rec=null;};
+                mic.classList.add('listening');st.textContent='Đang nghe tiếng Việt...';
+                rec.onresult=e=>{const t=Array.from(e.results).map(r=>r[0].transcript).join('');st.textContent='"'+t+'"';if(e.results[e.results.length-1].isFinal)sendCmd(t);};
+                rec.onerror=()=>{mic.classList.remove('listening');rec=null;};
+                rec.onend=()=>{mic.classList.remove('listening');rec=null;};
                 rec.start();
               };
+              loadStatus();
             </script>
             </body>
             </html>

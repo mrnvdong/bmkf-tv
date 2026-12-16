@@ -19,6 +19,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import com.bmkf.tv.data.model.RemoteCastCommand
 import com.bmkf.tv.data.network.HttpClient
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -34,7 +35,8 @@ class CloudTvRemoteClient(
     private val token: String,
     private val deviceName: String = "BMKF TV",
     private val onVoiceCommand: (String) -> Unit,
-    private val onRemoteKey: (String) -> Unit
+    private val onRemoteKey: (String) -> Unit,
+    private val onCastCommand: (RemoteCastCommand) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
@@ -195,6 +197,17 @@ class CloudTvRemoteClient(
             "key" -> {
                 val key = obj["key"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
                 if (key.isNotEmpty()) onRemoteKey(key)
+            }
+            "cast" -> {
+                val castType = obj["castType"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                    ?: obj["kind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val source = obj["source"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (castType.isNotEmpty() && (url.isNotEmpty() || id.isNotEmpty())) {
+                    onCastCommand(RemoteCastCommand(type = castType, source = source, id = id, title = title, url = url))
+                }
             }
         }
     }

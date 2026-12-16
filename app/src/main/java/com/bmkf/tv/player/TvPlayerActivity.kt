@@ -1,10 +1,15 @@
 package com.bmkf.tv.player
 
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.Surface
@@ -62,6 +67,7 @@ import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -124,6 +130,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.model.DialogueBoostMode
 import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.MovieDetail
 import com.bmkf.tv.data.model.PlayerLaunchPayload
@@ -358,6 +365,8 @@ class TvPlayerActivity : AppCompatActivity() {
     @Volatile
     private var isActivityForeground: Boolean = false
     private val stopSignal = mutableIntStateOf(0)
+    private val isInPipMode = mutableStateOf(false)
+    private val dialogueBoostController = DialogueBoostController()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -375,6 +384,7 @@ class TvPlayerActivity : AppCompatActivity() {
 
         val app = application as BmkfTvApp
         val settings = app.storage.settings.value
+        dialogueBoostController.setBoostMode(settings.defaultDialogueBoostMode, C.AUDIO_SESSION_ID_UNSET)
         deviceSupportsDv = VideoColorGuard.deviceSupportsDolbyVision(this)
         hostGpuTier = VideoSuperResolutionMath.detectDeviceGpuTier(this)
         activeUpscaleMode = settings.defaultUpscaleMode
@@ -468,6 +478,9 @@ class TvPlayerActivity : AppCompatActivity() {
                         playerView = playerView,
                         deviceSupportsDv = deviceSupportsDv,
                         stopSignal = stopSignal.intValue,
+                        isInPipMode = isInPipMode.value,
+                        dialogueBoostController = dialogueBoostController,
+                        onEnterPip = ::enterTvPictureInPicture,
                         isInForeground = { isActivityForeground },
                         onRebuildPlayer = { preferSw ->
                             val newPlayer = createExoPlayer(
@@ -696,7 +709,30 @@ class TvPlayerActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    private fun enterTvPictureInPicture(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        return runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        }.getOrDefault(false)
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            hideSystemBars()
+        }
+    }
+
     override fun onDestroy() {
+        dialogueBoostController.release()
         progressSaver = null
         keyHandler = null
         activeGlSurface?.let { surf -> runCatching { currentPlayer?.clearVideoSurface(surf) } }
@@ -740,6 +776,9 @@ private fun TvPlayerHudOverlay(
     playerView: PlayerView,
     deviceSupportsDv: Boolean,
     stopSignal: Int,
+    isInPipMode: Boolean,
+    dialogueBoostController: DialogueBoostController,
+    onEnterPip: () -> Boolean,
     isInForeground: () -> Boolean,
     onRebuildPlayer: (preferSoftwareVideo: Boolean) -> ExoPlayer,
     onReleaseRetiredPlayer: (ExoPlayer) -> Unit,
@@ -800,6 +839,9 @@ private fun TvPlayerHudOverlay(
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var embeddedTextTracks by remember { mutableStateOf<List<EmbeddedTextTrackOption>>(emptyList()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var dialogueBoostMode by remember { mutableStateOf(settings.defaultDialogueBoostMode) }
+    val sleepSnapshot by SleepTimerCoordinator.state.collectAsState()
+    var sleepTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var scaleMode by remember { mutableStateOf(settings.defaultScaleMode) }
     var upscaleMode by remember { mutableStateOf(settings.defaultUpscaleMode) }
     var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
@@ -1309,6 +1351,11 @@ private fun TvPlayerHudOverlay(
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     persistProgress()
+                    if (SleepTimerCoordinator.consumeIfEndOfEpisodeActive()) {
+                        boundPlayer.pause()
+                        onExit()
+                        return
+                    }
                     val hasNext = episodeIndex + 1 < episodes.size
                     if (hasNext && settings.autoPlayNext) {
                         nextEpisodeCountdown = 5
@@ -1321,6 +1368,10 @@ private fun TvPlayerHudOverlay(
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (!playing) persistProgress()
+            }
+
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                dialogueBoostController.onAudioSessionIdChanged(audioSessionId)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -1360,6 +1411,8 @@ private fun TvPlayerHudOverlay(
             }
         }
         boundPlayer.addListener(listener)
+        dialogueBoostController.setBoostMode(dialogueBoostMode, boundPlayer.audioSessionId)
+        app.updateRemoteNowPlaying(payload.movie.title)
         onDispose {
             aiController.reset()
             runCatching { persistProgress(boundPlayer) }
@@ -1771,13 +1824,36 @@ private fun TvPlayerHudOverlay(
         onDispose { }
     }
 
+    LaunchedEffect(sleepSnapshot.option, sleepSnapshot.deadlineEpochMs) {
+        if (!sleepSnapshot.isActive) return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            sleepTickMs = now
+            if (SleepTimerCoordinator.consumeIfCountdownExpired(now)) {
+                persistProgress()
+                exoPlayer.pause()
+                onExit()
+                break
+            }
+            delay(5_000L)
+        }
+    }
+
+    if (isInPipMode) {
+        return
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         val cleanMovieTitle = remember(payload.movie.title) { prettifyCardTitle(payload.movie.title) }
         val cleanEpisodeLabel = remember(currentEpisode?.name) {
             val raw = currentEpisode?.name.orEmpty().trim()
             if (raw.equals("Xem trực tiếp", ignoreCase = true)) "" else prettifyCardTitle(raw)
         }
-        val displayPrimaryTitle = if (isLiveSport && cleanEpisodeLabel.isNotBlank()) {
+        val displayPrimaryTitle = if (
+            isLiveSport &&
+            cleanEpisodeLabel.isNotBlank() &&
+            !cleanEpisodeLabel.startsWith("Trực tiếp", ignoreCase = true)
+        ) {
             cleanEpisodeLabel
         } else {
             cleanMovieTitle
@@ -2064,6 +2140,12 @@ private fun TvPlayerHudOverlay(
                                 if (playbackSpeed != 1.0f && !isPureLive) {
                                     AppleTvFormatBadge(text = "${playbackSpeed}x")
                                 }
+                                if (dialogueBoostMode != DialogueBoostMode.OFF) {
+                                    AppleTvFormatBadge(text = dialogueBoostMode.shortBadge)
+                                }
+                                sleepSnapshot.remainingBadge(sleepTickMs)?.let { sleepLabel ->
+                                    AppleTvFormatBadge(text = sleepLabel)
+                                }
                             }
                         }
 
@@ -2163,6 +2245,15 @@ private fun TvPlayerHudOverlay(
                                 label = "Hình ảnh",
                                 onClick = { activeSheet = TvosPlayerSheet.OPTIONS }
                             )
+                            TvosTransportIconButton(
+                                icon = Icons.Default.PictureInPictureAlt,
+                                contentDescription = "Thu nhỏ góc màn hình (PiP)",
+                                onClick = {
+                                    if (!onEnterPip()) {
+                                        toastBadgeText = "Thiết bị này không bật chế độ PiP trên ROM TV"
+                                    }
+                                }
+                            )
                         }
                     }
 
@@ -2205,6 +2296,8 @@ private fun TvPlayerHudOverlay(
                 playbackSpeed = playbackSpeed,
                 scaleMode = scaleMode,
                 upscaleMode = upscaleMode,
+                dialogueBoostMode = dialogueBoostMode,
+                sleepTimerOption = sleepSnapshot.option,
                 preferSoftwareDecoder = preferSoftwareDecoder,
                 onSelectTab = { activeSheet = it },
                 onSelectAudioTrack = { opt ->
@@ -2323,6 +2416,20 @@ private fun TvPlayerHudOverlay(
                     applyCurrentUpscale(nextUpscale, lastVideoSize, exoPlayer)
                     app.storage.updateSettings { it.copy(defaultUpscaleMode = nextUpscale) }
                     toastBadgeText = "Nâng nét Video: ${nextUpscale.label}"
+                },
+                onSelectDialogueBoostMode = { nextBoost ->
+                    dialogueBoostMode = nextBoost
+                    dialogueBoostController.setBoostMode(nextBoost, exoPlayer.audioSessionId)
+                    app.storage.updateSettings { it.copy(defaultDialogueBoostMode = nextBoost) }
+                    toastBadgeText = "Âm thoại DSP: ${nextBoost.label}"
+                },
+                onSelectSleepTimer = { nextSleep ->
+                    SleepTimerCoordinator.select(nextSleep)
+                    toastBadgeText = if (nextSleep == SleepTimerOption.OFF) {
+                        "Đã tắt Hẹn giờ ngủ"
+                    } else {
+                        "Hẹn giờ ngủ: ${nextSleep.label}"
+                    }
                 },
                 onToggleDecoder = { useSw ->
                     if (useSw != preferSoftwareDecoder) {
@@ -2473,6 +2580,8 @@ private fun TvosPlayerBottomSheet(
     playbackSpeed: Float,
     scaleMode: VideoScaleMode,
     upscaleMode: VideoUpscaleMode,
+    dialogueBoostMode: DialogueBoostMode,
+    sleepTimerOption: SleepTimerOption,
     preferSoftwareDecoder: Boolean,
     onSelectTab: (TvosPlayerSheet) -> Unit,
     onSelectAudioTrack: (AudioTrackOption) -> Unit,
@@ -2488,6 +2597,8 @@ private fun TvosPlayerBottomSheet(
     onSelectSpeed: (Float) -> Unit,
     onSelectScaleMode: (VideoScaleMode) -> Unit,
     onSelectUpscaleMode: (VideoUpscaleMode) -> Unit,
+    onSelectDialogueBoostMode: (DialogueBoostMode) -> Unit,
+    onSelectSleepTimer: (SleepTimerOption) -> Unit,
     onToggleDecoder: (Boolean) -> Unit
 ) {
     val firstFocus = remember { FocusRequester() }
@@ -2898,6 +3009,61 @@ private fun TvosPlayerBottomSheet(
                                             onClick = { onSelectAudioTrack(opt) }
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "opt_dialogue_boost") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Rõ lời thoại",
+                                color = CinemaTextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(DialogueBoostMode.entries) { _, bMode ->
+                                    TvosSheetOptionPill(
+                                        label = bMode.label,
+                                        selected = bMode == dialogueBoostMode,
+                                        onClick = { onSelectDialogueBoostMode(bMode) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "opt_sleep_timer") {
+                        val sleepOptions = remember(isPureLive) {
+                            if (isPureLive) {
+                                SleepTimerOption.entries.filterNot { it.stopAtEndOfEpisode }
+                            } else {
+                                SleepTimerOption.entries
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Hẹn giờ ngủ",
+                                color = CinemaTextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(sleepOptions) { _, sOpt ->
+                                    TvosSheetOptionPill(
+                                        label = sOpt.label,
+                                        selected = sOpt == sleepTimerOption,
+                                        onClick = { onSelectSleepTimer(sOpt) }
+                                    )
                                 }
                             }
                         }

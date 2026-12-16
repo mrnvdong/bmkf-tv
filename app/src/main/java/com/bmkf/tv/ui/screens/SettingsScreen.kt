@@ -67,10 +67,13 @@ import com.bmkf.tv.data.network.SourceCircuitState
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.update.OtaPhase
+import com.bmkf.tv.ui.components.CloudWatchSyncDialog
+import com.bmkf.tv.ui.components.NetworkDiagnosticsDialog
 import com.bmkf.tv.ui.components.ParentalPinDialog
 import com.bmkf.tv.ui.components.ParentalPinMode
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
+import com.bmkf.tv.ui.components.TvCacheCleaner
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
@@ -126,6 +129,8 @@ fun SettingsScreen(
 
     var isSyncing by remember { mutableStateOf(false) }
     var showSourceDiagnostics by remember { mutableStateOf(false) }
+    var showDiagnosticsModal by remember { mutableStateOf(false) }
+    var showCloudWatchSyncModal by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var activePinModalMode by remember { mutableStateOf<ParentalPinMode?>(null) }
 
@@ -242,13 +247,12 @@ fun SettingsScreen(
                                 primary = false,
                                 onClick = {
                                     scope.launch {
-                                        val loader = Coil.imageLoader(context)
-                                        loader.memoryCache?.clear()
-                                        withContext(Dispatchers.IO) {
-                                            runCatching { loader.diskCache?.clear() }
-                                        }
-                                        onInvalidateCaches()
-                                        statusBanner = "Đã giải phóng bộ nhớ đệm ảnh & danh mục trên TV."
+                                        val freedMb = TvCacheCleaner.cleanAllCaches(context, onInvalidateCaches)
+                                        statusBanner = String.format(
+                                            Locale.US,
+                                            "Đã giải phóng %.1f MB bộ nhớ đệm ảnh & danh mục trên TV.",
+                                            freedMb
+                                        )
                                     }
                                 }
                             )
@@ -521,11 +525,11 @@ fun SettingsScreen(
 
             item(key = "opt_voice_qr_remote") {
                 SettingBentoCard(
-                    title = "Remote Giọng nói HTTPS & Wi-Fi (QR)",
+                    title = "Co-Pilot Chọn Phim & Bắn Link (QR)",
                     subtitle = when {
                         !settings.lanVoiceBridgeEnabled -> "Chỉ dùng Micro trên điều khiển Bluetooth TV"
-                        cloudConnected -> "Trực tuyến qua box.nguyendong.cv/tv-remote (mã phòng riêng)"
-                        else -> "Mạng Wi-Fi nội bộ (${lanUrl ?: "cổng 8788"})"
+                        cloudConnected -> "Quét QR chọn phim, bắn link .M3U8 & điều khiển giọng nói"
+                        else -> "Chọn phim & bắn link qua Wi-Fi (${lanUrl ?: "cổng 8788"})"
                     },
                     valueLabel = if (settings.lanVoiceBridgeEnabled) "Đang bật" else "Đã tắt",
                     isToggleOn = settings.lanVoiceBridgeEnabled,
@@ -537,20 +541,44 @@ fun SettingsScreen(
                 )
             }
 
+            item(key = "opt_cloud_watch_sync") {
+                val hasCode = settings.watchSyncCode.isNotBlank()
+                SettingBentoCard(
+                    title = "Đồng bộ Đám mây Đa Thiết Bị (6 số)",
+                    subtitle = if (hasCode) {
+                        "Đang đồng bộ xem tiếp & yêu thích qua mã ${settings.watchSyncCode} (TV ↔ CarHub VF5)"
+                    } else {
+                        "Đồng bộ phút xem dở & kênh yêu thích giữa các TV và màn xe CarHub VF5"
+                    },
+                    valueLabel = if (hasCode) "Mã ${settings.watchSyncCode}" else "Thiết lập",
+                    isToggleOn = if (hasCode) true else null,
+                    onClick = { showCloudWatchSyncModal = true }
+                )
+            }
+
+            item(key = "opt_default_dialogue_boost") {
+                val boost = settings.defaultDialogueBoostMode
+                SettingBentoCard(
+                    title = "Tăng rõ lời thoại Ban đêm (DSP)",
+                    subtitle = "Nâng dải âm giọng nói bằng chip âm thanh phần cứng (0% tải CPU)",
+                    valueLabel = boost.pillLabel,
+                    isToggleOn = boost.targetGainMb > 0,
+                    onClick = {
+                        storage.updateSettings { it.copy(defaultDialogueBoostMode = boost.next()) }
+                    }
+                )
+            }
+
             item(key = "opt_source_diagnostics") {
                 val healthyCount = remember(sourceHealth) {
                     SourceId.entries.count { sourceHealth[it]?.state != SourceCircuitState.OPEN }
                 }
                 SettingBentoCard(
-                    title = "Chẩn đoán Sức khỏe Nguồn ($healthyCount/${SourceId.entries.size} sẵn sàng)",
-                    subtitle = if (showSourceDiagnostics) {
-                        "Nhấn OK để ẩn chi tiết độ trễ TTFB & trạng thái Circuit Breaker"
-                    } else {
-                        "Nhấn OK để xem chi tiết độ trễ ms & tốc độ Mbps từng máy chủ"
-                    },
-                    valueLabel = if (showSourceDiagnostics) "Thu gọn" else "Chi tiết",
-                    isToggleOn = if (showSourceDiagnostics) true else null,
-                    onClick = { showSourceDiagnostics = !showSourceDiagnostics }
+                    title = "Chẩn đoán Mạng & 10+ Nguồn CDN ($healthyCount/${SourceId.entries.size})",
+                    subtitle = "Đo tốc độ Mbps trực tiếp trên TV, kiểm tra 5 đài BLV & dọn bộ nhớ đệm 1 chạm",
+                    valueLabel = "Mở bảng đo",
+                    isToggleOn = true,
+                    onClick = { showDiagnosticsModal = true }
                 )
             }
 
@@ -678,6 +706,25 @@ fun SettingsScreen(
                 }
             },
             onDismiss = { activePinModalMode = null }
+        )
+    }
+
+    if (showCloudWatchSyncModal) {
+        CloudWatchSyncDialog(
+            storage = storage,
+            appLabel = "BMKF TV",
+            onSyncedSummary = { msg -> statusBanner = msg },
+            onDismiss = { showCloudWatchSyncModal = false }
+        )
+    }
+
+    if (showDiagnosticsModal) {
+        NetworkDiagnosticsDialog(
+            storage = storage,
+            sourceHealth = sourceHealth,
+            onInvalidateCaches = onInvalidateCaches,
+            onStatusMessage = { msg -> statusBanner = msg },
+            onDismiss = { showDiagnosticsModal = false }
         )
     }
 }

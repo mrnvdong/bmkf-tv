@@ -1,12 +1,17 @@
 package com.bmkf.tv.player
 
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceView
@@ -108,6 +113,7 @@ import com.bmkf.tv.data.livetv.LiveStreamResolver
 import com.bmkf.tv.data.livetv.MirrorRaceResult
 import com.bmkf.tv.data.livetv.ResolvedLiveStream
 import com.bmkf.tv.data.livetv.ResolvedStreamType
+import com.bmkf.tv.data.model.DialogueBoostMode
 import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.LiveStreamMirror
 import com.bmkf.tv.data.model.VideoUpscaleMode
@@ -170,6 +176,8 @@ class LiveTvActivity : AppCompatActivity() {
     @Volatile
     private var isActivityForeground: Boolean = false
     private val stopSignal = mutableIntStateOf(0)
+    private val isInPipMode = mutableStateOf(false)
+    private val dialogueBoostController = DialogueBoostController()
     private val externalChannelId = mutableStateOf<String?>(null)
     private val externalChannelTick = mutableIntStateOf(0)
 
@@ -185,6 +193,7 @@ class LiveTvActivity : AppCompatActivity() {
         val safeColor = settings.safeColorMode
         val deviceSupportsDv = VideoColorGuard.deviceSupportsDolbyVision(this)
         activeUpscaleMode = settings.defaultUpscaleMode
+        dialogueBoostController.setBoostMode(settings.defaultDialogueBoostMode, C.AUDIO_SESSION_ID_UNSET)
         hostGpuTier = VideoSuperResolutionMath.detectDeviceGpuTier(this)
 
         val player = buildLiveExoPlayer(blockDolbyVision = safeColor && !deviceSupportsDv)
@@ -248,6 +257,9 @@ class LiveTvActivity : AppCompatActivity() {
                         initialChannelId = initialChannelId,
                         openDrawerInitially = openDrawerInitially,
                         stopSignal = stopSignal.intValue,
+                        isInPipMode = isInPipMode.value,
+                        dialogueBoostController = dialogueBoostController,
+                        onEnterPip = ::enterLiveTvPip,
                         externalChannelId = externalChannelId.value,
                         externalChannelTick = externalChannelTick.intValue,
                         onPlayResolved = { resolved -> playResolvedStream(player, resolved) },
@@ -523,7 +535,30 @@ class LiveTvActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    private fun enterLiveTvPip(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        return runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        }.getOrDefault(false)
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            hideSystemBars()
+        }
+    }
+
     override fun onDestroy() {
+        dialogueBoostController.release()
         keyHandler = null
         activeGlSurface?.let { surf -> runCatching { exoPlayer?.clearVideoSurface(surf) } }
         activeGlSurface = null
@@ -567,6 +602,9 @@ private fun LiveTvHudScreen(
     initialChannelId: String?,
     openDrawerInitially: Boolean,
     stopSignal: Int,
+    isInPipMode: Boolean,
+    dialogueBoostController: DialogueBoostController,
+    onEnterPip: () -> Boolean,
     externalChannelId: String?,
     externalChannelTick: Int,
     onPlayResolved: (ResolvedLiveStream) -> Unit,
@@ -599,6 +637,8 @@ private fun LiveTvHudScreen(
     var tuningJob by remember { mutableStateOf<Job?>(null) }
 
     var upscaleMode by remember { mutableStateOf(settings.defaultUpscaleMode) }
+    var dialogueBoostMode by remember { mutableStateOf(settings.defaultDialogueBoostMode) }
+    val sleepSnapshot by SleepTimerCoordinator.state.collectAsState()
     var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
     var channelBypassGl by remember { mutableStateOf(false) }
     var aspectShortLabel by remember { mutableStateOf("Đầy 16:9") }
@@ -782,6 +822,10 @@ private fun LiveTvHudScreen(
                 }
             }
 
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                dialogueBoostController.onAudioSessionIdChanged(audioSessionId)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     isBuffering = false
@@ -951,6 +995,27 @@ private fun LiveTvHudScreen(
         }
     }
 
+    LaunchedEffect(currentChannel?.id) {
+        currentChannel?.let { ch ->
+            app.updateRemoteNowPlaying("TV: ${ch.name}")
+        }
+        dialogueBoostController.setBoostMode(dialogueBoostMode, player.audioSessionId)
+    }
+
+    LaunchedEffect(sleepSnapshot.option, sleepSnapshot.deadlineEpochMs) {
+        if (!sleepSnapshot.isActive) return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            nowTick = now
+            if (SleepTimerCoordinator.consumeIfCountdownExpired(now)) {
+                onStopPlayback()
+                onExitToHome()
+                break
+            }
+            delay(5_000L)
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (true) {
             delay(30_000L)
@@ -1058,6 +1123,10 @@ private fun LiveTvHudScreen(
     }
     val clockText = remember(nowTick) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowTick))
+    }
+
+    if (isInPipMode) {
+        return
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -1230,6 +1299,12 @@ private fun LiveTvHudScreen(
                             AppleTvFormatBadge(text = protoTag)
                             if (liveQualityBadge.isNotBlank() && !liveQualityBadge.equals(protoTag, ignoreCase = true)) {
                                 AppleTvFormatBadge(text = liveQualityBadge)
+                            }
+                            if (dialogueBoostMode != DialogueBoostMode.OFF) {
+                                AppleTvFormatBadge(text = dialogueBoostMode.shortBadge)
+                            }
+                            sleepSnapshot.remainingBadge(nowTick)?.let { sleepLabel ->
+                                AppleTvFormatBadge(text = sleepLabel)
                             }
                             Text(
                                 text = if (drawerVisible) {
@@ -1429,6 +1504,103 @@ private fun LiveTvHudScreen(
                         ) {
                             Text(
                                 text = aspectShortLabel,
+                                color = if (focused) CinemaBackground else CinemaTextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                        }
+                    }
+
+                    item(key = "quick_dialogue_boost") {
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val boostActive = dialogueBoostMode != DialogueBoostMode.OFF
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    when {
+                                        focused -> Color.White
+                                        boostActive -> CinemaGlassActive
+                                        else -> CinemaGlassPill
+                                    }
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    val next = dialogueBoostMode.next()
+                                    dialogueBoostMode = next
+                                    dialogueBoostController.setBoostMode(next, player.audioSessionId)
+                                    app.storage.updateSettings { it.copy(defaultDialogueBoostMode = next) }
+                                    epgVisible = true
+                                    hudInteractionTick++
+                                    toastMessage = "Âm thoại DSP: ${next.label}"
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = dialogueBoostMode.pillLabel,
+                                color = if (focused) CinemaBackground else CinemaTextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    item(key = "quick_sleep_timer") {
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val sleepActive = sleepSnapshot.isActive
+                        val pillText = sleepSnapshot.remainingBadge(nowTick)?.let {
+                            it.lowercase().replaceFirstChar(Char::uppercase)
+                        } ?: "Hẹn ngủ: Tắt"
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    when {
+                                        focused -> Color.White
+                                        sleepActive -> CinemaGlassActive
+                                        else -> CinemaGlassPill
+                                    }
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    val next = sleepSnapshot.option.next(includeEndOfEpisode = false)
+                                    SleepTimerCoordinator.select(next)
+                                    nowTick = System.currentTimeMillis()
+                                    epgVisible = true
+                                    hudInteractionTick++
+                                    toastMessage = if (next == SleepTimerOption.OFF) {
+                                        "Đã tắt Hẹn giờ ngủ"
+                                    } else {
+                                        "Hẹn giờ ngủ: ${next.label}"
+                                    }
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = pillText,
+                                color = if (focused) CinemaBackground else CinemaTextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    item(key = "quick_pip") {
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (focused) Color.White else CinemaGlassPill)
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    if (!onEnterPip()) {
+                                        toastMessage = "Thiết bị này không bật chế độ PiP trên ROM TV"
+                                    }
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "PiP · Thu nhỏ",
                                 color = if (focused) CinemaBackground else CinemaTextSecondary,
                                 fontSize = 11.5.sp,
                                 fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium

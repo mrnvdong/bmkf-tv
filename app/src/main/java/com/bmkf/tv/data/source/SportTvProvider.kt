@@ -117,6 +117,12 @@ class SportTvProvider(
 
         val merged = LinkedHashMap<String, CatalogTab>()
 
+        // Unified Smart 5-Broadcaster Merged Match Catalog (1 match card = all BLV servers in 1 click!)
+        if (listOf(gvUrl, sbUrl, xcUrl, clUrl, xlUrl).count { it.isNotBlank() } >= 2) {
+            merged["all|merged"] = CatalogTab("all|merged", "Gộp 5 Đài · Tất cả trận", MediaType.TV)
+            merged["all|live"] = CatalogTab("all|live", "Gộp 5 Đài · Đang đấu", MediaType.TV)
+        }
+
         // Order all 5 Vietnamese BLV Live Sport providers dynamically by Note 8 live speed score!
         for (shortKey in orderedBlvKeys) {
             when (shortKey) {
@@ -205,17 +211,45 @@ class SportTvProvider(
             } else emptyList()
         }
 
+        val gvList = gvDeferred.await()
+        val sbList = sbDeferred.await()
+        val clList = clDeferred.await()
+        val xcList = xcDeferred.await()
+        val xlList = xlDeferred.await()
+
+        val mergedAcross5 = SportMatchMerger.mergeAcrossBroadcasters(
+            listOf(
+                "gv" to gvList,
+                "sb" to sbList,
+                "xc" to xcList,
+                "cl" to clList,
+                "xl" to xlList
+            )
+        )
+
         val blvSectionsByKey = mapOf(
-            "gv" to HomeSection("sport_gv_live", "Gà Vàng · Bóng đá BLV Việt", SourceId.SPORT_TV, "gv|football", gvDeferred.await()),
-            "sb" to HomeSection("sport_sb_live", "Sút Bóng · Bóng đá BLV Việt", SourceId.SPORT_TV, "sb|football", sbDeferred.await()),
-            "cl" to HomeSection("sport_cl_live", "Cola TV · Bóng đá BLV Việt", SourceId.SPORT_TV, "cl|football", clDeferred.await()),
-            "xc" to HomeSection("sport_xc_live", "Xôi Chè · Bóng đá BLV Việt", SourceId.SPORT_TV, "xc|all", xcDeferred.await()),
-            "xl" to HomeSection("sport_xl_live", "Xôi Lạc · Bóng đá BLV Việt", SourceId.SPORT_TV, "xl|football", xlDeferred.await())
+            "gv" to HomeSection("sport_gv_live", "Gà Vàng · Bóng đá BLV Việt", SourceId.SPORT_TV, "gv|football", gvList),
+            "sb" to HomeSection("sport_sb_live", "Sút Bóng · Bóng đá BLV Việt", SourceId.SPORT_TV, "sb|football", sbList),
+            "cl" to HomeSection("sport_cl_live", "Cola TV · Bóng đá BLV Việt", SourceId.SPORT_TV, "cl|football", clList),
+            "xc" to HomeSection("sport_xc_live", "Xôi Chè · Bóng đá BLV Việt", SourceId.SPORT_TV, "xc|all", xcList),
+            "xl" to HomeSection("sport_xl_live", "Xôi Lạc · Bóng đá BLV Việt", SourceId.SPORT_TV, "xl|football", xlList)
         )
         val orderedBlvSections = MovieSpeedRegistry.sortSportShortKeys(listOf("gv", "sb", "cl", "xc", "xl"))
             .mapNotNull { blvSectionsByKey[it] }
 
-        (orderedBlvSections + HomeSection(
+        val topMergedSection = if (mergedAcross5.isNotEmpty()) {
+            listOf(
+                HomeSection(
+                    id = "sport_merged_all",
+                    title = "Trực tiếp Thể thao · Gộp 5 Đài BLV (Đổi đài 1 chạm)",
+                    source = SourceId.SPORT_TV,
+                    catalogId = "all|merged",
+                    movies = mergedAcross5.take(24)
+                )
+            )
+        } else emptyList()
+
+        (topMergedSection + orderedBlvSections + HomeSection(
             "sport_fast_global",
             "Thể thao Quốc tế 24/7 · FAST Miễn phí",
             SourceId.SPORT_TV,
@@ -245,6 +279,54 @@ class SportTvProvider(
                 page = 1,
                 hasMore = false
             )
+        }
+
+        if (catalogId == "all|merged" || catalogId == "all|live") {
+            if (page > 1) return PagedMovies(emptyList(), page, false)
+            val liveOnly = catalogId == "all|live"
+            val filter = if (liveOnly) "live" else "football"
+            val mergedItems = coroutineScope {
+                val gvD = async {
+                    if (gaVangUrlProvider().isNotBlank()) {
+                        runCatching { gaVangClient.fetchMatches(filter) }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                val sbD = async {
+                    if (sutBongUrlProvider().isNotBlank()) {
+                        runCatching { sutBongClient.fetchMatches(filter) }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                val xcD = async {
+                    if (xoiCheUrlProvider().isNotBlank()) {
+                        runCatching { xoiCheClient.fetchMatches(if (liveOnly) "live" else "all") }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                val clD = async {
+                    if (colaTvUrlProvider().isNotBlank()) {
+                        runCatching { colaTvClient.fetchMatches(filter) }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                val xlD = async {
+                    if (xoiLacUrlProvider().isNotBlank()) {
+                        runCatching { xoiLacClient.fetchMatches(filter) }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                SportMatchMerger.mergeAcrossBroadcasters(
+                    listOf(
+                        "gv" to gvD.await(),
+                        "sb" to sbD.await(),
+                        "xc" to xcD.await(),
+                        "cl" to clD.await(),
+                        "xl" to xlD.await()
+                    )
+                )
+            }
+            val finalItems = if (liveOnly) {
+                mergedItems.filter { SportMatchMerger.isItemLive(it) }.ifEmpty { mergedItems }
+            } else {
+                mergedItems
+            }
+            return PagedMovies(items = finalItems, page = 1, hasMore = false)
         }
 
         if (catalogId.startsWith("gv|")) {
@@ -361,12 +443,30 @@ class SportTvProvider(
             async { runCatching { FreeGlobalSportsCatalog.searchHighlights(query) }.getOrDefault(emptyList()) }
         )
 
-        (listOf(fastResults) + (gvTask + sbTask + xcTask + clTask + xlTask + highlightTask + hfTasks + nuvioTasks).awaitAll())
+        val gvItems = gvTask.awaitAll().flatten()
+        val sbItems = sbTask.awaitAll().flatten()
+        val xcItems = xcTask.awaitAll().flatten()
+        val clItems = clTask.awaitAll().flatten()
+        val xlItems = xlTask.awaitAll().flatten()
+        val mergedBlvMatches = SportMatchMerger.mergeAcrossBroadcasters(
+            listOf(
+                "gv" to gvItems,
+                "sb" to sbItems,
+                "xc" to xcItems,
+                "cl" to clItems,
+                "xl" to xlItems
+            )
+        )
+
+        (listOf(fastResults, mergedBlvMatches) + (highlightTask + hfTasks + nuvioTasks).awaitAll())
             .flatten()
             .distinctBy { it.id }
     }
 
     override suspend fun getMovieDetail(id: String, mediaType: MediaType): MovieDetail {
+        if (SportMatchMerger.isMergedMatchId(id)) {
+            return SportMatchMerger.buildMergedMovieDetail(id)
+        }
         if (FreeGlobalSportsCatalog.isFastItemId(id)) {
             FreeGlobalSportsCatalog.getFastChannelDetail(id)?.let { return it }
         }

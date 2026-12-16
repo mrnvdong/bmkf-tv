@@ -21,6 +21,7 @@ import com.bmkf.tv.data.model.DEFAULT_XOICHE_URL
 import com.bmkf.tv.data.model.DEFAULT_XOILAC_URL
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.data.model.SportReminderEntry
 import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +63,19 @@ class LocalStorage(context: Context) {
     private val _recentChannelIds = MutableStateFlow(loadRecentChannelIds())
     val recentChannelIds: StateFlow<List<String>> = _recentChannelIds.asStateFlow()
 
+    private val _sportReminders = MutableStateFlow(loadSportReminders())
+    val sportReminders: StateFlow<List<SportReminderEntry>> = _sportReminders.asStateFlow()
+
+    @Volatile
+    var onLocalWatchDataMutated: ((WatchMutationKind, List<String>) -> Unit)? = null
+
+    enum class WatchMutationKind {
+        HISTORY_UPSERT,
+        HISTORY_REMOVE,
+        MOVIE_FAVORITES_REPLACE,
+        TV_FAVORITES_REPLACE
+    }
+
     fun isFavorite(movie: MovieItem): Boolean {
         return _favorites.value.any { it.uniqueKey == movie.uniqueKey }
     }
@@ -84,6 +98,7 @@ class LocalStorage(context: Context) {
         ioScope.launch {
             prefs.edit().putString(KEY_FAVORITES, HttpClient.json.encodeToString(snapshot)).apply()
         }
+        onLocalWatchDataMutated?.invoke(WatchMutationKind.MOVIE_FAVORITES_REPLACE, emptyList())
         return added
     }
 
@@ -106,6 +121,7 @@ class LocalStorage(context: Context) {
         ioScope.launch {
             prefs.edit().putString(KEY_FAV_CHANNELS, HttpClient.json.encodeToString(snapshot)).apply()
         }
+        onLocalWatchDataMutated?.invoke(WatchMutationKind.TV_FAVORITES_REPLACE, emptyList())
         return added
     }
 
@@ -164,6 +180,7 @@ class LocalStorage(context: Context) {
         ioScope.launch {
             prefs.edit().putString(KEY_HISTORY, HttpClient.json.encodeToString(trimmed)).apply()
         }
+        onLocalWatchDataMutated?.invoke(WatchMutationKind.HISTORY_UPSERT, emptyList())
     }
 
     fun getWatchProgress(movieKey: String): WatchHistoryEntry? {
@@ -178,6 +195,76 @@ class LocalStorage(context: Context) {
         }
         ioScope.launch {
             prefs.edit().putString(KEY_HISTORY, HttpClient.json.encodeToString(updated)).apply()
+        }
+        onLocalWatchDataMutated?.invoke(WatchMutationKind.HISTORY_REMOVE, listOf(movieKey))
+    }
+
+    fun applyCloudWatchSync(
+        mergedHistory: List<WatchHistoryEntry>,
+        mergedMovieFavorites: List<MovieItem>,
+        mergedTvFavorites: List<String>,
+        syncedAtMs: Long = System.currentTimeMillis()
+    ) {
+        val (histSnap, favSnap, tvSnap, settingsSnap) = synchronized(stateLock) {
+            val h = mergedHistory.take(MAX_HISTORY)
+            val f = mergedMovieFavorites.take(80)
+            val t = mergedTvFavorites.distinct().take(120)
+            _history.value = h
+            _favorites.value = f
+            _favoriteChannelIds.value = t
+            val s = _settings.value.copy(lastWatchSyncEpochMs = syncedAtMs)
+            _settings.value = s
+            Quad(h, f, t, s)
+        }
+        ioScope.launch {
+            prefs.edit()
+                .putString(KEY_HISTORY, HttpClient.json.encodeToString(histSnap))
+                .putString(KEY_FAVORITES, HttpClient.json.encodeToString(favSnap))
+                .putString(KEY_FAV_CHANNELS, HttpClient.json.encodeToString(tvSnap))
+                .putString(KEY_SETTINGS, HttpClient.json.encodeToString(settingsSnap))
+                .apply()
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    fun isSportReminderScheduled(matchKey: String): Boolean =
+        _sportReminders.value.any { it.matchKey == matchKey }
+
+    fun toggleSportReminder(entry: SportReminderEntry): Boolean {
+        val (added, snapshot) = synchronized(stateLock) {
+            val now = System.currentTimeMillis()
+            val current = _sportReminders.value
+                .filter { it.kickoffEpochMs <= 0L || it.kickoffEpochMs > now - 3L * 3600_000L }
+                .toMutableList()
+            val idx = current.indexOfFirst { it.matchKey == entry.matchKey }
+            val wasAdded = if (idx >= 0) {
+                current.removeAt(idx)
+                false
+            } else {
+                current.add(0, entry)
+                true
+            }
+            val next = current.take(24)
+            _sportReminders.value = next
+            wasAdded to next
+        }
+        ioScope.launch {
+            prefs.edit().putString(KEY_SPORT_REMINDERS, HttpClient.json.encodeToString(snapshot)).apply()
+        }
+        return added
+    }
+
+    fun markSportReminderNotified(matchKey: String) {
+        val snapshot = synchronized(stateLock) {
+            val next = _sportReminders.value.map {
+                if (it.matchKey == matchKey) it.copy(notified = true) else it
+            }
+            _sportReminders.value = next
+            next
+        }
+        ioScope.launch {
+            prefs.edit().putString(KEY_SPORT_REMINDERS, HttpClient.json.encodeToString(snapshot)).apply()
         }
     }
 
@@ -239,6 +326,14 @@ class LocalStorage(context: Context) {
         return if (last != null) listOf(last) else emptyList()
     }
 
+    private fun loadSportReminders(): List<SportReminderEntry> {
+        val raw = prefs.getString(KEY_SPORT_REMINDERS, null) ?: return emptyList()
+        val now = System.currentTimeMillis()
+        return runCatching { HttpClient.json.decodeFromString<List<SportReminderEntry>>(raw) }
+            .getOrDefault(emptyList())
+            .filter { it.kickoffEpochMs <= 0L || it.kickoffEpochMs > now - 3L * 3600_000L }
+    }
+
     private fun randomHex(byteCount: Int): String {
         val bytes = ByteArray(byteCount)
         SecureRandom().nextBytes(bytes)
@@ -274,6 +369,7 @@ class LocalStorage(context: Context) {
         private const val KEY_RECENT_CHANNELS = "recent_channels_v1"
         private const val KEY_REMOTE_ROOM = "tv_remote_room_v1"
         private const val KEY_REMOTE_TOKEN = "tv_remote_token_v1"
+        private const val KEY_SPORT_REMINDERS = "sport_reminders_v1"
         private const val MAX_HISTORY = 40
         private const val MAX_RECENT_CHANNELS = 8
         private const val CURRENT_SCHEMA_VERSION = 13
@@ -290,7 +386,9 @@ class LocalStorage(context: Context) {
         internal fun buildSafeResetSettings(current: AppSettings): AppSettings {
             return AppSettings(
                 hideAdultContent = true,
-                parentalPinHash = current.parentalPinHash
+                parentalPinHash = current.parentalPinHash,
+                watchSyncCode = current.watchSyncCode,
+                lastWatchSyncEpochMs = current.lastWatchSyncEpochMs
             )
         }
 
