@@ -38,6 +38,7 @@ class ColaTvClient(
         val scoreText: String,
         val blvNames: List<String>,
         val logoUrl: String,
+        val awayLogoUrl: String = "",
         val streams: List<StreamSource>
     ) {
         val isLive: Boolean get() = matchStatus == 2
@@ -65,7 +66,7 @@ class ColaTvClient(
                 title = displayTitle,
                 originTitle = meta,
                 posterUrl = logoUrl,
-                backdropUrl = logoUrl,
+                backdropUrl = awayLogoUrl.ifBlank { logoUrl },
                 quality = badge,
                 episodeCurrent = kickoff,
                 mediaType = MediaType.TV,
@@ -188,6 +189,7 @@ class ColaTvClient(
             }
             val league = obj["competitionName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val logoUrl = cleanLogoUrl(obj["homeTeamLogo"]?.jsonPrimitive?.contentOrNull.orEmpty())
+            val awayLogoUrl = cleanLogoUrl(obj["awayTeamLogo"]?.jsonPrimitive?.contentOrNull.orEmpty())
 
             val homeScore = (obj["homeScore"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.intOrNull
             val awayScore = (obj["awayScore"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.intOrNull
@@ -208,6 +210,7 @@ class ColaTvClient(
                 scoreText = scoreText,
                 blvNames = blvNames,
                 logoUrl = logoUrl,
+                awayLogoUrl = awayLogoUrl,
                 streams = streams
             )
         }

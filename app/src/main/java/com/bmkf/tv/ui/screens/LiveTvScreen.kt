@@ -2,17 +2,13 @@ package com.bmkf.tv.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,11 +16,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,7 +34,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,15 +57,14 @@ import com.bmkf.tv.ui.components.AppleTvHeroBackdrop
 import com.bmkf.tv.ui.components.ChannelLogoBadge
 import com.bmkf.tv.ui.components.EmptyState
 import com.bmkf.tv.ui.components.ErrorRetryState
+import com.bmkf.tv.ui.components.HorizontalPillRowFade
 import com.bmkf.tv.ui.components.LoadingState
-import com.bmkf.tv.ui.components.onLeftOpenMenu
+import com.bmkf.tv.ui.components.TvFilterChip
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
+import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.theme.CinemaBackground
-import com.bmkf.tv.ui.theme.CinemaGlassActive
-import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val LIVE_TV_COLUMNS = 4
@@ -78,12 +73,13 @@ private const val LIVE_TV_COLUMNS = 4
 @Composable
 fun LiveTvScreen(
     app: BmkfTvApp,
+    gridState: LazyGridState,
+    selectedGroupIndex: Int,
+    onSelectGroupIndex: (Int) -> Unit,
     contentFocusRequester: FocusRequester,
-    onRequestOpenMenu: () -> Unit,
     onPlayChannel: (LiveChannel) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val gridState = rememberLazyGridState()
     val allChannels by app.liveTvRepository.allChannels.collectAsState()
     val epgMap by app.liveTvRepository.epgByChannel.collectAsState()
     val isLoading by app.liveTvRepository.isLoading.collectAsState()
@@ -95,9 +91,7 @@ fun LiveTvScreen(
     val groups = remember(allChannels, settings.showAllVmttvChannels, settings.hideAdultContent, favoriteIds) {
         app.liveTvRepository.groupedChannels(settings.showAllVmttvChannels, favoriteIds)
     }
-    var selectedGroupIndex by remember { mutableIntStateOf(0) }
     var focusedChannel by remember { mutableStateOf<LiveChannel?>(null) }
-    var initialFocused by remember { mutableStateOf(false) }
 
     val safeGroupIndex = selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
     val activeGroup = groups.getOrNull(safeGroupIndex)
@@ -108,20 +102,12 @@ fun LiveTvScreen(
     }
     val isScrolled by remember(gridState) {
         derivedStateOf {
-            gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 28
+            gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 36
         }
     }
 
     LaunchedEffect(Unit) {
         app.liveTvRepository.loadInitialIfNeeded()
-    }
-
-    LaunchedEffect(groups.isNotEmpty()) {
-        if (groups.isNotEmpty() && !initialFocused) {
-            initialFocused = true
-            delay(50L)
-            runCatching { contentFocusRequester.requestFocus() }
-        }
     }
 
     if (isLoading && allChannels.isEmpty()) {
@@ -136,198 +122,184 @@ fun LiveTvScreen(
         return
     }
 
-    val bringIntoViewSpec = rememberGentleBringIntoViewSpec(topMargin = 34.dp, bottomMargin = 28.dp)
+    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 36.dp)
+    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 54.dp, bottomMargin = 24.dp)
 
     Box(modifier = Modifier.fillMaxSize().background(CinemaBackground)) {
         AppleTvHeroBackdrop(
             imageUrl = null,
-            fallbackTint = Color(0xFF1D1322),
-            dimmed = isScrolled,
-            modifier = Modifier.fillMaxSize()
+            fallbackTint = Color(0xFF192238),
+            dimmed = isScrolled
         )
 
-        if (!isScrolled && heroChannel != null) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 48.dp, end = 56.dp)
-            ) {
-                ChannelLogoBadge(
-                    channel = heroChannel,
-                    transparentContainer = true,
-                    modifier = Modifier.size(width = 120.dp, height = 66.dp)
-                )
-            }
-        }
-
-        CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
+        CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(LIVE_TV_COLUMNS),
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 28.dp, bottom = 38.dp),
+                contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = 58.dp, bottom = 34.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(15.dp)
             ) {
+                // 1. Cohesive Editorial Broadcast Hero (Channel emblem neatly anchored right inside Hero!)
                 item(span = { GridItemSpan(LIVE_TV_COLUMNS) }, key = "livetv_hero") {
                     val ch = heroChannel
                     val now = heroNowNext?.now
                     val next = heroNowNext?.next
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .defaultMinSize(minHeight = 152.dp),
-                        verticalArrangement = Arrangement.Bottom
+                            .height(154.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
                     ) {
-                        Text(
-                            text = ch?.name ?: "Truyền hình Trực tiếp",
-                            color = Color.White,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth(0.62f)
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.Bottom
                         ) {
-                            AppleTvFormatBadge(text = "LIVE", isLive = true)
-                            if (ch != null) {
-                                AppleTvFormatBadge(text = ch.qualityBadge)
+                            Text(
+                                text = ch?.name ?: "Truyền hình Trực tiếp",
+                                color = Color.White,
+                                fontSize = 27.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.5).sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(5.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                AppleTvFormatBadge(text = "LIVE", isLive = true)
+                                if (ch != null) {
+                                    AppleTvFormatBadge(text = ch.qualityBadge)
+                                    Text(
+                                        text = listOfNotNull(
+                                            "Kênh ${ch.number.toString().padStart(2, '0')}",
+                                            ch.curatedGroup,
+                                            "${ch.effectiveMirrors.size} nguồn",
+                                            now?.formatTimeRange()
+                                        ).joinToString("  ·  "),
+                                        color = CinemaTextPrimary.copy(alpha = 0.88f),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            if (now != null) {
+                                val nextNote = next?.let { "  ·  Tiếp theo ${it.formatStartTime()}: ${it.title}" }.orEmpty()
                                 Text(
-                                    text = listOfNotNull(
-                                        "Kênh ${ch.number.toString().padStart(2, '0')}",
-                                        ch.curatedGroup,
-                                        now?.formatTimeRange()
-                                    ).joinToString("  ·  "),
-                                    color = CinemaTextPrimary.copy(alpha = 0.88f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    text = "${now.title}$nextNote",
+                                    color = CinemaTextSecondary,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(5.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.45f)
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.White.copy(alpha = 0.22f))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(now.progressFraction().coerceIn(0.05f, 1f))
+                                            .fillMaxHeight()
+                                            .background(Color.White)
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "Đầy đủ VTV · HTV · SCTV · VTVcab · Quốc Tế (48) · Châu Á (40)  ·  Tự chuyển luồng khi nghẽn",
+                                    color = CinemaTextSecondary,
+                                    fontSize = 12.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-                        Spacer(Modifier.height(5.dp))
-                        if (now != null) {
-                            val nextNote = next?.let { "  ·  Tiếp theo ${it.formatStartTime()}: ${it.title}" }.orEmpty()
-                            Text(
-                                text = "${now.title}$nextNote",
-                                color = CinemaTextSecondary.copy(alpha = 0.88f),
-                                fontSize = 13.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth(0.64f)
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.36f)
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color.White.copy(alpha = 0.22f))
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(now.progressFraction().coerceIn(0.05f, 1f))
-                                        .fillMaxHeight()
-                                        .background(Color.White)
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = "Phát sóng trực tiếp 24/7  ·  Đầy đủ VTV · HTV · SCTV · VTVcab · Quốc Tế · Châu Á",
-                                color = CinemaTextSecondary.copy(alpha = 0.84f),
-                                fontSize = 13.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (ch != null) {
-                                AppleGlassButton(
-                                    text = "Xem trực tiếp",
-                                    icon = Icons.Rounded.PlayArrow,
-                                    emphasized = true,
-                                    modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                                    onClick = { onPlayChannel(ch) }
-                                )
-                            }
-                            AppleGlassButton(
-                                text = "Làm mới",
-                                icon = Icons.Rounded.Refresh,
-                                modifier = if (ch == null) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
-                                onClick = {
-                                    scope.launch {
-                                        app.liveTvRepository.refreshPlaylist(force = true)
-                                        app.liveTvRepository.refreshEpg(force = true)
-                                    }
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (ch != null) {
+                                    AppleGlassButton(
+                                        text = "Xem trực tiếp",
+                                        icon = Icons.Rounded.PlayArrow,
+                                        emphasized = true,
+                                        onClick = { onPlayChannel(ch) }
+                                    )
                                 }
+                                AppleGlassButton(
+                                    text = "Làm mới",
+                                    icon = Icons.Rounded.Refresh,
+                                    onClick = {
+                                        scope.launch {
+                                            app.liveTvRepository.refreshPlaylist(force = true)
+                                            app.liveTvRepository.refreshEpg(force = true)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        if (ch != null) {
+                            ChannelLogoBadge(
+                                channel = ch,
+                                transparentContainer = false,
+                                modifier = Modifier
+                                    .padding(start = 20.dp, bottom = 6.dp)
+                                    .size(width = 124.dp, height = 62.dp)
                             )
                         }
                     }
                 }
 
+                // 2. Unmistakable 3-State Group Capsules
                 item(span = { GridItemSpan(LIVE_TV_COLUMNS) }, key = "livetv_groups") {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(vertical = 2.dp)
-                    ) {
-                        itemsIndexed(groups) { idx, group ->
-                            val interaction = remember { MutableInteractionSource() }
-                            val focused by interaction.collectIsFocusedAsState()
-                            val selected = idx == safeGroupIndex
-                            LaunchedEffect(focused) {
-                                if (focused && (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0)) {
-                                    scope.launch { gridState.animateScrollToItem(0) }
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .let { if (idx == 0) it.focusRequester(contentFocusRequester).onLeftOpenMenu(onRequestOpenMenu) else it }
-                                    .clip(RoundedCornerShape(50))
-                                    .background(
-                                        when {
-                                            focused -> Color.White
-                                            selected -> CinemaGlassActive
-                                            else -> CinemaGlassPill
+                    val groupRowState = rememberLazyListState()
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
+                        HorizontalPillRowFade(canFadeRight = groupRowState.canScrollForward) {
+                            LazyRow(
+                                state = groupRowState,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(top = 2.dp, bottom = 2.dp, end = 28.dp)
+                            ) {
+                                itemsIndexed(groups, key = { _, g -> "grp_${g.id}" }) { idx, group ->
+                                    TvFilterChip(
+                                        label = "${group.title} (${group.channels.size})",
+                                        selected = idx == safeGroupIndex,
+                                        modifier = if (idx == safeGroupIndex) Modifier.focusRequester(contentFocusRequester) else Modifier,
+                                        onClick = {
+                                            focusedChannel = null
+                                            onSelectGroupIndex(idx)
                                         }
                                     )
-                                    .clickable(interactionSource = interaction, indication = null) {
-                                        selectedGroupIndex = idx
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 7.dp)
-                            ) {
-                                Text(
-                                    text = "${group.title} (${group.channels.size})",
-                                    color = when {
-                                        focused -> CinemaBackground
-                                        selected -> Color.White
-                                        else -> CinemaTextSecondary
-                                    },
-                                    fontSize = 13.sp,
-                                    fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium
-                                )
+                                }
                             }
                         }
                     }
                 }
 
+                // 3. 4-Column Apple TV Broadcast Channel Grid
                 if (channels.isEmpty()) {
                     item(span = { GridItemSpan(LIVE_TV_COLUMNS) }, key = "livetv_empty") {
                         EmptyState(
                             title = "Chưa có kênh trong nhóm này",
-                            subtitle = "Nhấn MENU khi đang xem kênh để lưu vào Yêu thích, hoặc chọn nhóm khác",
+                            subtitle = "Nhấn MENU khi đang xem kênh để lưu vào Yêu thích, hoặc chọn nhóm khác.",
                             fillMaxSize = false,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp)
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp)
                         )
                     }
                 } else {
-                    itemsIndexed(channels, key = { idx, ch -> "${activeGroup?.id}_${idx}_${ch.id}" }) { index, channel ->
+                    itemsIndexed(
+                        items = channels,
+                        key = { idx, ch -> "${activeGroup?.id}_${idx}_${ch.id}" },
+                        contentType = { _, _ -> "tv_channel_16_9" }
+                    ) { _, channel ->
                         val nowProg = remember(channel.tvgId, epgMap) {
                             app.liveTvRepository.nowNextFor(channel).now
                         }
@@ -336,9 +308,6 @@ fun LiveTvScreen(
                             nowProgram = nowProg,
                             isFavorite = channel.id in favSet,
                             cardWidth = null,
-                            modifier = if (index % LIVE_TV_COLUMNS == 0) {
-                                Modifier.onLeftOpenMenu(onRequestOpenMenu)
-                            } else Modifier,
                             onFocused = { focusedChannel = channel },
                             onClick = { onPlayChannel(channel) }
                         )

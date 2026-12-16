@@ -36,6 +36,7 @@ class XoiCheClient(
         val scoreText: String,
         val blvNames: List<String>,
         val logoUrl: String,
+        val awayLogoUrl: String = "",
         val streams: List<StreamSource>
     ) {
         fun toMovieItem(): MovieItem {
@@ -61,7 +62,7 @@ class XoiCheClient(
                 title = displayTitle,
                 originTitle = meta,
                 posterUrl = logoUrl,
-                backdropUrl = logoUrl,
+                backdropUrl = awayLogoUrl.ifBlank { logoUrl },
                 quality = badge,
                 episodeCurrent = timeOrMinute,
                 mediaType = MediaType.TV,
@@ -226,6 +227,9 @@ class XoiCheClient(
                 ?: homeObj?.get("logo")?.jsonPrimitive?.contentOrNull
                 ?: tournamentObj?.get("icon")?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
                 ?: ""
+            val awayLogoUrl = obj["away_team_logo"]?.jsonPrimitive?.contentOrNull
+                ?: awayObj?.get("logo")?.jsonPrimitive?.contentOrNull
+                ?: ""
 
             val blvNames = mutableListOf<String>()
             val hlsList = mutableListOf<StreamSource>()
@@ -274,6 +278,7 @@ class XoiCheClient(
                 scoreText = scoreText,
                 blvNames = blvNames.distinct(),
                 logoUrl = logoUrl,
+                awayLogoUrl = awayLogoUrl,
                 streams = (hlsList + flvList).distinctBy { it.url }
             )
         }

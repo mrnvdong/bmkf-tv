@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,20 +19,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -50,369 +51,434 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.Coil
+import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.BuildConfig
+import com.bmkf.tv.data.model.AppSettings
 import com.bmkf.tv.data.model.SourceId
-import com.bmkf.tv.data.model.VideoScaleMode
 import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.network.SourceDirectorySync
-import com.bmkf.tv.data.storage.LocalStorage
-import kotlinx.coroutines.launch
+import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
-import com.bmkf.tv.ui.components.TvFilterChip
-import com.bmkf.tv.ui.components.onLeftOpenMenu
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
+import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
+import com.bmkf.tv.ui.theme.CinemaGlassActive
+import com.bmkf.tv.ui.theme.CinemaGlassPill
+import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaSurface
+import com.bmkf.tv.ui.theme.CinemaSurfaceFocused
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
+import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val SETTINGS_COLUMNS = 2
+private val BentoCardShape = RoundedCornerShape(14.dp)
+private val BentoValuePillShape = RoundedCornerShape(50)
+
+private val SUBTITLE_SCALES = listOf(
+    0.85f to "Nhỏ",
+    1.0f to "Chuẩn",
+    1.25f to "Lớn",
+    1.5f to "Rất lớn"
+)
 
 @OptIn(ExperimentalFoundationApi::class, coil.annotation.ExperimentalCoilApi::class)
 @Composable
 fun SettingsScreen(
-    storage: LocalStorage,
+    app: BmkfTvApp,
+    gridState: LazyGridState,
     contentFocusRequester: FocusRequester,
-    onRequestOpenMenu: () -> Unit,
     onInvalidateCaches: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val storage = app.storage
     val settings by storage.settings.collectAsState()
     val speedSnap by MovieSpeedRegistry.snapshot.collectAsState()
 
-    var kkUrl by remember(settings.kkPhimBaseUrl) { mutableStateOf(settings.kkPhimBaseUrl) }
-    var vsUrl by remember(settings.vsMovBaseUrl) { mutableStateOf(settings.vsMovBaseUrl) }
-    var cbApiUrl by remember(settings.coBeApiBaseUrl) { mutableStateOf(settings.coBeApiBaseUrl) }
-    var cbWebUrl by remember(settings.coBeWebBaseUrl) { mutableStateOf(settings.coBeWebBaseUrl) }
-    var k20Url by remember(settings.k20ManifestUrl) { mutableStateOf(settings.k20ManifestUrl) }
-    var showBoxUrl by remember(settings.showBoxManifestUrl) { mutableStateOf(settings.showBoxManifestUrl) }
-    var khoPhimApiUrl by remember(settings.khoPhimApiBaseUrl) { mutableStateOf(settings.khoPhimApiBaseUrl) }
-    var khoPhimApiKey by remember(settings.khoPhimApiKey) { mutableStateOf(settings.khoPhimApiKey) }
-    var khoPhimWebUrl by remember(settings.khoPhimWebBaseUrl) { mutableStateOf(settings.khoPhimWebBaseUrl) }
-    var sportTvUrl by remember(settings.sportTvUrl) { mutableStateOf(settings.sportTvUrl) }
-    var highFlyUrl by remember(settings.highFlySportUrl) { mutableStateOf(settings.highFlySportUrl) }
-    var xoiLacUrl by remember(settings.xoiLacUrl) { mutableStateOf(settings.xoiLacUrl) }
-    var gaVangUrl by remember(settings.gaVangUrl) { mutableStateOf(settings.gaVangUrl) }
-    var xoiCheUrl by remember(settings.xoiCheUrl) { mutableStateOf(settings.xoiCheUrl) }
-    var colaTvUrl by remember(settings.colaTvUrl) { mutableStateOf(settings.colaTvUrl) }
-    var sutBongUrl by remember(settings.sutBongUrl) { mutableStateOf(settings.sutBongUrl) }
-    var vmttvUrl by remember(settings.vmttvUrl) { mutableStateOf(settings.vmttvUrl) }
-    var showAdvancedUrls by remember { mutableStateOf(false) }
-    var savedBanner by remember { mutableStateOf<String?>(null) }
+    var isSyncing by remember { mutableStateOf(false) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
 
-    val gentleSpec = rememberGentleBringIntoViewSpec(topMargin = 20.dp, bottomMargin = 32.dp)
+    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 56.dp, bottomMargin = 32.dp)
 
-    CompositionLocalProvider(LocalBringIntoViewSpec provides gentleSpec) {
-        LazyColumn(
+    val subtitleLabel = remember(settings.subtitleTextScale) {
+        SUBTITLE_SCALES.minByOrNull { kotlin.math.abs(it.first - settings.subtitleTextScale) }?.second ?: "Chuẩn"
+    }
+
+    val lastSyncText = remember(settings.lastSourceSyncEpochMs) {
+        if (settings.lastSourceSyncEpochMs > 0L) {
+            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(settings.lastSourceSyncEpochMs))
+        } else null
+    }
+
+    CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(SETTINGS_COLUMNS),
+            state = gridState,
+            contentPadding = PaddingValues(top = 64.dp, start = 36.dp, end = 36.dp, bottom = 36.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .background(CinemaBackground)
-                .padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            contentPadding = PaddingValues(top = 22.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
-                Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+            // 1. Studio Header + Quick Actions + Live Note 8 Bandwidth Telemetry Strip
+            item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "settings_header") {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Cài đặt BMKF TV",
+                                text = "Cài đặt  ·  BMKF TV v${BuildConfig.VERSION_NAME}",
                                 color = Color.White,
                                 fontSize = 24.sp,
-                                fontWeight = FontWeight.ExtraBold
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.4).sp
                             )
                             Text(
-                                text = "Trình phát phim, phụ đề, bảo vệ màu sắc và nguồn tích hợp",
+                                text = buildString {
+                                    append("Đo băng thông tự động 24/7  ·  Đồng bộ tên miền thông minh")
+                                    if (lastSyncText != null) append("  ·  Cập nhật lúc $lastSyncText")
+                                },
                                 color = CinemaTextMuted,
-                                fontSize = 12.sp
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        TvActionButton(
-                            label = "Xóa cache ảnh",
-                            icon = Icons.Rounded.CleaningServices,
-                            primary = false,
-                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                            onClick = {
-                                val loader = Coil.imageLoader(context)
-                                loader.memoryCache?.clear()
-                                loader.diskCache?.clear()
-                                savedBanner = "Đã giải phóng bộ nhớ đệm ảnh."
-                            }
-                        )
-                    }
-                    savedBanner?.let { msg ->
-                        Spacer(Modifier.height(6.dp))
-                        Text(msg, color = CinemaGold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-            item {
-                Column(
-                    modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    SectionHeading("Trình phát, Gia đình & Phụ đề")
-                    Spacer(Modifier.height(2.dp))
-                    SettingsToggleRow(
-                        title = "Chế độ Gia đình · Ẩn phim & kênh 18+",
-                        subtitle = "Chặn tự động 4 tầng phim nhạy cảm, mã JAV và kênh người lớn trên mọi nguồn",
-                        checked = settings.hideAdultContent,
-                        modifier = Modifier
-                            .focusRequester(contentFocusRequester)
-                            .onLeftOpenMenu(onRequestOpenMenu),
-                        onToggle = {
-                            storage.updateSettings { it.copy(hideAdultContent = !it.hideAdultContent) }
-                            onInvalidateCaches()
-                        }
-                    )
-                    SettingsToggleRow(
-                        title = "Tự động chuyển tập tiếp theo",
-                        subtitle = "Hiển thị thẻ đếm ngược 5 giây và tự phát tập kế tiếp khi hết phim",
-                        checked = settings.autoPlayNext,
-                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                        onToggle = { storage.updateSettings { it.copy(autoPlayNext = !it.autoPlayNext) } }
-                    )
-                    SettingsToggleRow(
-                        title = "Bật phụ đề Tiếng Việt mặc định",
-                        subtitle = "Tự tải phụ đề (.vtt/.srt) từ VSMOV, NguonC & ShowBox",
-                        checked = settings.subtitleEnabled,
-                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                        onToggle = { storage.updateSettings { it.copy(subtitleEnabled = !it.subtitleEnabled) } }
-                    )
-                    SettingsToggleRow(
-                        title = "Chống tím màu (Tự tránh Dolby Vision)",
-                        subtitle = "Bỏ qua luồng Dolby Vision Profile 5 trên TV không hỗ trợ DV",
-                        checked = settings.safeColorMode,
-                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                        onToggle = { storage.updateSettings { it.copy(safeColorMode = !it.safeColorMode) } }
-                    )
-                    SettingsToggleRow(
-                        title = "Tự chuyển server khi giật / đứng hình",
-                        subtitle = "Đo tốc độ song song và tự chuyển server mượt hơn nếu mạng nghẽn",
-                        checked = settings.autoSwitchOnLag,
-                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                        onToggle = { storage.updateSettings { it.copy(autoSwitchOnLag = !it.autoSwitchOnLag) } }
-                    )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 6.dp)
-                    ) {
-                        Text("Cỡ chữ phụ đề:", color = CinemaTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        listOf(0.85f to "Nhỏ", 1.0f to "Chuẩn", 1.25f to "Lớn", 1.5f to "Rất lớn").forEachIndexed { idx, (scale, label) ->
-                            TvFilterChip(
-                                label = label,
-                                selected = settings.subtitleTextScale == scale,
-                                modifier = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
-                                onClick = { storage.updateSettings { it.copy(subtitleTextScale = scale) } }
-                            )
-                        }
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 4.dp)
-                    ) {
-                        Text("Tỉ lệ khung hình:", color = CinemaTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        VideoScaleMode.entries.forEachIndexed { idx, mode ->
-                            TvFilterChip(
-                                label = mode.label,
-                                selected = settings.defaultScaleMode == mode,
-                                modifier = if (idx == 0) Modifier.onLeftOpenMenu(onRequestOpenMenu) else Modifier,
-                                onClick = { storage.updateSettings { it.copy(defaultScaleMode = mode) } }
-                            )
-                        }
-                    }
-                }
-            }
-
-            item {
-                Column(
-                    modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    SectionHeading("Nguồn phim & Thể thao (${settings.enabledSources.size}/${SourceId.entries.size} đang bật)")
-                    Spacer(Modifier.height(2.dp))
-                    SourceId.entries.forEach { source ->
-                        val enabled = source in settings.enabledSources
-                        val mbps = remember(speedSnap, source) { MovieSpeedRegistry.measuredMbpsLabel(source) }
-                        SettingsToggleRow(
-                            title = if (mbps != null) "${source.displayName}  ·  $mbps" else source.displayName,
-                            subtitle = source.description,
-                            badge = { SourceBadge(source = source, compact = true) },
-                            checked = enabled,
-                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                            onToggle = {
-                                storage.updateSettings { current ->
-                                    val next = current.enabledSources.toMutableSet()
-                                    if (source in next && next.size > 1) next.remove(source) else next.add(source)
-                                    current.copy(enabledSources = next)
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-
-            item {
-                Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                    var isSyncingDomains by remember { mutableStateOf(false) }
-                    SettingsToggleRow(
-                        title = "Tự động cập nhật tên miền nguồn",
-                        subtitle = "Tự đồng bộ tên miền mới từ CarHub Worker khi nhà đài Phim/Bóng đá đổi domain",
-                        checked = settings.autoSyncSourceDomains,
-                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                        onToggle = {
-                            storage.updateSettings { it.copy(autoSyncSourceDomains = !it.autoSyncSourceDomains) }
-                        }
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TvActionButton(
-                            label = if (isSyncingDomains) "Đang đồng bộ…" else "Đồng bộ tên miền ngay",
-                            icon = Icons.Rounded.Sync,
-                            primary = false,
-                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                            onClick = {
-                                if (isSyncingDomains) return@TvActionButton
-                                isSyncingDomains = true
-                                scope.launch {
-                                    val res = runCatching {
-                                        SourceDirectorySync.syncNow(storage, ignoreToggle = true)
-                                    }.getOrNull()
-                                    isSyncingDomains = false
-                                    savedBanner = if (res != null) {
-                                        if (res.changedFields.isNotEmpty()) {
-                                            "Đã cập nhật ${res.changedFields.size} tên miền mới (${res.healthyCount}/${res.totalCount} nguồn XANH)."
-                                        } else {
-                                            "Mọi nguồn đã là tên miền mới nhất (${res.healthyCount}/${res.totalCount} XANH)."
+                        Spacer(Modifier.width(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvActionButton(
+                                label = if (isSyncing) "Đang đồng bộ…" else "Đồng bộ nguồn",
+                                icon = Icons.Rounded.Sync,
+                                primary = true,
+                                onClick = {
+                                    if (isSyncing) return@TvActionButton
+                                    scope.launch {
+                                        isSyncing = true
+                                        val res = runCatching {
+                                            SourceDirectorySync.syncNow(storage, ignoreToggle = true)
+                                        }.getOrNull()
+                                        val latest = storage.settings.value
+                                        runCatching {
+                                            AdultContentFilter.syncRemoteAdultSlugs(
+                                                latest.kkPhimBaseUrl,
+                                                latest.k20ManifestUrl
+                                            )
                                         }
-                                    } else {
-                                        "Không thể kết nối máy chủ đồng bộ tên miền."
+                                        app.repository.resetSourceHealth()
+                                        onInvalidateCaches()
+                                        isSyncing = false
+                                        statusBanner = if (res != null) {
+                                            "Đã đồng bộ ${res.healthyCount}/${res.totalCount} nguồn hoạt động tốt & làm mới danh sách kênh."
+                                        } else {
+                                            "Đã kiểm tra và làm mới bộ đệm nguồn phát."
+                                        }
                                     }
                                 }
-                            }
-                        )
-                        TvActionButton(
-                            label = if (showAdvancedUrls) "Ẩn cấu hình URL nâng cao" else "Cấu hình URL API nâng cao",
-                            icon = if (showAdvancedUrls) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            primary = false,
-                            modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
-                            onClick = { showAdvancedUrls = !showAdvancedUrls }
-                        )
-                        TvActionButton(
-                            label = "Khôi phục mặc định",
-                            icon = Icons.Rounded.RestartAlt,
-                            primary = false,
-                            onClick = {
-                                storage.resetSettings()
-                                savedBanner = "Đã khôi phục cấu hình mặc định."
-                            }
+                            )
+                            TvActionButton(
+                                label = "Dọn bộ đệm",
+                                icon = Icons.Rounded.CleaningServices,
+                                primary = false,
+                                onClick = {
+                                    scope.launch {
+                                        val loader = Coil.imageLoader(context)
+                                        loader.memoryCache?.clear()
+                                        withContext(Dispatchers.IO) {
+                                            runCatching { loader.diskCache?.clear() }
+                                        }
+                                        onInvalidateCaches()
+                                        statusBanner = "Đã giải phóng bộ nhớ đệm ảnh & danh mục trên TV."
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    statusBanner?.let { msg ->
+                        Text(
+                            text = msg,
+                            color = CinemaLiveGreen,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
 
-                    if (showAdvancedUrls) {
-                        Spacer(Modifier.height(14.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            EndpointTextField("KKPhim Base URL", kkUrl) { kkUrl = it }
-                            EndpointTextField("VSMOV API URL", vsUrl) { vsUrl = it }
-                            EndpointTextField("CoBePhim API URL", cbApiUrl) { cbApiUrl = it }
-                            EndpointTextField("CoBePhim Web URL", cbWebUrl) { cbWebUrl = it }
-                            EndpointTextField("NguonC API URL (hoặc Custom Stremio manifest.json)", k20Url) { k20Url = it }
-                            EndpointTextField("ShowBox Stremio Manifest URL", showBoxUrl) { showBoxUrl = it }
-                            EndpointTextField("KhoPhim Publisher API URL", khoPhimApiUrl) { khoPhimApiUrl = it }
-                            EndpointTextField("KhoPhim API Key (để trống dùng bản Web)", khoPhimApiKey) { khoPhimApiKey = it }
-                            EndpointTextField("KhoPhim Web URL", khoPhimWebUrl) { khoPhimWebUrl = it }
-                            EndpointTextField("Sport TV URL (Nuvio collections.json)", sportTvUrl) { sportTvUrl = it }
-                            EndpointTextField("Sport TV URL (HighFly manifest.json)", highFlyUrl) { highFlyUrl = it }
-                            EndpointTextField("Sport TV URL (Xôi Lạc TV)", xoiLacUrl) { xoiLacUrl = it }
-                            EndpointTextField("Sport TV URL (Gà Vàng TV)", gaVangUrl) { gaVangUrl = it }
-                            EndpointTextField("Sport TV URL (Xôi Chè TV)", xoiCheUrl) { xoiCheUrl = it }
-                            EndpointTextField("Sport TV URL (Cola TV)", colaTvUrl) { colaTvUrl = it }
-                            EndpointTextField("Sport TV URL (Sút Bóng TV)", sutBongUrl) { sutBongUrl = it }
-                            EndpointTextField("Live TV Playlist M3U (tinyurl.com/vmt47)", vmttvUrl) { vmttvUrl = it }
-                        }
-                        Spacer(Modifier.height(14.dp))
-                        TvActionButton(
-                            label = "Lưu cấu hình URL",
-                            icon = Icons.Rounded.Save,
-                            primary = true,
-                            onClick = {
-                                storage.updateSettings {
-                                    it.copy(
-                                        kkPhimBaseUrl = kkUrl.trim().ifBlank { it.kkPhimBaseUrl },
-                                        vsMovBaseUrl = vsUrl.trim().ifBlank { it.vsMovBaseUrl },
-                                        coBeApiBaseUrl = cbApiUrl.trim().ifBlank { it.coBeApiBaseUrl },
-                                        coBeWebBaseUrl = cbWebUrl.trim().ifBlank { it.coBeWebBaseUrl },
-                                        k20ManifestUrl = k20Url.trim().ifBlank { it.k20ManifestUrl },
-                                        showBoxManifestUrl = showBoxUrl.trim().ifBlank { it.showBoxManifestUrl },
-                                        khoPhimApiBaseUrl = khoPhimApiUrl.trim().ifBlank { it.khoPhimApiBaseUrl },
-                                        khoPhimApiKey = khoPhimApiKey.trim(),
-                                        khoPhimWebBaseUrl = khoPhimWebUrl.trim().ifBlank { it.khoPhimWebBaseUrl },
-                                        sportTvUrl = sportTvUrl.trim().ifBlank { it.sportTvUrl },
-                                        highFlySportUrl = highFlyUrl.trim().ifBlank { it.highFlySportUrl },
-                                        xoiLacUrl = xoiLacUrl.trim().ifBlank { it.xoiLacUrl },
-                                        gaVangUrl = gaVangUrl.trim().ifBlank { it.gaVangUrl },
-                                        xoiCheUrl = xoiCheUrl.trim().ifBlank { it.xoiCheUrl },
-                                        colaTvUrl = colaTvUrl.trim().ifBlank { it.colaTvUrl },
-                                        sutBongUrl = sutBongUrl.trim().ifBlank { it.sutBongUrl },
-                                        vmttvUrl = vmttvUrl.trim().ifBlank { it.vmttvUrl }
-                                    )
-                                }
-                                onInvalidateCaches()
-                                savedBanner = "Đã lưu cấu hình nguồn phim & truyền hình thành công!"
+                    // Live Note 8 Speed Telemetry Strip (factual measured Mbps only)
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(SourceId.entries, key = { "telemetry_${it.name}" }) { source ->
+                            val enabled = source in settings.enabledSources
+                            val metric = speedSnap.metrics[source]
+                            val mbps = remember(speedSnap, source) { MovieSpeedRegistry.measuredMbpsLabel(source) }
+                            val statusColor = when {
+                                !enabled -> CinemaTextMuted
+                                metric != null && !metric.ok -> CinemaGold
+                                mbps != null -> CinemaLiveGreen
+                                else -> CinemaTextSecondary
                             }
-                        )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(BentoValuePillShape)
+                                    .background(CinemaSurface)
+                                    .border(1.dp, CinemaBorderSubtle, BentoValuePillShape)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                SourceBadge(source = source, compact = true)
+                                Text(
+                                    text = when {
+                                        !enabled -> "Tắt"
+                                        metric != null && !metric.ok -> "Chậm"
+                                        mbps != null -> mbps
+                                        else -> "Sẵn sàng"
+                                    },
+                                    color = statusColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                 }
+            }
+
+            // 2. Section 1: Playback, Family Filter & Visual Quality (8 cards = 4 balanced rows)
+            item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "heading_playback") {
+                BentoSectionHeading("Trình phát  ·  Hình ảnh & Phụ đề")
+            }
+
+            item(key = "opt_family_safe") {
+                SettingBentoCard(
+                    title = "Chế độ Gia đình (Ẩn 18+)",
+                    subtitle = "Chặn 4 tầng phim nhạy cảm & kênh người lớn trên mọi nguồn",
+                    valueLabel = if (settings.hideAdultContent) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.hideAdultContent,
+                    modifier = Modifier.focusRequester(contentFocusRequester),
+                    onClick = {
+                        storage.updateSettings { it.copy(hideAdultContent = !it.hideAdultContent) }
+                        onInvalidateCaches()
+                    }
+                )
+            }
+
+            item(key = "opt_auto_switch_lag") {
+                SettingBentoCard(
+                    title = "Tự chuyển Server khi nghẽn",
+                    subtitle = "Tự đổi sang luồng có Mbps cao hơn khi mạng đứng hình",
+                    valueLabel = if (settings.autoSwitchOnLag) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.autoSwitchOnLag,
+                    onClick = {
+                        storage.updateSettings { it.copy(autoSwitchOnLag = !it.autoSwitchOnLag) }
+                    }
+                )
+            }
+
+            item(key = "opt_auto_sync_domains") {
+                SettingBentoCard(
+                    title = "Tự cập nhật tên miền 24/7",
+                    subtitle = "Đồng bộ tên miền Phim · Thể thao · Truyền hình mỗi 15 phút",
+                    valueLabel = if (settings.autoSyncSourceDomains) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.autoSyncSourceDomains,
+                    onClick = {
+                        storage.updateSettings { it.copy(autoSyncSourceDomains = !it.autoSyncSourceDomains) }
+                    }
+                )
+            }
+
+            item(key = "opt_autoplay_next") {
+                SettingBentoCard(
+                    title = "Tự phát tập tiếp theo",
+                    subtitle = "Đếm ngược 5 giây và tự chuyển tập kế tiếp khi hết tập",
+                    valueLabel = if (settings.autoPlayNext) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.autoPlayNext,
+                    onClick = {
+                        storage.updateSettings { it.copy(autoPlayNext = !it.autoPlayNext) }
+                    }
+                )
+            }
+
+            item(key = "opt_subtitle_default") {
+                SettingBentoCard(
+                    title = "Phụ đề Tiếng Việt mặc định",
+                    subtitle = "Tự nạp phụ đề Việt (.vtt / .srt) khi khởi chạy phim",
+                    valueLabel = if (settings.subtitleEnabled) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.subtitleEnabled,
+                    onClick = {
+                        storage.updateSettings { it.copy(subtitleEnabled = !it.subtitleEnabled) }
+                    }
+                )
+            }
+
+            item(key = "opt_subtitle_scale") {
+                SettingBentoCard(
+                    title = "Cỡ chữ phụ đề",
+                    subtitle = "Nhấn OK để chuyển kích thước chữ hiển thị trên TV",
+                    valueLabel = subtitleLabel,
+                    isToggleOn = null,
+                    onClick = {
+                        val curIdx = SUBTITLE_SCALES.indexOfFirst {
+                            kotlin.math.abs(it.first - settings.subtitleTextScale) < 0.05f
+                        }.takeIf { it >= 0 } ?: 1
+                        val nextScale = SUBTITLE_SCALES[(curIdx + 1) % SUBTITLE_SCALES.size].first
+                        storage.updateSettings { it.copy(subtitleTextScale = nextScale) }
+                    }
+                )
+            }
+
+            item(key = "opt_video_scale") {
+                SettingBentoCard(
+                    title = "Tỉ lệ khung hình mặc định",
+                    subtitle = "Chế độ khung hình khi mở trình phát ExoPlayer",
+                    valueLabel = settings.defaultScaleMode.label,
+                    isToggleOn = null,
+                    onClick = {
+                        storage.updateSettings { it.copy(defaultScaleMode = it.defaultScaleMode.next()) }
+                    }
+                )
+            }
+
+            item(key = "opt_safe_color") {
+                SettingBentoCard(
+                    title = "Chống sai màu Dolby Vision",
+                    subtitle = "Tránh ám tím/xanh lá trên TV không giải mã DV Profile 5",
+                    valueLabel = if (settings.safeColorMode) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.safeColorMode,
+                    onClick = {
+                        storage.updateSettings { it.copy(safeColorMode = !it.safeColorMode) }
+                    }
+                )
+            }
+
+            // 3. Section 2: Live TV & Multi-Source Content Providers
+            item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "heading_sources") {
+                BentoSectionHeading(
+                    "Truyền hình & Nguồn nội dung (${settings.enabledSources.size}/${SourceId.entries.size} đang bật)"
+                )
+            }
+
+            item(key = "opt_vmttv_dedup") {
+                SettingBentoCard(
+                    title = "Danh sách kênh Truyền hình",
+                    subtitle = "Lọc gọn kênh trùng để gộp đa luồng hoặc hiện toàn bộ",
+                    valueLabel = if (settings.showAllVmttvChannels) "Hiện tất cả" else "Lọc gọn chuẩn",
+                    isToggleOn = !settings.showAllVmttvChannels,
+                    onClick = {
+                        storage.updateSettings { it.copy(showAllVmttvChannels = !it.showAllVmttvChannels) }
+                    }
+                )
+            }
+
+            item(key = "opt_reset_defaults") {
+                SettingBentoCard(
+                    title = "Khôi phục cấu hình gốc",
+                    subtitle = "Đặt lại toàn bộ nguồn phát & tên miền chuẩn (giữ phim đã lưu)",
+                    valueLabel = "Đặt lại",
+                    isToggleOn = null,
+                    onClick = {
+                        storage.updateSettings { AppSettings() }
+                        app.repository.resetSourceHealth()
+                        onInvalidateCaches()
+                        statusBanner = "Đã khôi phục toàn bộ nguồn phát & cài đặt mặc định."
+                    }
+                )
+            }
+
+            items(SourceId.entries, key = { "source_card_${it.name}" }) { source ->
+                val enabled = source in settings.enabledSources
+                val mbps = remember(speedSnap, source) { MovieSpeedRegistry.measuredMbpsLabel(source) }
+                SettingBentoCard(
+                    title = if (mbps != null) "${source.displayName}  ·  $mbps" else source.displayName,
+                    subtitle = source.description,
+                    valueLabel = if (enabled) "Đang bật" else "Đã tắt",
+                    isToggleOn = enabled,
+                    leadingBadge = { SourceBadge(source = source, compact = true) },
+                    onClick = {
+                        storage.updateSettings { current ->
+                            val next = current.enabledSources.toMutableSet()
+                            if (enabled && next.size > 1) {
+                                next.remove(source)
+                            } else {
+                                next.add(source)
+                            }
+                            current.copy(enabledSources = next)
+                        }
+                        onInvalidateCaches()
+                    }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun SectionHeading(text: String) {
+private fun BentoSectionHeading(title: String) {
     Text(
-        text = text,
-        color = Color.White.copy(alpha = 0.72f),
-        fontSize = 14.sp,
-        fontWeight = FontWeight.Bold
+        text = title,
+        color = CinemaTextSecondary,
+        fontSize = 14.5.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.1).sp,
+        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
     )
 }
 
+/**
+ * 60fps Apple TV Bento Setting Card:
+ * - Focused state uses elevated dark slate (`CinemaSurfaceFocused`) + crisp `2.25.dp` Pure White border
+ *   and pure Draw-phase `1.025f` scale — NEVER a blinding 760dp full-white rectangle!
+ */
 @Composable
-private fun SettingsToggleRow(
+private fun SettingBentoCard(
     title: String,
     subtitle: String,
-    checked: Boolean,
-    badge: (@Composable () -> Unit)? = null,
+    valueLabel: String,
+    isToggleOn: Boolean?,
     modifier: Modifier = Modifier,
-    onToggle: () -> Unit
+    leadingBadge: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.015f else 1.0f,
-        animationSpec = tween(durationMillis = 100),
-        label = "settingRowScale"
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (focused) 1.02f else 1.0f,
+        animationSpec = tween(durationMillis = 90),
+        label = "bentoScale"
     )
-    val shape = RoundedCornerShape(10.dp)
+
+    val pillBg = when {
+        focused && (isToggleOn != false) -> Color.White
+        isToggleOn == true -> CinemaGlassActive
+        isToggleOn == null -> CinemaGlassActive
+        else -> CinemaGlassPill
+    }
+    val pillText = when {
+        focused && (isToggleOn != false) -> CinemaBackground
+        isToggleOn == false -> CinemaTextMuted
+        else -> Color.White
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -420,77 +486,70 @@ private fun SettingsToggleRow(
         modifier = modifier
             .fillMaxWidth()
             .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
             }
-            .clip(shape)
-            .background(if (focused) Color.White else CinemaSurface)
+            .clip(BentoCardShape)
+            .background(if (focused) CinemaSurfaceFocused else CinemaSurface)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) Color.White else Color.White.copy(alpha = 0.08f),
-                shape = shape
+                width = if (focused) 2.25.dp else 1.dp,
+                color = if (focused) Color.White else CinemaBorderSubtle,
+                shape = BentoCardShape
             )
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onToggle
-            )
-            .padding(horizontal = 16.dp, vertical = 7.dp)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                badge?.invoke()
+                if (leadingBadge != null) {
+                    leadingBadge()
+                }
                 Text(
                     text = title,
-                    color = if (focused) CinemaBackground else CinemaTextPrimary,
+                    color = if (focused) Color.White else CinemaTextPrimary,
                     fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Text(
                 text = subtitle,
-                color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
-                fontSize = 11.sp
+                color = if (focused) CinemaTextSecondary else CinemaTextMuted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = null,
-            modifier = Modifier.height(28.dp),
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = CinemaLiveGreen,
-                uncheckedThumbColor = CinemaTextMuted,
-                uncheckedTrackColor = CinemaBorderSubtle
-            )
-        )
-    }
-}
 
-@Composable
-private fun EndpointTextField(
-    label: String,
-    value: String,
-    onValueChange: (String) -> Unit
-) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = { Text(label, color = CinemaTextMuted) },
-        singleLine = true,
-        shape = RoundedCornerShape(10.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = CinemaSurface,
-            unfocusedContainerColor = CinemaSurface,
-            focusedTextColor = CinemaTextPrimary,
-            unfocusedTextColor = CinemaTextPrimary,
-            focusedBorderColor = Color.White,
-            unfocusedBorderColor = CinemaBorderSubtle,
-            cursorColor = Color.White
-        ),
-        modifier = Modifier.fillMaxWidth()
-    )
+        Spacer(Modifier.width(12.dp))
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .clip(BentoValuePillShape)
+                .background(pillBg)
+                .border(
+                    width = 1.dp,
+                    color = if (isToggleOn == false) CinemaGlassRim else CinemaActiveRim,
+                    shape = BentoValuePillShape
+                )
+                .padding(horizontal = 12.dp, vertical = 5.dp)
+        ) {
+            Text(
+                text = valueLabel,
+                color = pillText,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+    }
 }

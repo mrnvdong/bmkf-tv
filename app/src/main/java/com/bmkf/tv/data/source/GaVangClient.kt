@@ -37,7 +37,8 @@ class GaVangClient(
         val isFeatured: Boolean,
         val isHot: Boolean,
         val streamerCount: Int,
-        val logoUrl: String
+        val logoUrl: String,
+        val awayLogoUrl: String = ""
     ) {
         fun toMovieItem(): MovieItem {
             val badge = when {
@@ -58,7 +59,7 @@ class GaVangClient(
                 title = title,
                 originTitle = meta,
                 posterUrl = logoUrl,
-                backdropUrl = logoUrl,
+                backdropUrl = awayLogoUrl.ifBlank { logoUrl },
                 quality = badge,
                 episodeCurrent = timeOrStatus,
                 mediaType = MediaType.TV,
@@ -361,9 +362,11 @@ class GaVangClient(
                 else -> ""
             }
 
-            val logoUrl = TEAM_LOGO_REGEX.find(block)?.groupValues?.getOrNull(1)
+            val teamLogos = TEAM_LOGO_REGEX.findAll(block).map { it.groupValues[1] }.distinct().toList()
+            val logoUrl = teamLogos.getOrNull(0)
                 ?: COMP_LOGO_REGEX.find(block)?.groupValues?.getOrNull(1)
                 ?: ""
+            val awayLogoUrl = teamLogos.getOrNull(1).orEmpty()
 
             rawMap[normalizedPath] = ParsedMatch(
                 path = normalizedPath,
@@ -376,7 +379,8 @@ class GaVangClient(
                 isFeatured = isFeatured,
                 isHot = isHot,
                 streamerCount = streamerCount,
-                logoUrl = logoUrl
+                logoUrl = logoUrl,
+                awayLogoUrl = awayLogoUrl
             )
         }
 

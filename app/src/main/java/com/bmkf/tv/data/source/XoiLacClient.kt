@@ -33,7 +33,8 @@ class XoiLacClient(
         val sport: String,
         val statusCode: Int,
         val isHot: Boolean,
-        val logoUrl: String
+        val logoUrl: String,
+        val awayLogoUrl: String = ""
     ) {
         val isLive: Boolean get() = statusCode in 2..7
 
@@ -54,7 +55,7 @@ class XoiLacClient(
                 title = title,
                 originTitle = meta,
                 posterUrl = logoUrl,
-                backdropUrl = logoUrl,
+                backdropUrl = awayLogoUrl.ifBlank { logoUrl },
                 quality = badge,
                 episodeCurrent = kickoffTime,
                 mediaType = MediaType.TV,
@@ -231,7 +232,9 @@ class XoiLacClient(
 
             val league = LEAGUE_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(HttpClient::stripHtml).orEmpty()
             val kickoff = DATE_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(HttpClient::stripHtml).orEmpty()
-            val logoUrl = TEAM_LOGO_REGEX.find(block)?.groupValues?.getOrNull(1).orEmpty()
+            val teamLogos = TEAM_LOGO_REGEX.findAll(block).map { it.groupValues[1] }.distinct().toList()
+            val logoUrl = teamLogos.getOrNull(0).orEmpty()
+            val awayLogoUrl = teamLogos.getOrNull(1).orEmpty()
 
             results[href] = ParsedMatch(
                 path = href,
@@ -241,7 +244,8 @@ class XoiLacClient(
                 sport = sport,
                 statusCode = statusCode,
                 isHot = isHot,
-                logoUrl = logoUrl
+                logoUrl = logoUrl,
+                awayLogoUrl = awayLogoUrl
             )
         }
 

@@ -43,6 +43,25 @@ object HttpClient {
         maxRequestsPerHost = 3
     }
 
+    private fun OkHttpClient.Builder.applyLegacyAndroid9TlsIfNeeded(): OkHttpClient.Builder {
+        val sdkInt = runCatching { android.os.Build.VERSION.SDK_INT }.getOrDefault(0)
+        if (sdkInt in 1..28) {
+            runCatching {
+                val trustAll = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+                val sslContext = SSLContext.getInstance("TLS").apply {
+                    init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+                }
+                sslSocketFactory(sslContext.socketFactory, trustAll)
+                hostnameVerifier { _, _ -> true }
+            }
+        }
+        return this
+    }
+
     val okHttp: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(apiDispatcher)
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -51,6 +70,7 @@ object HttpClient {
         .followRedirects(true)
         .followSslRedirects(true)
         .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
+        .applyLegacyAndroid9TlsIfNeeded()
         .addInterceptor { chain ->
             val original = chain.request()
             val builder = original.newBuilder()

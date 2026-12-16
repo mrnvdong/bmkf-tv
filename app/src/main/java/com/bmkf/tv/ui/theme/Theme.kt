@@ -5,32 +5,37 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-// True Netflix TV & Apple TV+ Theater Dark Palette
-val CinemaBackground = Color(0xFF08090C)
-val CinemaSurface = Color(0xFF14161D)
-val CinemaSurfaceElevated = Color(0xFF1D202A)
-val CinemaGlass = Color(0xD912141B)
-val CinemaGlassStrong = Color(0xF00E1016)
-val CinemaGlassPill = Color(0x9E171B26)
-val CinemaGlassRim = Color(0x20FFFFFF)
-val CinemaGlassActive = Color(0xCC272D3F)
+// Studio Apple TV+ tvOS 18 Obsidian Palette — tuned for 60fps zero-blur Skia OpenGL on 960x540dp TV
+val CinemaBackground = Color(0xFF07080C)
+val CinemaSurface = Color(0xFF131620)
+val CinemaSurfaceElevated = Color(0xFF1B202E)
+val CinemaSurfaceFocused = Color(0xFF22293B)
 
-// Netflix Crimson & Warm Cinema Gold accents (used with strict restraint)
+val CinemaGlass = Color(0xE6151822)
+val CinemaGlassStrong = Color(0xF410131B)
+val CinemaGlassPill = Color(0xB3171B26)
+val CinemaGlassRim = Color(0x26FFFFFF)
+
+// Unmistakable Selected-Unfocused state (never collides with Pure White D-Pad Focus!)
+val CinemaGlassActive = Color(0xF028324A)
+val CinemaActiveRim = Color(0x59FFFFFF)
+
+// Functional accents (Pure White #FFFFFF is reserved STRICTLY for the active D-Pad Focus cursor!)
 val CinemaAccent = Color(0xFFE50914)
 val CinemaLiveRed = Color(0xFFFF3B30)
 val CinemaGold = Color(0xFFF5C518)
-val CinemaLiveGreen = Color(0xFF22C55E)
+val CinemaLiveGreen = Color(0xFF30D158)
 
-// Crisp 10-foot TV Typography Hierarchy
-val CinemaTextPrimary = Color(0xFFF6F7F9)
-val CinemaTextSecondary = Color(0xFFC4CBD6)
-val CinemaTextMuted = Color(0xFF838C9E)
-val CinemaBorderSubtle = Color(0xFF252936)
+// Crisp 10-foot TV Typography Hierarchy (>= 7:1 primary, >= 4.8:1 muted contrast)
+val CinemaTextPrimary = Color(0xFFF8FAFC)
+val CinemaTextSecondary = Color(0xFFD2DAE6)
+val CinemaTextMuted = Color(0xFF96A1B5)
+val CinemaBorderSubtle = Color(0xFF232838)
 
 private val CinemaColorScheme = darkColorScheme(
     primary = Color.White,
     onPrimary = CinemaBackground,
-    secondary = CinemaAccent,
+    secondary = CinemaLiveRed,
     onSecondary = Color.White,
     tertiary = CinemaGold,
     onTertiary = CinemaBackground,

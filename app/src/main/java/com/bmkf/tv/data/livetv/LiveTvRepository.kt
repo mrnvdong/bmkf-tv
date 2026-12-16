@@ -72,6 +72,7 @@ class LiveTvRepository(
     private var detectedEpgUrl: String? = null
     @Volatile
     private var lastEpgLoadedAtMs: Long = 0L
+    private val initialLoaded = AtomicBoolean(false)
     private val playlistRefreshing = AtomicBoolean(false)
     private val epgRefreshing = AtomicBoolean(false)
     private val periodicEpgStarted = AtomicBoolean(false)
@@ -99,7 +100,7 @@ class LiveTvRepository(
     }
 
     suspend fun loadInitialIfNeeded(forceRefresh: Boolean = false) = initMutex.withLock {
-        if (!forceRefresh && _allChannels.value.size > 60) return@withLock
+        if (!forceRefresh && initialLoaded.get()) return@withLock
 
         // 1. Instant warm-load from merged JSON cache (<40ms)
         if (mergedCacheFile.exists()) {
@@ -107,8 +108,9 @@ class LiveTvRepository(
                 runCatching {
                     val raw = mergedCacheFile.readText(Charsets.UTF_8)
                     val decoded = HttpClient.json.decodeFromString<List<LiveChannel>>(raw)
-                    if (decoded.size > 40) {
+                    if (decoded.size > 70) {
                         _allChannels.value = decoded
+                        initialLoaded.set(true)
                     }
                 }
                 loadCachedEpgIfFresh()
@@ -116,8 +118,11 @@ class LiveTvRepository(
         }
 
         val cacheAgeMs = System.currentTimeMillis() - mergedCacheFile.lastModified()
-        if (forceRefresh || !mergedCacheFile.exists() || cacheAgeMs > PLAYLIST_TTL_MS) {
+        if (forceRefresh || !mergedCacheFile.exists() || cacheAgeMs > PLAYLIST_TTL_MS || !initialLoaded.get()) {
             refreshPlaylist(forceRefresh)
+            if (_allChannels.value.isNotEmpty()) {
+                initialLoaded.set(true)
+            }
         }
         val epgAgeMs = System.currentTimeMillis() - epgCacheFile.lastModified()
         if (forceRefresh || _epgByChannel.value.isEmpty() || epgAgeMs > EPG_TTL_MS) {
@@ -128,7 +133,7 @@ class LiveTvRepository(
     suspend fun refreshPlaylist(force: Boolean = true) {
         if (!playlistRefreshing.compareAndSet(false, true)) return
         try {
-            if (_allChannels.value.size <= 50) _isLoading.value = true
+            if (_allChannels.value.isEmpty()) _isLoading.value = true
             _errorMessage.value = null
             if (force) failedMirrorUrls.clear()
 

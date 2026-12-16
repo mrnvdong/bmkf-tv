@@ -9,10 +9,10 @@ import coil.size.Precision
 import coil.size.Scale
 import coil.size.Size
 
-// Balanced sizes for crisp 1080p Apple TV artwork while staying ultra-lean on 2 GB RAM TV boxes (RGB_565 HW bitmaps)
-private val POSTER_SIZE = Size(260, 390)
-private val THUMB_SIZE = Size(440, 248)
-private val BACKDROP_SIZE = Size(1280, 720)
+// Exact 960x540dp TV viewport budgets + ZERO per-card crossfade animations during fast D-Pad scrolling!
+private val POSTER_SIZE = Size(240, 360)
+private val THUMB_SIZE = Size(416, 234)
+private val BACKDROP_SIZE = Size(960, 540)
 private val LOGO_SIZE = Size(128, 128)
 
 @Composable
@@ -26,7 +26,7 @@ fun rememberPosterRequest(url: String): ImageRequest {
             .precision(Precision.INEXACT)
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowHardware(true)
-            .crossfade(160)
+            .crossfade(false)
             .build()
     }
 }
@@ -42,7 +42,7 @@ fun rememberThumbRequest(url: String): ImageRequest {
             .precision(Precision.INEXACT)
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowHardware(true)
-            .crossfade(180)
+            .crossfade(false)
             .build()
     }
 }
@@ -58,7 +58,7 @@ fun rememberBackdropRequest(url: String): ImageRequest {
             .precision(Precision.INEXACT)
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowHardware(true)
-            .crossfade(260)
+            .crossfade(false)
             .build()
     }
 }
@@ -74,7 +74,7 @@ fun rememberChannelLogoRequest(url: String): ImageRequest {
             .precision(Precision.INEXACT)
             .bitmapConfig(Bitmap.Config.ARGB_8888)
             .allowHardware(true)
-            .crossfade(100)
+            .crossfade(false)
             .build()
     }
 }
