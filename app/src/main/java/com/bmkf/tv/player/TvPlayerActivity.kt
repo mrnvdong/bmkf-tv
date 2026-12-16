@@ -72,6 +72,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -91,6 +92,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -108,6 +110,7 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -129,6 +132,12 @@ import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.network.StreamSpeedTester
+import com.bmkf.tv.data.subtitle.ActiveAiCaption
+import com.bmkf.tv.data.subtitle.AiSubDisplayMode
+import com.bmkf.tv.data.subtitle.AiSubtitleController
+import com.bmkf.tv.data.subtitle.AiSubtitleEngine
+import com.bmkf.tv.data.subtitle.AiSubtitleStatus
+import com.bmkf.tv.data.subtitle.SubtitleDiscoveryOutcome
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.prettifyCardTitle
 import com.bmkf.tv.ui.theme.BmkfTvTheme
@@ -599,6 +608,10 @@ private fun TvPlayerHudOverlay(
 
     var subtitlesEnabled by remember { mutableStateOf(settings.subtitleEnabled) }
     var selectedSubtitleIdx by remember { mutableIntStateOf(0) }
+    var aiDisplayMode by remember { mutableStateOf<AiSubDisplayMode?>(null) }
+    var lastAutoSubSetupKey by remember { mutableStateOf("") }
+    val aiController = remember { AiSubtitleController(app.cacheDir, scope) }
+    val aiStatus by aiController.status.collectAsState()
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var scaleMode by remember { mutableStateOf(settings.defaultScaleMode) }
@@ -709,7 +722,8 @@ private fun TvPlayerHudOverlay(
             )
         }
 
-        if (subtitlesEnabled && source.subtitles.isNotEmpty()) {
+        val useBuiltInSubtitleView = subtitlesEnabled && aiDisplayMode == null
+        if (useBuiltInSubtitleView && source.subtitles.isNotEmpty()) {
             val chosen = source.subtitles.getOrNull(selectedSubtitleIdx) ?: source.subtitles.first()
             val subMime = when {
                 chosen.mimeType.isNotBlank() -> chosen.mimeType
@@ -725,7 +739,7 @@ private fun TvPlayerHudOverlay(
             mediaItemBuilder.setSubtitleConfigurations(listOf(subConfig))
         }
 
-        playerView.subtitleView?.visibility = if (subtitlesEnabled) View.VISIBLE else View.GONE
+        playerView.subtitleView?.visibility = if (useBuiltInSubtitleView) View.VISIBLE else View.GONE
 
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
         targetPlayer.setMediaSource(mediaSource)
@@ -914,6 +928,19 @@ private fun TvPlayerHudOverlay(
                 }
             }
 
+            override fun onCues(cueGroup: CueGroup) {
+                if (subtitlesEnabled && aiDisplayMode != null && !aiController.hasLoadedExternalCues()) {
+                    val combined = cueGroup.cues
+                        .mapNotNull { it.text?.toString()?.trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n")
+                    aiController.onEmbeddedPlayerCue(
+                        rawText = combined,
+                        movieTitle = payload.movie.originTitle.ifBlank { payload.movie.title }
+                    )
+                }
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
                 audioTracks = extractAudioTrackOptions(tracks)
                 // Runtime purple-tint guard: detect Dolby Vision Profile 5 on non-DV TVs and auto-switch stream!
@@ -1010,9 +1037,120 @@ private fun TvPlayerHudOverlay(
         }
         boundPlayer.addListener(listener)
         onDispose {
+            aiController.reset()
             runCatching { persistProgress(boundPlayer) }
             runCatching { boundPlayer.removeListener(listener) }
             onReleaseRetiredPlayer(boundPlayer)
+        }
+    }
+
+    fun activateAiSubtitle(mode: AiSubDisplayMode, fromAutoCheck: Boolean) {
+        val currentSrc = streams.getOrNull(activeStreamIndex) ?: return
+        subtitlesEnabled = true
+        aiDisplayMode = mode
+        playerView.subtitleView?.visibility = View.GONE
+
+        if (aiController.hasLoadedExternalCues()) {
+            toastBadgeText = mode.label
+            return
+        }
+
+        scope.launch {
+            if (!fromAutoCheck) {
+                toastBadgeText = "AI đang tìm & dịch phụ đề Tiếng Việt…"
+            }
+            val outcome = AiSubtitleEngine.discoverSubtitlesForMovie(
+                movie = payload.movie,
+                episode = currentEpisode,
+                knownImdbId = payload.imdbId,
+                existingTracks = currentSrc.subtitles
+            )
+            when (outcome) {
+                is SubtitleDiscoveryOutcome.HumanVietsubFound -> {
+                    if (outcome.allTracks.size > currentSrc.subtitles.size) {
+                        streams = streams.mapIndexed { idx, st ->
+                            if (idx == activeStreamIndex) st.copy(subtitles = outcome.allTracks) else st
+                        }
+                    }
+                    if (fromAutoCheck) {
+                        // Found a genuine human Vietnamese subtitle on OpenSubtitles/Stravo!
+                        aiDisplayMode = null
+                        selectedSubtitleIdx = outcome.bestViIndex
+                        playerView.subtitleView?.visibility = View.VISIBLE
+                        val updatedSrc = currentSrc.copy(subtitles = outcome.allTracks)
+                        prepareStream(updatedSrc, exoPlayer.currentPosition.coerceAtLeast(0L))
+                        toastBadgeText = "Đã tự động gắn phụ đề Tiếng Việt"
+                    } else {
+                        val foreignOrVi = AiSubtitleEngine.pickBestForeignTrackForAi(outcome.allTracks)
+                            ?: outcome.allTracks[outcome.bestViIndex]
+                        aiController.startTranslatingTrack(
+                            sourceTrack = foreignOrVi,
+                            movieTitle = payload.movie.originTitle.ifBlank { payload.movie.title },
+                            currentPositionMsProvider = { exoPlayer.currentPosition.coerceAtLeast(0L) },
+                            onFirstBatchReady = {
+                                toastBadgeText = "${mode.label} đã sẵn sàng"
+                            }
+                        )
+                    }
+                }
+
+                is SubtitleDiscoveryOutcome.ForeignTrackReadyForAi -> {
+                    if (outcome.allTracks.size > currentSrc.subtitles.size) {
+                        streams = streams.mapIndexed { idx, st ->
+                            if (idx == activeStreamIndex) st.copy(subtitles = outcome.allTracks) else st
+                        }
+                    }
+                    if (fromAutoCheck) {
+                        toastBadgeText = "Không có Sub Việt · AI đang dịch từ ${outcome.sourceTrack.label}…"
+                    }
+                    aiController.startTranslatingTrack(
+                        sourceTrack = outcome.sourceTrack,
+                        movieTitle = payload.movie.originTitle.ifBlank { payload.movie.title },
+                        currentPositionMsProvider = { exoPlayer.currentPosition.coerceAtLeast(0L) },
+                        onFirstBatchReady = {
+                            toastBadgeText = "AI Phụ đề Việt đã sẵn sàng (${outcome.sourceTrack.language.uppercase()} → VI)"
+                        }
+                    )
+                }
+
+                SubtitleDiscoveryOutcome.NoneFound -> {
+                    if (!fromAutoCheck) {
+                        toastBadgeText = "Đã bật AI dịch trực tiếp phụ đề nhúng trong luồng video"
+                    }
+                }
+            }
+        }
+    }
+
+    // Automatic AI Vietsub trigger whenever a VOD movie/episode starts WITHOUT Vietnamese subtitles
+    LaunchedEffect(serverIndex, episodeIndex, activeStreamIndex, isResolving) {
+        if (isResolving || isLiveSport) return@LaunchedEffect
+        val src = streams.getOrNull(activeStreamIndex) ?: return@LaunchedEffect
+        if (src.isWebViewFallback) return@LaunchedEffect
+        val setupKey = "${serverIndex}_${episodeIndex}_${activeStreamIndex}_${src.url}"
+        if (lastAutoSubSetupKey == setupKey) return@LaunchedEffect
+        lastAutoSubSetupKey = setupKey
+
+        aiController.reset()
+        aiDisplayMode = null
+
+        if (!subtitlesEnabled) return@LaunchedEffect
+        if (AiSubtitleEngine.hasHumanVietnameseTrack(src.subtitles)) {
+            val viIdx = src.subtitles.indexOfFirst {
+                AiSubtitleEngine.isVietnameseLangCode(it.language)
+            }.coerceAtLeast(0)
+            selectedSubtitleIdx = viIdx
+            playerView.subtitleView?.visibility = View.VISIBLE
+            return@LaunchedEffect
+        }
+
+        val isDubbed = AiSubtitleEngine.isVietnameseDubbedContext(
+            movieLang = payload.movie.lang,
+            serverName = currentServer?.serverName.orEmpty(),
+            streamName = src.name
+        )
+        if (!isDubbed && settings.aiAutoTranslateSubtitles) {
+            activateAiSubtitle(AiSubDisplayMode.VI_ONLY, fromAutoCheck = true)
         }
     }
 
@@ -1328,6 +1466,18 @@ private fun TvPlayerHudOverlay(
             }
         }
 
+        // Leaf 60fps AI Vietsub Cinema Overlay (recomposes ONLY when active dialogue cue changes!)
+        if (subtitlesEnabled && aiDisplayMode != null && !isPureLive) {
+            AiSubtitleCaptionOverlay(
+                exoPlayer = exoPlayer,
+                aiController = aiController,
+                displayMode = aiDisplayMode!!,
+                textScale = settings.subtitleTextScale,
+                elevatedForHud = showControls || showQuickScrubBar || activeSheet != TvosPlayerSheet.NONE,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+
         // Discreet floating tvOS status capsule above bottom transport bar
         AnimatedVisibility(
             visible = toastBadgeText != null,
@@ -1543,7 +1693,7 @@ private fun TvPlayerHudOverlay(
                                 }
                                 AppleTvFormatBadge(text = qualityTag)
                                 if (subtitlesEnabled && !isPureLive) {
-                                    AppleTvFormatBadge(text = "CC")
+                                    AppleTvFormatBadge(text = if (aiDisplayMode != null) "AI VI" else "CC")
                                 }
                                 if (preferSoftwareDecoder) {
                                     AppleTvFormatBadge(text = "SW")
@@ -1661,6 +1811,8 @@ private fun TvPlayerHudOverlay(
                 activeStreamIndex = activeStreamIndex,
                 subtitlesEnabled = subtitlesEnabled,
                 selectedSubtitleIdx = selectedSubtitleIdx,
+                aiDisplayMode = aiDisplayMode,
+                aiStatus = aiStatus,
                 audioTracks = audioTracks,
                 playbackSpeed = playbackSpeed,
                 scaleMode = scaleMode,
@@ -1711,11 +1863,17 @@ private fun TvPlayerHudOverlay(
                     rebenchmarkStreamsNow()
                 },
                 onToggleSubtitles = { enabled, subIdx ->
+                    aiController.reset()
+                    aiDisplayMode = null
                     subtitlesEnabled = enabled
                     selectedSubtitleIdx = subIdx
                     playerView.subtitleView?.visibility = if (enabled) View.VISIBLE else View.GONE
                     val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
                     streams.getOrNull(activeStreamIndex)?.let { prepareStream(it, resume) }
+                    activeSheet = TvosPlayerSheet.NONE
+                },
+                onSelectAiSubMode = { mode ->
+                    activateAiSubtitle(mode, fromAutoCheck = false)
                     activeSheet = TvosPlayerSheet.NONE
                 },
                 onSelectSpeed = { spd ->
@@ -1860,6 +2018,8 @@ private fun TvosPlayerBottomSheet(
     activeStreamIndex: Int,
     subtitlesEnabled: Boolean,
     selectedSubtitleIdx: Int,
+    aiDisplayMode: AiSubDisplayMode?,
+    aiStatus: AiSubtitleStatus,
     audioTracks: List<AudioTrackOption>,
     playbackSpeed: Float,
     scaleMode: VideoScaleMode,
@@ -1871,6 +2031,7 @@ private fun TvosPlayerBottomSheet(
     onSelectStream: (Int) -> Unit,
     onBenchmarkStreams: () -> Unit,
     onToggleSubtitles: (Boolean, Int) -> Unit,
+    onSelectAiSubMode: (AiSubDisplayMode) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectScaleMode: (VideoScaleMode) -> Unit,
     onToggleDecoder: (Boolean) -> Unit
@@ -2003,6 +2164,14 @@ private fun TvosPlayerBottomSheet(
 
             TvosPlayerSheet.SUBTITLES -> {
                 val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
+                val aiProgressNote = when {
+                    aiStatus.isDiscoveringOrLoading -> "Đang tìm & nạp phụ đề gốc…"
+                    aiStatus.totalCues > 0 && aiStatus.translatedCues < aiStatus.totalCues ->
+                        "Đang dịch AI ${aiStatus.progressPercent}% (${aiStatus.translatedCues}/${aiStatus.totalCues} câu)"
+                    aiStatus.totalCues > 0 ->
+                        "Đã dịch 100% (${aiStatus.totalCues} câu)"
+                    else -> null
+                }
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f),
@@ -2013,31 +2182,54 @@ private fun TvosPlayerBottomSheet(
                             title = "Tắt phụ đề",
                             subtitle = "Ẩn toàn bộ phụ đề trên khung hình",
                             selected = !subtitlesEnabled,
-                            cardWidth = 220.dp,
+                            cardWidth = 210.dp,
                             modifier = if (!subtitlesEnabled) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onToggleSubtitles(false, 0) }
                         )
                     }
+                    item(key = "sub_ai_vi") {
+                        val isSel = subtitlesEnabled && aiDisplayMode == AiSubDisplayMode.VI_ONLY
+                        TvosSheetCheckCard(
+                            title = AiSubDisplayMode.VI_ONLY.label,
+                            subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.VI_ONLY.subtitle,
+                            selected = isSel,
+                            cardWidth = 236.dp,
+                            modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
+                            onClick = { onSelectAiSubMode(AiSubDisplayMode.VI_ONLY) }
+                        )
+                    }
+                    item(key = "sub_ai_bilingual") {
+                        val isSel = subtitlesEnabled && aiDisplayMode == AiSubDisplayMode.BILINGUAL
+                        TvosSheetCheckCard(
+                            title = AiSubDisplayMode.BILINGUAL.label,
+                            subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.BILINGUAL.subtitle,
+                            selected = isSel,
+                            cardWidth = 236.dp,
+                            modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
+                            onClick = { onSelectAiSubMode(AiSubDisplayMode.BILINGUAL) }
+                        )
+                    }
                     if (activeSubs.isEmpty()) {
                         item(key = "sub_embedded") {
+                            val isSel = subtitlesEnabled && aiDisplayMode == null
                             TvosSheetCheckCard(
-                                title = "Phụ đề tích hợp",
-                                subtitle = "Tự động hiển thị phụ đề trong luồng video",
-                                selected = subtitlesEnabled,
-                                cardWidth = 240.dp,
-                                modifier = if (subtitlesEnabled) Modifier.focusRequester(firstFocus) else Modifier,
+                                title = "Phụ đề tích hợp gốc",
+                                subtitle = "Hiển thị nguyên bản phụ đề trong luồng video",
+                                selected = isSel,
+                                cardWidth = 228.dp,
+                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
                                 onClick = { onToggleSubtitles(true, 0) }
                             )
                         }
                     } else {
                         val safeSubIdx = selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
                         itemsIndexed(activeSubs) { idx, sub ->
-                            val isSel = subtitlesEnabled && idx == safeSubIdx
+                            val isSel = subtitlesEnabled && aiDisplayMode == null && idx == safeSubIdx
                             TvosSheetCheckCard(
                                 title = sub.label,
                                 subtitle = sub.language.uppercase(),
                                 selected = isSel,
-                                cardWidth = 210.dp,
+                                cardWidth = 204.dp,
                                 modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
                                 onClick = { onToggleSubtitles(true, idx) }
                             )
@@ -2444,5 +2636,75 @@ private fun formatTime(ms: Long): String {
         String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
         String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
+private val AiCaptionBoxShape = RoundedCornerShape(8.dp)
+private val AiCaptionBgColor = androidx.compose.ui.graphics.Color(0xBD07080C)
+
+@Composable
+private fun AiSubtitleCaptionOverlay(
+    exoPlayer: ExoPlayer,
+    aiController: AiSubtitleController,
+    displayMode: AiSubDisplayMode,
+    textScale: Float,
+    elevatedForHud: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var activeCaption by remember { mutableStateOf<ActiveAiCaption?>(null) }
+
+    LaunchedEffect(exoPlayer, aiController, displayMode) {
+        while (true) {
+            val pos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+            val next = aiController.getCaptionAt(pos, displayMode)
+            if (next != activeCaption) {
+                activeCaption = next
+            }
+            delay(180L)
+        }
+    }
+
+    val cap = activeCaption ?: return
+    val clampedScale = textScale.coerceIn(0.8f, 1.6f)
+    val primarySize = (20.5f * clampedScale).sp
+    val primaryLineHeight = (27f * clampedScale).sp
+    val secondarySize = (15f * clampedScale).sp
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(
+                start = 72.dp,
+                end = 72.dp,
+                bottom = if (elevatedForHud) 126.dp else 32.dp
+            ),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier
+                .clip(AiCaptionBoxShape)
+                .background(AiCaptionBgColor)
+                .padding(horizontal = 16.dp, vertical = 7.dp)
+        ) {
+            Text(
+                text = cap.primaryVi,
+                color = if (cap.isTranslatingNow) CinemaTextSecondary else PureWhite,
+                fontSize = primarySize,
+                lineHeight = primaryLineHeight,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+            if (cap.secondaryOriginal.isNotBlank()) {
+                Text(
+                    text = cap.secondaryOriginal,
+                    color = CinemaTextSecondary.copy(alpha = 0.85f),
+                    fontSize = secondarySize,
+                    fontWeight = FontWeight.Normal,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
     }
 }

@@ -558,6 +558,7 @@ class ShowBoxProvider(
             ?: return emptyList()
         val arr = root["subtitles"] as? JsonArray ?: return emptyList()
         val picked = mutableListOf<SubtitleTrack>()
+        val otherFallback = mutableListOf<SubtitleTrack>()
         var viCount = 0
         var enCount = 0
 
@@ -587,11 +588,20 @@ class ShowBoxProvider(
                         mimeType = mime
                     )
                 }
+                otherFallback.size < 2 && lang.isNotBlank() -> {
+                    otherFallback += SubtitleTrack(
+                        url = url,
+                        language = normalizeLang(lang),
+                        label = "${langLabel(lang)} #${otherFallback.size + 1}",
+                        mimeType = mime
+                    )
+                }
             }
             if (viCount >= 4 && enCount >= 3) break
         }
 
-        return picked.sortedBy { if (it.language == "vi") 0 else 1 }
+        val combined = if (picked.isNotEmpty()) picked else otherFallback
+        return combined.sortedBy { if (it.language == "vi") 0 else 1 }
     }
 
     private fun mergeSubtitles(primary: List<SubtitleTrack>, secondary: List<SubtitleTrack>): List<SubtitleTrack> {

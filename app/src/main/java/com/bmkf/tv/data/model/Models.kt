@@ -340,7 +340,8 @@ data class AppSettings(
     val autoSwitchOnLag: Boolean = true,
     val hideAdultContent: Boolean = true,
     val autoUpdateApp: Boolean = true,
-    val skippedUpdateVersionCode: Int = 0
+    val skippedUpdateVersionCode: Int = 0,
+    val aiAutoTranslateSubtitles: Boolean = true
 )
 
 @Immutable

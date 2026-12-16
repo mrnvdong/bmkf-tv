@@ -361,6 +361,20 @@ fun SettingsScreen(
                 )
             }
 
+            item(key = "opt_ai_auto_vietsub") {
+                SettingBentoCard(
+                    title = "AI tự dịch khi thiếu Sub Việt",
+                    subtitle = "Tự tìm & dịch phụ đề nước ngoài sang Tiếng Việt bằng AI",
+                    valueLabel = if (settings.aiAutoTranslateSubtitles) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.aiAutoTranslateSubtitles,
+                    onClick = {
+                        storage.updateSettings {
+                            it.copy(aiAutoTranslateSubtitles = !it.aiAutoTranslateSubtitles)
+                        }
+                    }
+                )
+            }
+
             item(key = "opt_subtitle_scale") {
                 SettingBentoCard(
                     title = "Cỡ chữ phụ đề",
