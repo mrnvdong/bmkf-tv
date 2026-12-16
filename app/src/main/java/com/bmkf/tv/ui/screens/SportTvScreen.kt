@@ -31,7 +31,9 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.Intent
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SportsSoccer
@@ -58,6 +60,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,8 +75,11 @@ import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.data.livetv.VmtTvParser
 import com.bmkf.tv.data.source.FreeGlobalSportsCatalog
 import com.bmkf.tv.ui.components.AppleGlassButton
+import com.bmkf.tv.ui.components.AppleTvChannelCard
+import com.bmkf.tv.ui.components.SectionHeaderRow
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.AppleTvHeroBackdrop
 import com.bmkf.tv.ui.components.EmptyState
@@ -128,6 +134,8 @@ private fun extractClubMonogram(teamName: String): String {
     }
 }
 
+private const val SPORTZX_PACKAGE = "com.sportzx.live"
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SportTvScreen(
@@ -136,11 +144,34 @@ fun SportTvScreen(
     selectedTabId: String?,
     onSelectTabId: (String?) -> Unit,
     contentFocusRequester: FocusRequester,
+    initialSearchQuery: String? = null,
     onPlayLive: (PlayerLaunchPayload) -> Unit,
     onPlayLiveChannel: (LiveChannel) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val allLiveChannels by app.liveTvRepository.allChannels.collectAsState()
+    val epgMap by app.liveTvRepository.epgByChannel.collectAsState()
+    val sportzXLaunchIntent = remember(context) {
+        runCatching {
+            context.packageManager.getLeanbackLaunchIntentForPackage(SPORTZX_PACKAGE)
+                ?: context.packageManager.getLaunchIntentForPackage(SPORTZX_PACKAGE)
+        }.getOrNull()
+    }
+    val globalFastSportChannels = remember(allLiveChannels) {
+        allLiveChannels.filter { it.curatedGroup == VmtTvParser.GROUP_GLOBAL_SPORTS }
+    }
+    val vnSport247Channels = remember(allLiveChannels) {
+        allLiveChannels.filter { ch ->
+            !ch.isDuplicateContent && (
+                ch.curatedGroup == VmtTvParser.GROUP_TV360_SPORT ||
+                    ch.id == "htvthethao" ||
+                    ch.id.startsWith("onsport") ||
+                    ch.id.startsWith("onfoot") ||
+                    ch.id.startsWith("ongolf")
+                )
+        }.take(16)
+    }
 
     var tabs by remember { mutableStateOf<List<CatalogTab>>(emptyList()) }
     var items by remember { mutableStateOf<List<MovieItem>>(emptyList()) }
@@ -160,17 +191,21 @@ fun SportTvScreen(
         }
     }
 
-    LaunchedEffect(selectedTabId, refreshTick) {
+    LaunchedEffect(selectedTabId, refreshTick, initialSearchQuery) {
         val tabId = selectedTabId ?: return@LaunchedEffect
         isLoading = true
         errorMessage = null
         val res = runCatching {
-            app.repository.getCatalog(
-                sourceId = SourceId.SPORT_TV,
-                catalogId = tabId,
-                page = 1,
-                bypassCache = refreshTick > 0
-            ).items
+            if (!initialSearchQuery.isNullOrBlank()) {
+                app.repository.provider(SourceId.SPORT_TV).search(initialSearchQuery, 1)
+            } else {
+                app.repository.getCatalog(
+                    sourceId = SourceId.SPORT_TV,
+                    catalogId = tabId,
+                    page = 1,
+                    bypassCache = refreshTick > 0
+                ).items
+            }
         }
         res.onSuccess { list ->
             items = list
@@ -323,6 +358,19 @@ fun SportTvScreen(
                                 icon = Icons.Rounded.Refresh,
                                 onClick = { refreshTick++ }
                             )
+                            if (sportzXLaunchIntent != null) {
+                                AppleGlassButton(
+                                    text = "Mở SportzX",
+                                    icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(sportzXLaunchIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -398,6 +446,62 @@ fun SportTvScreen(
                                 onFocused = { focusedMatch = match },
                                 onClick = { launchMatch(match) }
                             )
+                        }
+                    }
+                }
+
+                // 4. Global 24/7 FAST Sports Channels Shelf (FIFA+, Red Bull TV, Realmadrid TV, Trace Sport...)
+                if (globalFastSportChannels.isNotEmpty()) {
+                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_global_fast_header") {
+                        Spacer(Modifier.height(6.dp))
+                        SectionHeaderRow(
+                            title = "Kênh Thể thao Quốc tế 24/7 (FAST)",
+                            subtitle = "${globalFastSportChannels.size} kênh trực tiếp miễn phí"
+                        )
+                    }
+                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_global_fast_row") {
+                        CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                itemsIndexed(globalFastSportChannels, key = { _, ch -> "spfast_${ch.id}" }) { _, ch ->
+                                    val nowProg = remember(ch.tvgId, ch.id, epgMap) {
+                                        app.liveTvRepository.nowNextFor(ch).now
+                                    }
+                                    AppleTvChannelCard(
+                                        channel = ch,
+                                        nowProgram = nowProg,
+                                        cardWidth = 196.dp,
+                                        onClick = { onPlayLiveChannel(ch) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Vietnamese 24/7 Sports Channels Shelf (ON Football, ON Sports, HTV Thể Thao, TV360...)
+                if (vnSport247Channels.isNotEmpty()) {
+                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_vn_247_header") {
+                        Spacer(Modifier.height(6.dp))
+                        SectionHeaderRow(
+                            title = "Kênh Thể thao Việt Nam 24/7",
+                            subtitle = "ON Football · ON Sports · HTV Thể Thao · TV360"
+                        )
+                    }
+                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_vn_247_row") {
+                        CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                itemsIndexed(vnSport247Channels, key = { _, ch -> "sp247_${ch.id}" }) { _, ch ->
+                                    val nowProg = remember(ch.tvgId, ch.id, epgMap) {
+                                        app.liveTvRepository.nowNextFor(ch).now
+                                    }
+                                    AppleTvChannelCard(
+                                        channel = ch,
+                                        nowProgram = nowProg,
+                                        cardWidth = 196.dp,
+                                        onClick = { onPlayLiveChannel(ch) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }

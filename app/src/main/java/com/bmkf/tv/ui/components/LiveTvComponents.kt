@@ -23,9 +23,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
+import com.bmkf.tv.TvNetworkKind
 import com.bmkf.tv.data.livetv.VmtTvParser
 import com.bmkf.tv.data.model.EpgProgram
 import com.bmkf.tv.data.model.LiveChannel
@@ -123,10 +127,13 @@ private val StageVerticalScrim = Brush.verticalGradient(
 fun AppleTvTopNavBar(
     currentTab: TvNavTab,
     isScrolled: Boolean,
+    networkKind: TvNetworkKind = TvNetworkKind.WIFI,
+    wifiReconnecting: Boolean = false,
     navFocusRequesters: Map<TvNavTab, FocusRequester>,
     contentFocusRequester: FocusRequester? = null,
     onSelectTab: (TvNavTab) -> Unit,
     onOpenSearch: () -> Unit,
+    onOpenVoice: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val activeTabRequester = navFocusRequesters[currentTab] ?: FocusRequester.Default
@@ -203,7 +210,9 @@ fun AppleTvTopNavBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TopNavSearchIconPill(
+                TopNavIconPill(
+                    icon = Icons.Rounded.Search,
+                    contentDescription = "Tìm kiếm",
                     downFocusRequester = if (!shouldRetract) contentFocusRequester else null,
                     onClick = onOpenSearch
                 )
@@ -216,24 +225,47 @@ fun AppleTvTopNavBar(
                         onClick = { onSelectTab(tab) }
                     )
                 }
+                if (onOpenVoice != null) {
+                    TopNavIconPill(
+                        icon = Icons.Rounded.Mic,
+                        contentDescription = "Ra lệnh giọng nói & QR Remote",
+                        downFocusRequester = if (!shouldRetract) contentFocusRequester else null,
+                        onClick = onOpenVoice
+                    )
+                }
             }
 
-            // Right: Discreet Clock + Wi-Fi indicator
+            // Right: Discreet Clock + Live Network / Wi-Fi Self-Heal indicator
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Wifi,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.68f),
-                    modifier = Modifier.size(14.dp)
-                )
+                TopNavNetworkIcon(networkKind = networkKind, wifiReconnecting = wifiReconnecting)
                 TopBarLiveClock()
             }
         }
     }
+}
+
+@Composable
+private fun TopNavNetworkIcon(networkKind: TvNetworkKind, wifiReconnecting: Boolean) {
+    val (icon, tint, desc) = when {
+        wifiReconnecting && networkKind == TvNetworkKind.OFFLINE ->
+            Triple(Icons.Rounded.Wifi, CinemaGold.copy(alpha = 0.92f), "Đang kết nối lại Wi-Fi…")
+        networkKind == TvNetworkKind.ETHERNET ->
+            Triple(Icons.Rounded.SettingsEthernet, Color.White.copy(alpha = 0.72f), "Mạng dây LAN")
+        networkKind == TvNetworkKind.WIFI || networkKind == TvNetworkKind.OTHER ->
+            Triple(Icons.Rounded.Wifi, Color.White.copy(alpha = 0.72f), "Wi-Fi đã kết nối")
+        else ->
+            Triple(Icons.Rounded.WifiOff, CinemaLiveRed.copy(alpha = 0.90f), "Mất kết nối mạng")
+    }
+    Icon(
+        imageVector = icon,
+        contentDescription = desc,
+        tint = tint,
+        modifier = Modifier.size(14.dp)
+    )
 }
 
 @Composable
@@ -315,7 +347,9 @@ private fun TopNavTabPill(
 }
 
 @Composable
-private fun TopNavSearchIconPill(
+private fun TopNavIconPill(
+    icon: ImageVector,
+    contentDescription: String,
     downFocusRequester: FocusRequester?,
     onClick: () -> Unit
 ) {
@@ -324,7 +358,7 @@ private fun TopNavSearchIconPill(
     val scaleState = animateFloatAsState(
         targetValue = if (focused) 1.08f else 1f,
         animationSpec = tween(100),
-        label = "searchIconScale"
+        label = "navIconScale"
     )
 
     Box(
@@ -346,8 +380,8 @@ private fun TopNavSearchIconPill(
         contentAlignment = Alignment.Center
     ) {
         Icon(
-            imageVector = Icons.Rounded.Search,
-            contentDescription = "Tìm kiếm",
+            imageVector = icon,
+            contentDescription = contentDescription,
             tint = if (focused) CinemaBackground else CinemaTextSecondary.copy(alpha = 0.90f),
             modifier = Modifier.size(16.dp)
         )

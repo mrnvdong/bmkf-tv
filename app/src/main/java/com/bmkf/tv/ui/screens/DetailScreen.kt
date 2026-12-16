@@ -84,6 +84,7 @@ import kotlinx.coroutines.delay
 private fun cleanUserFacingServerName(raw: String): String {
     var s = raw.trim()
     s = s.replace(Regex("""^(?:KKPhim|VSMOV|NguonC|CoBePhim|KhoPhim)\s*(?:HLS)?\s*[•\-:]\s*""", RegexOption.IGNORE_CASE), "")
+    s = s.replace(Regex("""#\s*(?:Hà\s*Nội|Đà\s*Nẵng|Sài\s*Gòn|TP\.?\s*HCM|VIP)\s*""", RegexOption.IGNORE_CASE), "")
     s = s.replace(Regex("""\s*\((?:KK|VS|NC|OP|CB|KP|SB|Vietsub\s*KK)\)\s*""", RegexOption.IGNORE_CASE), " ")
     s = s.replace(Regex("""ShowBox\s+4K""", RegexOption.IGNORE_CASE), "Quốc tế 4K")
     s = s.replace(Regex("""ShowBox\s+1080P""", RegexOption.IGNORE_CASE), "Quốc tế 1080p")
@@ -203,6 +204,18 @@ fun DetailScreen(
                                     .fillMaxWidth(0.72f)
                                     .padding(start = 40.dp, end = 24.dp)
                             ) {
+                                if (d.genres.isNotEmpty()) {
+                                    Text(
+                                        text = d.genres.take(3).joinToString("  •  "),
+                                        color = CinemaTextSecondary.copy(alpha = 0.80f),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.height(5.dp))
+                                }
+
                                 Text(
                                     text = prettifyCardTitle(d.item.title.ifBlank { movie.title }),
                                     color = Color.White,
@@ -275,11 +288,17 @@ fun DetailScreen(
                                     )
                                 }
 
-                                if (d.directors.isNotEmpty() || d.cast.isNotEmpty()) {
+                                val cleanDirectors = remember(d.directors) {
+                                    d.directors.filter { it.isNotBlank() && !it.contains("Đang cập nhật", true) && !it.equals("N/A", true) }
+                                }
+                                val cleanCast = remember(d.cast) {
+                                    d.cast.filter { it.isNotBlank() && !it.contains("Đang cập nhật", true) && !it.equals("N/A", true) }
+                                }
+                                if (cleanDirectors.isNotEmpty() || cleanCast.isNotEmpty()) {
                                     Spacer(Modifier.height(5.dp))
                                     val credits = buildList {
-                                        if (d.directors.isNotEmpty()) add("Đạo diễn: ${d.directors.take(2).joinToString(", ")}")
-                                        if (d.cast.isNotEmpty()) add("Diễn viên: ${d.cast.take(4).joinToString(", ")}")
+                                        if (cleanDirectors.isNotEmpty()) add("Đạo diễn: ${cleanDirectors.take(2).joinToString(", ")}")
+                                        if (cleanCast.isNotEmpty()) add("Diễn viên: ${cleanCast.take(4).joinToString(", ")}")
                                     }.joinToString("  ·  ")
                                     Text(
                                         text = credits,
@@ -300,7 +319,7 @@ fun DetailScreen(
                                     episodes.size > 1 ->
                                         "Phát ngay · ${normalizeEpisodeLabel(episodes.first().name)}"
                                     episodes.isNotEmpty() -> "Phát ngay"
-                                    else -> "Chưa có tập"
+                                    else -> "Tìm nguồn khác"
                                 }
 
                                 Row(
@@ -313,7 +332,7 @@ fun DetailScreen(
                                         emphasized = true,
                                         modifier = Modifier.focusRequester(watchFocusRequester),
                                         onClick = {
-                                            if (servers.isNotEmpty()) {
+                                            if (servers.isNotEmpty() && episodes.isNotEmpty()) {
                                                 val resumeMs = if (savedProgress != null && matchedResumeIdx >= 0) {
                                                     savedProgress.positionMs
                                                 } else 0L
@@ -327,6 +346,8 @@ fun DetailScreen(
                                                         imdbId = d.imdbId
                                                     )
                                                 )
+                                            } else {
+                                                onSearchOtherSources(prettifyCardTitle(d.item.title.ifBlank { movie.title }))
                                             }
                                         }
                                     )

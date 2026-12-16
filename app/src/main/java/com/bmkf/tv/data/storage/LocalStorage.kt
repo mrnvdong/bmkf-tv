@@ -25,22 +25,24 @@ import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
+import java.security.SecureRandom
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class LocalStorage(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    // Serialize & persist JSON off the Main UI thread so TV scrolling & playback never stutter
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
+    // Strictly serialized FIFO background persistence so rapid progress saves never race or jank UI
     private val stateLock = Any()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     private val _favorites = MutableStateFlow(loadFavorites())
     val favorites: StateFlow<List<MovieItem>> = _favorites.asStateFlow()
@@ -65,17 +67,20 @@ class LocalStorage(context: Context) {
     }
 
     fun toggleFavorite(movie: MovieItem): Boolean {
-        val current = _favorites.value.toMutableList()
-        val idx = current.indexOfFirst { it.uniqueKey == movie.uniqueKey }
-        val added = if (idx >= 0) {
-            current.removeAt(idx)
-            false
-        } else {
-            current.add(0, movie)
-            true
+        val (added, snapshot) = synchronized(stateLock) {
+            val current = _favorites.value.toMutableList()
+            val idx = current.indexOfFirst { it.uniqueKey == movie.uniqueKey }
+            val wasAdded = if (idx >= 0) {
+                current.removeAt(idx)
+                false
+            } else {
+                current.add(0, movie)
+                true
+            }
+            val next = current.toList()
+            _favorites.value = next
+            wasAdded to next
         }
-        val snapshot = current.toList()
-        _favorites.value = snapshot
         ioScope.launch {
             prefs.edit().putString(KEY_FAVORITES, HttpClient.json.encodeToString(snapshot)).apply()
         }
@@ -122,12 +127,40 @@ class LocalStorage(context: Context) {
         }
     }
 
+    fun getOrCreateTvRemoteCredentials(): Pair<String, String> = synchronized(stateLock) {
+        val existingRoom = prefs.getString(KEY_REMOTE_ROOM, null)?.trim().orEmpty()
+        val existingToken = prefs.getString(KEY_REMOTE_TOKEN, null)?.trim().orEmpty()
+        if (existingRoom.length >= 6 && existingToken.length >= 16) {
+            return existingRoom to existingToken
+        }
+        val room = "bmkf-" + randomHex(4)
+        val token = randomHex(12)
+        prefs.edit()
+            .putString(KEY_REMOTE_ROOM, room)
+            .putString(KEY_REMOTE_TOKEN, token)
+            .apply()
+        room to token
+    }
+
+    fun rotateTvRemoteCredentials(): Pair<String, String> = synchronized(stateLock) {
+        val room = "bmkf-" + randomHex(4)
+        val token = randomHex(12)
+        prefs.edit()
+            .putString(KEY_REMOTE_ROOM, room)
+            .putString(KEY_REMOTE_TOKEN, token)
+            .apply()
+        room to token
+    }
+
     fun saveWatchProgress(entry: WatchHistoryEntry) {
-        val current = _history.value.toMutableList()
-        current.removeAll { it.movie.uniqueKey == entry.movie.uniqueKey }
-        current.add(0, entry.copy(updatedAt = System.currentTimeMillis()))
-        val trimmed = current.take(MAX_HISTORY)
-        _history.value = trimmed
+        val trimmed = synchronized(stateLock) {
+            val current = _history.value.toMutableList()
+            current.removeAll { it.movie.uniqueKey == entry.movie.uniqueKey }
+            current.add(0, entry.copy(updatedAt = System.currentTimeMillis()))
+            val next = current.take(MAX_HISTORY)
+            _history.value = next
+            next
+        }
         ioScope.launch {
             prefs.edit().putString(KEY_HISTORY, HttpClient.json.encodeToString(trimmed)).apply()
         }
@@ -138,23 +171,31 @@ class LocalStorage(context: Context) {
     }
 
     fun removeFromHistory(movieKey: String) {
-        val updated = _history.value.filterNot { it.movie.uniqueKey == movieKey }
-        _history.value = updated
+        val updated = synchronized(stateLock) {
+            val next = _history.value.filterNot { it.movie.uniqueKey == movieKey }
+            _history.value = next
+            next
+        }
         ioScope.launch {
             prefs.edit().putString(KEY_HISTORY, HttpClient.json.encodeToString(updated)).apply()
         }
     }
 
     fun clearHistory() {
-        _history.value = emptyList()
+        synchronized(stateLock) {
+            _history.value = emptyList()
+        }
         ioScope.launch {
             prefs.edit().remove(KEY_HISTORY).apply()
         }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_settings.value)
-        _settings.value = updated
+        val updated = synchronized(stateLock) {
+            val next = transform(_settings.value)
+            _settings.value = next
+            next
+        }
         ioScope.launch {
             prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(updated)).apply()
         }
@@ -162,7 +203,9 @@ class LocalStorage(context: Context) {
 
     fun resetSettings() {
         val defaults = AppSettings()
-        _settings.value = defaults
+        synchronized(stateLock) {
+            _settings.value = defaults
+        }
         ioScope.launch {
             prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(defaults)).apply()
         }
@@ -193,6 +236,16 @@ class LocalStorage(context: Context) {
         return if (last != null) listOf(last) else emptyList()
     }
 
+    private fun randomHex(byteCount: Int): String {
+        val bytes = ByteArray(byteCount)
+        SecureRandom().nextBytes(bytes)
+        val sb = StringBuilder(byteCount * 2)
+        for (b in bytes) {
+            sb.append(String.format("%02x", b.toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+
     private fun loadSettings(): AppSettings {
         val raw = prefs.getString(KEY_SETTINGS, null) ?: return AppSettings()
         val decoded = runCatching { HttpClient.json.decodeFromString<AppSettings>(raw) }
@@ -216,6 +269,8 @@ class LocalStorage(context: Context) {
         private const val KEY_FAV_CHANNELS = "fav_channels_v1"
         private const val KEY_LAST_CHANNEL_ID = "last_channel_id_v1"
         private const val KEY_RECENT_CHANNELS = "recent_channels_v1"
+        private const val KEY_REMOTE_ROOM = "tv_remote_room_v1"
+        private const val KEY_REMOTE_TOKEN = "tv_remote_token_v1"
         private const val MAX_HISTORY = 40
         private const val MAX_RECENT_CHANNELS = 8
         private const val CURRENT_SCHEMA_VERSION = 12

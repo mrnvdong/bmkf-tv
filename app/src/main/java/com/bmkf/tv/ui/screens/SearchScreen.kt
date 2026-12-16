@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -117,6 +118,7 @@ fun SearchScreen(
     homeSections: List<HomeSection> = emptyList(),
     initialQuery: String = "",
     onBack: () -> Unit,
+    onOpenVoice: (() -> Unit)? = null,
     onPlayChannel: (LiveChannel) -> Unit,
     onPlaySport: (MovieItem) -> Unit,
     onOpenMovieDetail: (MovieItem) -> Unit
@@ -330,6 +332,15 @@ fun SearchScreen(
                 }
             )
 
+            if (onOpenVoice != null) {
+                TvActionButton(
+                    label = "Nói",
+                    icon = Icons.Rounded.Mic,
+                    primary = false,
+                    onClick = onOpenVoice
+                )
+            }
+
             if (query.isNotEmpty()) {
                 TvActionButton(
                     label = "Xóa",
@@ -393,7 +404,7 @@ fun SearchScreen(
                                 )
                             }
                             items(idleFeaturedChannels, key = { "idle_ch_${it.id}" }) { ch ->
-                                val nowProg = remember(ch.id, epgMap) { app.liveTvRepository.nowNextFor(ch).now }
+                                val nowProg = remember(ch.tvgId, ch.id, epgMap) { app.liveTvRepository.nowNextFor(ch).now }
                                 AppleTvChannelCard(
                                     channel = ch,
                                     nowProgram = nowProg,
@@ -447,7 +458,7 @@ fun SearchScreen(
                                 )
                             }
                             items(channelResults, key = { "res_ch_${it.id}" }) { ch ->
-                                val nowProg = remember(ch.id, epgMap) { app.liveTvRepository.nowNextFor(ch).now }
+                                val nowProg = remember(ch.tvgId, ch.id, epgMap) { app.liveTvRepository.nowNextFor(ch).now }
                                 AppleTvChannelCard(
                                     channel = ch,
                                     nowProgram = nowProg,

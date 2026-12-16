@@ -106,7 +106,9 @@ import com.bmkf.tv.data.livetv.ResolvedLiveStream
 import com.bmkf.tv.data.livetv.ResolvedStreamType
 import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.LiveStreamMirror
+import com.bmkf.tv.data.model.VoiceIntent
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.voice.VietnameseIntentParser
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.ChannelLogoBadge
 import com.bmkf.tv.ui.theme.BmkfTvTheme
@@ -493,6 +495,7 @@ private fun LiveTvHudScreen(
         activeMirrorIdx = 0
         activeResolvedType = null
         app.storage.saveLastChannelId(channel.id)
+        app.updateRemoteNowPlaying("Live TV: ${channel.name}")
         epgVisible = true
         hudInteractionTick++
         tuneFromMirrorIndex(channel, ordered, startIndex = 0)
@@ -605,6 +608,66 @@ private fun LiveTvHudScreen(
                 val nextIdx = (activeMirrorIdx + 1) % activeMirrors.size
                 toastMessage = "Nguồn ${activeMirrorIdx + 1} nghẽn sóng · Tự chuyển nguồn ${nextIdx + 1}/${activeMirrors.size} (${activeMirrors[nextIdx].sourceLabel})"
                 tuneFromMirrorIndex(ch, activeMirrors, nextIdx)
+            }
+        }
+    }
+
+    // Live LAN/HTTPS Phone Remote D-Pad & Channel keys while watching TV
+    LaunchedEffect(Unit) {
+        app.incomingRemoteKeys.collect { key ->
+            when (key) {
+                "HOME" -> onExitToHome()
+                "BACK" -> {
+                    if (drawerVisible) drawerVisible = false else onExitToHome()
+                }
+                "CH_UP", "UP" -> {
+                    if (!drawerVisible) zapRelative(-1)
+                }
+                "CH_DOWN", "DOWN" -> {
+                    if (!drawerVisible) zapRelative(1)
+                }
+                "OK", "MENU", "LEFT" -> {
+                    drawerVisible = !drawerVisible
+                    epgVisible = true
+                    hudInteractionTick++
+                }
+                "RIGHT" -> {
+                    if (!drawerVisible) switchToNextMirrorManually()
+                }
+                "PLAY_PAUSE" -> {
+                    if (player.isPlaying) player.pause() else player.play()
+                    epgVisible = true
+                    hudInteractionTick++
+                }
+            }
+        }
+    }
+
+    // Live LAN Voice commands while watching TV
+    LaunchedEffect(Unit) {
+        app.incomingVoiceCommands.collect { transcript ->
+            val intent = VietnameseIntentParser.parse(
+                rawTranscript = transcript,
+                channels = allChannels,
+                installedApps = emptyList()
+            )
+            when (intent) {
+                is VoiceIntent.OpenChannel -> {
+                    toastMessage = "Giọng nói: Mở ${intent.channel.name}"
+                    drawerVisible = false
+                    selectAndPlay(intent.channel)
+                }
+                is VoiceIntent.OpenChannelNumber -> {
+                    visibleChannels.firstOrNull { it.number == intent.number }?.let { ch ->
+                        toastMessage = "Giọng nói: Kênh ${ch.number} · ${ch.name}"
+                        drawerVisible = false
+                        selectAndPlay(ch)
+                    }
+                }
+                is VoiceIntent.ChannelStep -> zapRelative(intent.delta)
+                is VoiceIntent.VolumeStep -> onVolumeStep(intent.delta)
+                VoiceIntent.GoHome -> onExitToHome()
+                else -> Unit
             }
         }
     }

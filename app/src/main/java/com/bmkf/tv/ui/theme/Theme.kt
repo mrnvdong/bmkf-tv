@@ -13,6 +13,7 @@ val CinemaSurfaceFocused = Color(0xFF22293B)
 
 val CinemaGlass = Color(0xE6151822)
 val CinemaGlassStrong = Color(0xF410131B)
+val CinemaDockGlass = Color(0x6B1C202C)
 val CinemaGlassPill = Color(0xB3171B26)
 val CinemaGlassRim = Color(0x26FFFFFF)
 
@@ -25,6 +26,7 @@ val CinemaAccent = Color(0xFFE50914)
 val CinemaLiveRed = Color(0xFFFF3B30)
 val CinemaGold = Color(0xFFF5C518)
 val CinemaLiveGreen = Color(0xFF30D158)
+val CinemaVoiceBlue = Color(0xFF38BDF8)
 
 // Crisp 10-foot TV Typography Hierarchy (>= 7:1 primary, >= 4.8:1 muted contrast)
 val CinemaTextPrimary = Color(0xFFF8FAFC)
@@ -35,15 +37,12 @@ val CinemaBorderSubtle = Color(0xFF232838)
 private val CinemaColorScheme = darkColorScheme(
     primary = Color.White,
     onPrimary = CinemaBackground,
-    secondary = CinemaLiveRed,
-    onSecondary = Color.White,
-    tertiary = CinemaGold,
-    onTertiary = CinemaBackground,
+    secondary = CinemaTextSecondary,
     background = CinemaBackground,
-    onBackground = CinemaTextPrimary,
     surface = CinemaSurface,
-    onSurface = CinemaTextPrimary,
     surfaceVariant = CinemaSurfaceElevated,
+    onBackground = CinemaTextPrimary,
+    onSurface = CinemaTextPrimary,
     onSurfaceVariant = CinemaTextSecondary,
     outline = CinemaBorderSubtle
 )

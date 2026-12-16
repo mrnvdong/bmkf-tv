@@ -2,7 +2,16 @@ package com.bmkf.tv
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.graphics.Bitmap
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.util.Log
 import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -15,12 +24,29 @@ import com.bmkf.tv.data.repository.MovieRepository
 import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.storage.LocalStorage
 import com.bmkf.tv.data.update.AppUpdateManager
+import com.bmkf.tv.data.voice.CloudTvRemoteClient
+import com.bmkf.tv.data.voice.LanVoiceBridgeServer
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+enum class TvNetworkKind {
+    ETHERNET,
+    WIFI,
+    OTHER,
+    OFFLINE
+}
 
 class BmkfTvApp : Application(), ImageLoaderFactory {
 
@@ -36,7 +62,46 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     lateinit var updateManager: AppUpdateManager
         private set
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, err ->
+            Log.w(TAG, "Uncaught background error", err)
+        }
+    )
+
+    private val _incomingVoiceCommands = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val incomingVoiceCommands: SharedFlow<String> = _incomingVoiceCommands.asSharedFlow()
+
+    private val _incomingRemoteKeys = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val incomingRemoteKeys: SharedFlow<String> = _incomingRemoteKeys.asSharedFlow()
+
+    private val _lanBridgeUrl = MutableStateFlow<String?>(null)
+    val lanBridgeUrl: StateFlow<String?> = _lanBridgeUrl.asStateFlow()
+
+    private val _cloudRemoteUrl = MutableStateFlow<String?>(null)
+    val cloudRemoteUrl: StateFlow<String?> = _cloudRemoteUrl.asStateFlow()
+
+    private val _cloudRemoteConnected = MutableStateFlow(false)
+    val cloudRemoteConnected: StateFlow<Boolean> = _cloudRemoteConnected.asStateFlow()
+
+    private val _preferredRemoteUrl = MutableStateFlow<String?>(null)
+    val preferredRemoteUrl: StateFlow<String?> = _preferredRemoteUrl.asStateFlow()
+
+    private val _networkKind = MutableStateFlow(TvNetworkKind.OFFLINE)
+    val networkKind: StateFlow<TvNetworkKind> = _networkKind.asStateFlow()
+
+    private val _wifiReconnecting = MutableStateFlow(false)
+    val wifiReconnecting: StateFlow<Boolean> = _wifiReconnecting.asStateFlow()
+
+    private var lanBridgeServer: LanVoiceBridgeServer? = null
+    private var cloudRemoteClient: CloudTvRemoteClient? = null
+    private var cloudObserveJob: Job? = null
+    private val wifiLock = Any()
+    private var wifiHealJob: Job? = null
+    private var wifiHealAttempts = 0
+    private var hadOnlineNetwork = false
+
+    @Volatile
+    var hasAutoStartedLiveTv: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -45,8 +110,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         liveTvRepository = LiveTvRepository(this, storage)
         updateManager = AppUpdateManager(this, storage)
         liveTvRepository.startPeriodicEpgRefresh(appScope)
+        observeNetworkConnectivity()
 
-        // Periodic 15-minute background sync for healed domains + Note 8 4-domain speed telemetry
+        // Periodic 15-minute background sync for healed domains, Note 8 speed telemetry & OTA auto-scan
         appScope.launch {
             while (isActive) {
                 val res = runCatching { SourceDirectorySync.syncNow(storage) }.getOrNull()
@@ -63,6 +129,198 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         }
         appScope.launch {
             runCatching { liveTvRepository.loadInitialIfNeeded() }
+        }
+
+        syncLanVoiceBridgeState(storage.settings.value.lanVoiceBridgeEnabled)
+    }
+
+    private fun observeNetworkConnectivity() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        publishNetworkState()
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    publishNetworkState()
+                    cloudRemoteClient?.reconnectIfNeeded()
+                }
+
+                override fun onLost(network: Network) {
+                    publishNetworkState()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    publishNetworkState()
+                }
+            })
+        }
+    }
+
+    private fun publishNetworkState() {
+        val kind = networkKindFromManager()
+        _networkKind.value = kind
+        refreshRemoteAddresses()
+        synchronized(wifiLock) {
+            if (kind == TvNetworkKind.OFFLINE) {
+                val wifiEnabled = runCatching {
+                    (getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled == true
+                }.getOrDefault(false)
+                if (hadOnlineNetwork || wifiEnabled) scheduleWifiHealLocked()
+            } else {
+                hadOnlineNetwork = true
+                wifiHealAttempts = 0
+                wifiHealJob?.cancel()
+                wifiHealJob = null
+                _wifiReconnecting.value = false
+            }
+        }
+    }
+
+    private fun scheduleWifiHealLocked() {
+        if (wifiHealJob?.isActive == true) return
+        wifiHealJob = appScope.launch {
+            delay(WIFI_HEAL_INITIAL_DELAY_MS)
+            val wm = getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return@launch
+            while (_networkKind.value == TvNetworkKind.OFFLINE) {
+                val attempt = synchronized(wifiLock) {
+                    if (wifiHealAttempts >= WIFI_HEAL_MAX_ATTEMPTS) return@synchronized -1
+                    wifiHealAttempts += 1
+                    wifiHealAttempts
+                }
+                if (attempt < 0) break
+                _wifiReconnecting.value = true
+                val healed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { wm.reconnect() }.getOrDefault(false)
+                } else {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        wm.setWifiEnabled(false)
+                    }
+                    delay(WIFI_TOGGLE_GAP_MS)
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        wm.setWifiEnabled(true)
+                    }.getOrDefault(false)
+                }
+                if (!healed) Log.w(TAG, "Wi-Fi watchdog: heal call failed")
+                delay(WIFI_HEAL_RETRY_DELAY_MS)
+            }
+            _wifiReconnecting.value = false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun networkKindFromManager(): TvNetworkKind {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return TvNetworkKind.OFFLINE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val active = cm.activeNetwork ?: return TvNetworkKind.OFFLINE
+            val caps = cm.getNetworkCapabilities(active) ?: return TvNetworkKind.OFFLINE
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return TvNetworkKind.OFFLINE
+            return when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> TvNetworkKind.ETHERNET
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> TvNetworkKind.WIFI
+                else -> TvNetworkKind.OTHER
+            }
+        }
+        val info = cm.activeNetworkInfo ?: return TvNetworkKind.OFFLINE
+        if (!info.isConnected) return TvNetworkKind.OFFLINE
+        return when (info.type) {
+            ConnectivityManager.TYPE_ETHERNET -> TvNetworkKind.ETHERNET
+            ConnectivityManager.TYPE_WIFI -> TvNetworkKind.WIFI
+            else -> TvNetworkKind.OTHER
+        }
+    }
+
+    private fun refreshRemoteAddresses() {
+        val lan = lanBridgeServer?.currentUrl()
+        _lanBridgeUrl.value = lan
+        val cloudUrl = _cloudRemoteUrl.value
+        _preferredRemoteUrl.value = if (_cloudRemoteConnected.value && !cloudUrl.isNullOrBlank()) {
+            cloudUrl
+        } else {
+            cloudUrl ?: lan
+        }
+    }
+
+    private fun handleIncomingRemoteKey(key: String) {
+        val normalized = key.trim().uppercase()
+        when (normalized) {
+            "VOL_UP" -> adjustSystemVolume(1)
+            "VOL_DOWN" -> adjustSystemVolume(-1)
+            "MUTE" -> adjustSystemVolume(0)
+            else -> _incomingRemoteKeys.tryEmit(normalized)
+        }
+    }
+
+    private fun adjustSystemVolume(delta: Int) {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        when {
+            delta > 0 -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            delta < 0 -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            else -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+        }
+    }
+
+    fun updateRemoteNowPlaying(label: String) {
+        cloudRemoteClient?.updateNowPlaying(label)
+    }
+
+    fun syncLanVoiceBridgeState(enabled: Boolean) {
+        if (enabled) {
+            if (lanBridgeServer == null) {
+                val server = LanVoiceBridgeServer(
+                    onCommandReceived = { transcript ->
+                        _incomingVoiceCommands.tryEmit(transcript)
+                    },
+                    onKeyReceived = { key ->
+                        handleIncomingRemoteKey(key)
+                    }
+                )
+                lanBridgeServer = server
+                _lanBridgeUrl.value = server.start()
+            } else {
+                _lanBridgeUrl.value = lanBridgeServer?.currentUrl()
+            }
+
+            if (cloudRemoteClient == null) {
+                val (room, token) = storage.getOrCreateTvRemoteCredentials()
+                val client = CloudTvRemoteClient(
+                    roomId = room,
+                    token = token,
+                    deviceName = "BMKF TV",
+                    onVoiceCommand = { transcript ->
+                        _incomingVoiceCommands.tryEmit(transcript)
+                    },
+                    onRemoteKey = { key ->
+                        handleIncomingRemoteKey(key)
+                    }
+                )
+                cloudRemoteClient = client
+                _cloudRemoteUrl.value = client.webRemoteUrl
+                cloudObserveJob?.cancel()
+                cloudObserveJob = appScope.launch {
+                    client.connected.collect { online ->
+                        _cloudRemoteConnected.value = online
+                        refreshRemoteAddresses()
+                    }
+                }
+                client.start()
+            }
+            refreshRemoteAddresses()
+        } else {
+            lanBridgeServer?.stop()
+            lanBridgeServer = null
+            _lanBridgeUrl.value = null
+
+            cloudObserveJob?.cancel()
+            cloudObserveJob = null
+            cloudRemoteClient?.stop()
+            cloudRemoteClient = null
+            _cloudRemoteConnected.value = false
+            _cloudRemoteUrl.value = null
+            _preferredRemoteUrl.value = null
         }
     }
 
@@ -96,5 +354,13 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
             repository.trimCaches()
             liveTvRepository.trimCaches()
         }
+    }
+
+    private companion object {
+        const val TAG = "BmkfTvApp"
+        const val WIFI_HEAL_INITIAL_DELAY_MS = 45_000L
+        const val WIFI_HEAL_RETRY_DELAY_MS = 15_000L
+        const val WIFI_HEAL_MAX_ATTEMPTS = 3
+        const val WIFI_TOGGLE_GAP_MS = 1_500L
     }
 }

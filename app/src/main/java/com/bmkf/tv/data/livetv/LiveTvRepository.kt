@@ -133,7 +133,7 @@ class LiveTvRepository(
     suspend fun refreshPlaylist(force: Boolean = true) {
         if (!playlistRefreshing.compareAndSet(false, true)) return
         try {
-            if (_allChannels.value.isEmpty()) _isLoading.value = true
+            if (_allChannels.value.size <= 70) _isLoading.value = true
             _errorMessage.value = null
             if (force) failedMirrorUrls.clear()
 

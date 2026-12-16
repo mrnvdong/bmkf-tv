@@ -93,7 +93,9 @@ fun HomeScreen(
     val allChannels by app.liveTvRepository.allChannels.collectAsState()
     val epgMap by app.liveTvRepository.epgByChannel.collectAsState()
     val favoriteChannelIds by app.storage.favoriteChannelIds.collectAsState()
+    val recentChannelIds by app.storage.recentChannelIds.collectAsState()
     val favChannelSet = remember(favoriteChannelIds) { favoriteChannelIds.toSet() }
+    val recentChannelSet = remember(recentChannelIds) { recentChannelIds.toSet() }
 
     // Strictly filter out Sport TV matches from movie Continue Watching shelf!
     val vodHistory = remember(rawHistory, settings.hideAdultContent) {
@@ -103,18 +105,21 @@ fun HomeScreen(
         }
     }
 
-    val featuredChannels = remember(allChannels, settings.hideAdultContent) {
+    val featuredChannels = remember(allChannels, settings.hideAdultContent, recentChannelIds, favoriteChannelIds) {
         val visible = app.liveTvRepository.visibleChannels(showAll = false)
         if (visible.isEmpty()) emptyList()
         else {
             val byId = visible.associateBy { it.id }
-            val picked = FEATURED_TV_IDS.mapNotNull { byId[it] }.toMutableList()
-            if (picked.size < 10) {
+            val picked = LinkedHashMap<String, LiveChannel>()
+            recentChannelIds.forEach { id -> byId[id]?.let { picked.putIfAbsent(it.id, it) } }
+            favoriteChannelIds.forEach { id -> byId[id]?.let { picked.putIfAbsent(it.id, it) } }
+            FEATURED_TV_IDS.forEach { id -> byId[id]?.let { picked.putIfAbsent(it.id, it) } }
+            if (picked.size < 12) {
                 visible.forEach { ch ->
-                    if (picked.size < 10 && picked.none { it.id == ch.id }) picked += ch
+                    if (picked.size < 12) picked.putIfAbsent(ch.id, ch)
                 }
             }
-            picked
+            picked.values.take(12).toList()
         }
     }
 
@@ -353,13 +358,14 @@ fun HomeScreen(
                                         items = featuredChannels,
                                         key = { _, ch -> "home_tv_${ch.id}" }
                                     ) { _, channel ->
-                                        val nowProg = remember(channel.tvgId, epgMap) {
+                                        val nowProg = remember(channel.tvgId, channel.id, epgMap) {
                                             app.liveTvRepository.nowNextFor(channel).now
                                         }
                                         AppleTvChannelCard(
                                             channel = channel,
                                             nowProgram = nowProg,
                                             isFavorite = channel.id in favChannelSet,
+                                            isRecent = channel.id in recentChannelSet,
                                             cardWidth = 196.dp,
                                             onClick = { onPlayLiveChannel(channel) }
                                         )

@@ -1467,7 +1467,7 @@ private fun TvPlayerHudOverlay(
         }
 
         // Leaf 60fps AI Vietsub Cinema Overlay (recomposes ONLY when active dialogue cue changes!)
-        if (subtitlesEnabled && aiDisplayMode != null && !isPureLive) {
+        if (subtitlesEnabled && aiDisplayMode != null && !isPureLive && activeSheet == TvosPlayerSheet.NONE) {
             AiSubtitleCaptionOverlay(
                 exoPlayer = exoPlayer,
                 aiController = aiController,
@@ -2471,6 +2471,7 @@ private fun TvosSheetCheckCard(
                 text = subtitle,
                 color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
                 fontSize = 11.5.sp,
+                lineHeight = 15.5.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
@@ -2676,7 +2677,7 @@ private fun AiSubtitleCaptionOverlay(
             .padding(
                 start = 72.dp,
                 end = 72.dp,
-                bottom = if (elevatedForHud) 126.dp else 32.dp
+                bottom = if (elevatedForHud) 138.dp else 32.dp
             ),
         contentAlignment = Alignment.BottomCenter
     ) {

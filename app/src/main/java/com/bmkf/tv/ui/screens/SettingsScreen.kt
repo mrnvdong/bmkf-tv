@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material3.Text
@@ -62,6 +63,7 @@ import com.bmkf.tv.BuildConfig
 import com.bmkf.tv.data.model.AppSettings
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.network.MovieSpeedRegistry
+import com.bmkf.tv.data.network.SourceCircuitState
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.update.OtaPhase
@@ -76,6 +78,7 @@ import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaLiveGreen
+import com.bmkf.tv.ui.theme.CinemaLiveRed
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaSurfaceFocused
 import com.bmkf.tv.ui.theme.CinemaTextMuted
@@ -105,6 +108,7 @@ fun SettingsScreen(
     app: BmkfTvApp,
     gridState: LazyGridState,
     contentFocusRequester: FocusRequester,
+    onOpenVoice: (() -> Unit)? = null,
     onInvalidateCaches: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -112,10 +116,14 @@ fun SettingsScreen(
     val storage = app.storage
     val settings by storage.settings.collectAsState()
     val speedSnap by MovieSpeedRegistry.snapshot.collectAsState()
+    val sourceHealth by app.repository.sourceHealth.collectAsState()
+    val lanUrl by app.lanBridgeUrl.collectAsState()
+    val cloudConnected by app.cloudRemoteConnected.collectAsState()
     val otaPhase by app.updateManager.phase.collectAsState()
     val otaRelease by app.updateManager.availableRelease.collectAsState()
 
     var isSyncing by remember { mutableStateOf(false) }
+    var showSourceDiagnostics by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 56.dp, bottomMargin = 32.dp)
@@ -170,6 +178,14 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (onOpenVoice != null) {
+                                TvActionButton(
+                                    label = "Mic & QR",
+                                    icon = Icons.Rounded.Mic,
+                                    primary = false,
+                                    onClick = onOpenVoice
+                                )
+                            }
                             TvActionButton(
                                 label = when {
                                     otaPhase is OtaPhase.Checking -> "Đang kiểm tra…"
@@ -415,6 +431,18 @@ fun SettingsScreen(
                 )
             }
 
+            item(key = "opt_autostart_tv") {
+                SettingBentoCard(
+                    title = "Tự mở Truyền hình khi khởi động",
+                    subtitle = "Vào thẳng kênh TV xem gần nhất khi bật BMKF TV (tiện cho ông bà)",
+                    valueLabel = if (settings.autoStartLiveTv) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.autoStartLiveTv,
+                    onClick = {
+                        storage.updateSettings { it.copy(autoStartLiveTv = !it.autoStartLiveTv) }
+                    }
+                )
+            }
+
             // 3. Section 2: OTA Update, Live TV & Multi-Source Content Providers
             item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "heading_sources") {
                 BentoSectionHeading(
@@ -437,6 +465,86 @@ fun SettingsScreen(
                         }
                     }
                 )
+            }
+
+            item(key = "opt_voice_qr_remote") {
+                SettingBentoCard(
+                    title = "Remote Giọng nói HTTPS & Wi-Fi (QR)",
+                    subtitle = when {
+                        !settings.lanVoiceBridgeEnabled -> "Chỉ dùng Micro trên điều khiển Bluetooth TV"
+                        cloudConnected -> "Trực tuyến qua box.nguyendong.cv/tv-remote (mã phòng riêng)"
+                        else -> "Mạng Wi-Fi nội bộ (${lanUrl ?: "cổng 8788"})"
+                    },
+                    valueLabel = if (settings.lanVoiceBridgeEnabled) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.lanVoiceBridgeEnabled,
+                    onClick = {
+                        val next = !settings.lanVoiceBridgeEnabled
+                        storage.updateSettings { it.copy(lanVoiceBridgeEnabled = next) }
+                        app.syncLanVoiceBridgeState(next)
+                    }
+                )
+            }
+
+            item(key = "opt_source_diagnostics") {
+                val healthyCount = remember(sourceHealth) {
+                    SourceId.entries.count { sourceHealth[it]?.state != SourceCircuitState.OPEN }
+                }
+                SettingBentoCard(
+                    title = "Chẩn đoán Sức khỏe Nguồn ($healthyCount/${SourceId.entries.size} sẵn sàng)",
+                    subtitle = if (showSourceDiagnostics) {
+                        "Nhấn OK để ẩn chi tiết độ trễ TTFB & trạng thái Circuit Breaker"
+                    } else {
+                        "Nhấn OK để xem chi tiết độ trễ ms & tốc độ Mbps từng máy chủ"
+                    },
+                    valueLabel = if (showSourceDiagnostics) "Thu gọn" else "Chi tiết",
+                    isToggleOn = if (showSourceDiagnostics) true else null,
+                    onClick = { showSourceDiagnostics = !showSourceDiagnostics }
+                )
+            }
+
+            if (showSourceDiagnostics) {
+                item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "source_diagnostics_strip") {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(SourceId.entries, key = { "diag_${it.name}" }) { srcId ->
+                            val snap = sourceHealth[srcId]
+                            val speedMetric = speedSnap.metrics[srcId]
+                            val measuredMbps = MovieSpeedRegistry.measuredMbpsLabel(srcId)
+                            val accentColor = when {
+                                snap?.state == SourceCircuitState.OPEN || speedMetric?.ok == false -> CinemaLiveRed
+                                snap?.state == SourceCircuitState.DEGRADED || speedMetric?.tier == "slow" -> CinemaGold
+                                else -> CinemaLiveGreen
+                            }
+                            val statusNote = when {
+                                snap?.state == SourceCircuitState.OPEN -> "Tạm né"
+                                speedMetric?.isMeasured == true && !speedMetric.ok -> "Lỗi CDN"
+                                measuredMbps != null && (snap?.lastLatencyMs ?: 0L) > 0L -> "$measuredMbps · ${snap!!.lastLatencyMs}ms"
+                                measuredMbps != null && (speedMetric?.streamTtfbMs ?: 0L) > 0L -> "$measuredMbps · ${speedMetric!!.streamTtfbMs}ms"
+                                measuredMbps != null -> measuredMbps
+                                snap == null -> "Sẵn sàng"
+                                snap.state == SourceCircuitState.DEGRADED -> "Chậm (${snap.consecutiveFailures})"
+                                snap.lastLatencyMs > 0L -> "${snap.lastLatencyMs}ms"
+                                else -> "Khỏe"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(BentoValuePillShape)
+                                    .background(CinemaSurface)
+                                    .border(1.dp, CinemaBorderSubtle, BentoValuePillShape)
+                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                SourceBadge(source = srcId, compact = true)
+                                Text(
+                                    text = statusNote,
+                                    color = accentColor,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             item(key = "opt_vmttv_dedup") {
