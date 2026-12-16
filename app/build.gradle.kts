@@ -28,8 +28,8 @@ android {
         applicationId = "com.bmkf.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 24
-        versionName = "4.0.0"
+        versionCode = 25
+        versionName = "4.0.1"
 
         buildConfigField("String", "DEFAULT_SHOWBOX_MANIFEST_URL", "\"${localProp("bmkf.showbox.manifestUrl")}\"")
         buildConfigField("String", "DEFAULT_HIGHFLY_SPORT_URL", "\"${localProp("bmkf.highfly.manifestUrl")}\"")

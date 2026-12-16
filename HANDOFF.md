@@ -1,15 +1,17 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói & AI Dịch Phụ đề Việt)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-16` — **Phiên bản:** `v4.0.0` (`versionCode = 24`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
+- **Ngày cập nhật:** `2026-12-16` — **Phiên bản:** `v4.0.1` (`versionCode = 25`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
 - **Build, Test & Unslop Audit (`colab-build-guard` trần 5 phút + dọn sạch daemon):**
   - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`)**.
-  - **`68/68` Unit Tests Suite (`67` active + `1` optional liveSmoke skipped, `0` failed)** + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v4.0.0-release.apk` (**`4.0 MB`**, SHA-256 `6534361ec27990f5...`).
+  - **`68/68` Unit Tests Suite (`67` active + `1` optional liveSmoke skipped, `0` failed)** + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v4.0.1-release.apk` (**`4.6 MB`**, SHA-256 `3d4029f10994cfd321a194cfb501b925383aeba58d992f2b591f5850981eaffc`).
 - **Triển khai & Kiểm định thực tế trên VINATV 4K (`192.168.1.31:5555`, Android 9 / SDK 28, ARM Mali-470 MP OpenGL ES 2.0):**
-  - Đã cài đặt trực tiếp `v4.0.0` (`0` crash, Visual QA `PASS (SHIP)` trên cả khung hình `1080P → 2K`, đổi phụ đề `0ms` và đổi Server giữ đúng mốc `02:31`), xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK lên Telegram `@nguyendong1988` (`message_id: 1281`).
+  - Đã cài đặt trực tiếp `v4.0.1` (`0` crash, Visual QA `PASS / SHIP` `9.8/10` cho bộ Banner 16:9 & Adaptive Icon mới trên lưới Android TV), xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK lên Telegram `@nguyendong1988`.
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
 ## 2. Đã hoàn thành
+- **`v4.0.1` — Thiết kế lại Bộ TV Banner 16:9 & Adaptive App Icon Chuẩn Apple TV+ tvOS 18 Obsidian Glass (`res/drawable-xhdpi/tv_banner.png`, `res/drawable-xxhdpi/tv_banner.png`, `res/drawable-xxhdpi/ic_launcher_*_art.png`, `res/mipmap-*/ic_launcher*.png`):**
+  - Kết xuất siêu lấy mẫu `4×` (`2560×1440` & `1024×1024`) bằng CoreGraphics + CoreText (`SF Pro Display Heavy/Bold` kèm tinh chỉnh quang học pair-kerning `K–F`): nền Titan Obsidian đa lớp ánh sáng môi trường kết hợp biểu tượng **Squircle Play Jewel đỏ điện ảnh (`#E50914`)**, chữ **`BMKF`** sắc nét và viên nang kính mờ **`TV`** căn đúng tâm nắp chữ, đồng bộ đầy đủ cả Banner Leanback `16:9` lẫn Adaptive/Round/Square Icon.
 - **`v4.0.0` — Đại tu Trình phát Điện ảnh: Đổi Phụ đề `0ms` Không Reload, Giữ Chính xác Mốc Thời gian Khi Đổi Nguồn & Nâng nét Video AI GPU CAS (`TvPlayerActivity.kt`, `VideoSuperResolution.kt`, `PlayerResumeGuard.kt`, `AiSubtitleEngine.kt`, `Models.kt`, `SettingsScreen.kt`):**
   - **Đổi / tắt / đồng bộ phụ đề `0.00ms` hoàn toàn không tải lại video:** Tách toàn bộ phụ đề rời (`.srt`/`.vtt` + AI Vietsub) sang bộ đệm RAM `directTrackCueCache` + lớp vẽ `AiSubtitleCaptionOverlay` 60fps và điều khiển phụ đề nhúng MKV/HLS qua `TrackSelectionOverride` (không bao giờ gọi lại `prepareStream`), bổ sung thanh **`Đồng bộ lệch phụ đề (-15s..+15s, bước ±0.5s)`** & **`Cỡ chữ trực tiếp`** ngay trong bảng Phụ đề.
   - **Giữ chính xác từng giây đang xem khi đổi Server / Nguồn phát (`PlayerResumeGuard`):** Khóa an toàn vị trí xem thực tế (`confirmedPositionMs` + `pendingSeekMs`), không bị ghi đè về `00:00` khi luồng cũ đơ/lỗi/`stop()`, nạp trực tiếp `setMediaSource(mediaSource, startPositionMs)` kèm kiểm chứng cưỡng bức `seekTo` ngay tại `STATE_READY` cho các máy chủ HLS bướng bỉnh, đồng thời đưa thanh chọn nhanh toàn bộ **Máy chủ** lên ngay đầu tab **`Nguồn phát`** + nút bỏ qua mở đầu **`+85s`**.
