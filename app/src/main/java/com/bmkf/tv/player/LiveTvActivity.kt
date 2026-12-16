@@ -159,6 +159,7 @@ class LiveTvActivity : AppCompatActivity() {
     private var activeGlSurface: Surface? = null
     private var activeGlBoundPlayer: ExoPlayer? = null
     private var glHardwareUnsupported: Boolean = false
+    private var hostGpuTier: GpuPerformanceTier = GpuPerformanceTier.MODERN_GLES3
     private var activeUpscaleMode: VideoUpscaleMode = VideoUpscaleMode.FHD_1080P
     private var activeVideoSize: VideoSize = VideoSize.UNKNOWN
     private var activeContentType: UpscaleContentType = UpscaleContentType.LIVE_TV
@@ -184,6 +185,7 @@ class LiveTvActivity : AppCompatActivity() {
         val safeColor = settings.safeColorMode
         val deviceSupportsDv = VideoColorGuard.deviceSupportsDolbyVision(this)
         activeUpscaleMode = settings.defaultUpscaleMode
+        hostGpuTier = VideoSuperResolutionMath.detectDeviceGpuTier(this)
 
         val player = buildLiveExoPlayer(blockDolbyVision = safeColor && !deviceSupportsDv)
         exoPlayer = player
@@ -200,33 +202,35 @@ class LiveTvActivity : AppCompatActivity() {
             this.player = player
         }
 
-        val superResView = GlSuperResSurfaceView(
-            context = this,
-            onSurfaceReady = {
-                exoPlayer?.let { p -> syncLiveVideoUpscaleOutput(p) }
-            },
-            onGlFallbackRequired = {
-                glHardwareUnsupported = true
-                exoPlayer?.let { p -> syncLiveVideoUpscaleOutput(p) }
+        if (hostGpuTier == GpuPerformanceTier.MODERN_GLES3) {
+            val superResView = GlSuperResSurfaceView(
+                context = this,
+                onSurfaceReady = {
+                    exoPlayer?.let { p -> syncLiveVideoUpscaleOutput(p) }
+                },
+                onGlFallbackRequired = {
+                    glHardwareUnsupported = true
+                    exoPlayer?.let { p -> syncLiveVideoUpscaleOutput(p) }
+                }
+            ).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                visibility = View.GONE
             }
-        ).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            visibility = View.GONE
-        }
-        glSuperResView = superResView
-        val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
-        if (contentFrame != null) {
-            val videoIdx = playerView.videoSurfaceView?.let { contentFrame.indexOfChild(it) } ?: -1
-            if (videoIdx >= 0) {
-                contentFrame.addView(superResView, videoIdx + 1)
+            glSuperResView = superResView
+            val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
+            if (contentFrame != null) {
+                val videoIdx = playerView.videoSurfaceView?.let { contentFrame.indexOfChild(it) } ?: -1
+                if (videoIdx >= 0) {
+                    contentFrame.addView(superResView, videoIdx + 1)
+                } else {
+                    contentFrame.addView(superResView)
+                }
             } else {
-                contentFrame.addView(superResView)
+                playerView.addView(superResView)
             }
-        } else {
-            playerView.addView(superResView)
         }
         syncLiveVideoUpscaleOutput(player)
 
@@ -311,38 +315,48 @@ class LiveTvActivity : AppCompatActivity() {
             activeUpscaleMode
         }
 
+        val glView = glSuperResView
+        val effectiveTier = if (glHardwareUnsupported) {
+            GpuPerformanceTier.LEGACY_ES2_UTGARD
+        } else {
+            glView?.detectedGpuTier ?: hostGpuTier
+        }
         val params = VideoSuperResolutionMath.computeParams(
-            mode = effectiveMode,
+            mode = if (activeChannelBypassGl) VideoUpscaleMode.OFF else activeUpscaleMode,
             sourceWidth = activeVideoSize.width,
             sourceHeight = activeVideoSize.height,
             displayWidth = panelW,
             displayHeight = panelH,
             fallbackQualityHint = activeFallbackQuality,
-            contentType = activeContentType
+            contentType = activeContentType,
+            gpuTier = effectiveTier
         )
 
-        val glView = glSuperResView
-        if (params.active && glView != null) {
-            runCatching { glView.holder.setFixedSize(params.targetWidth, params.targetHeight) }
-            glView.updateUpscaleParameters(params, activeVideoSize.width, activeVideoSize.height)
+        VideoSuperResolutionPlayerHelper.applyUpscaleTrackPolicy(player, params)
+
+        val baseVideoSv = playerView.videoSurfaceView as? SurfaceView
+        if (params.useGlShaderOverlay && glView != null) {
             if (glView.visibility != View.VISIBLE) {
                 glView.visibility = View.VISIBLE
                 runCatching { glView.onResume() }
             }
+            glView.updateUpscaleParameters(params, activeVideoSize.width, activeVideoSize.height)
             val surf = glView.outputSurface
             if (surf != null && surf.isValid && (activeGlSurface !== surf || activeGlBoundPlayer !== player)) {
-                (playerView.videoSurfaceView as? SurfaceView)?.let { sv ->
+                baseVideoSv?.let { sv ->
                     runCatching { player.clearVideoSurfaceView(sv) }
+                    if (sv.visibility != View.GONE) sv.visibility = View.GONE
                 }
                 runCatching { player.setVideoSurface(surf) }
                 activeGlSurface = surf
                 activeGlBoundPlayer = player
             }
         } else {
-            if (activeGlSurface != null) {
+            if (activeGlSurface != null || baseVideoSv?.visibility == View.GONE) {
                 activeGlSurface?.let { surf -> runCatching { player.clearVideoSurface(surf) } }
                 activeGlSurface = null
-                (playerView.videoSurfaceView as? SurfaceView)?.let { sv ->
+                baseVideoSv?.let { sv ->
+                    if (sv.visibility != View.VISIBLE) sv.visibility = View.VISIBLE
                     runCatching { player.setVideoSurfaceView(sv) }
                 }
                 activeGlBoundPlayer = player
@@ -358,11 +372,12 @@ class LiveTvActivity : AppCompatActivity() {
     private fun buildLiveExoPlayer(blockDolbyVision: Boolean): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 1_800,
-                /* maxBufferMs = */ 14_000,
-                /* bufferForPlaybackMs = */ 700,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_400
+                /* minBufferMs = */ 6_000,
+                /* maxBufferMs = */ 22_000,
+                /* bufferForPlaybackMs = */ 1_200,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_400
             )
+            .setTargetBufferBytes(20 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -381,7 +396,12 @@ class LiveTvActivity : AppCompatActivity() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val trackSelector = VideoSuperResolutionPlayerHelper.createSmoothAdaptiveTrackSelector(this)
+        val bandwidthMeter = VideoSuperResolutionPlayerHelper.createHighClarityBandwidthMeter(this)
+
         return ExoPlayer.Builder(this, renderersFactory)
+            .setTrackSelector(trackSelector)
+            .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .build().apply {

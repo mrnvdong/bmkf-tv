@@ -4,6 +4,7 @@ import androidx.media3.common.Player
 import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.VideoUpscaleMode
+import com.bmkf.tv.player.GpuPerformanceTier
 import com.bmkf.tv.player.PlayerResumeGuard
 import com.bmkf.tv.player.UpscaleContentType
 import com.bmkf.tv.player.VideoSuperResolutionMath
@@ -167,5 +168,50 @@ class PlayerUpgradesTest {
         assertEquals(VideoUpscaleMode.SPORT_2K, VideoUpscaleMode.QHD_2K.next())
         assertEquals(VideoUpscaleMode.CINEMA_2K, VideoUpscaleMode.SPORT_2K.next())
         assertEquals(VideoUpscaleMode.OFF, VideoUpscaleMode.CINEMA_2K.next())
+    }
+
+    @Test
+    fun `Mali-470 Realtek Sideband VIP tier preserves zero-copy 4K60 hardware plane while GLES3 enables GL shader`() {
+        assertEquals(
+            GpuPerformanceTier.LEGACY_ES2_UTGARD,
+            VideoSuperResolutionMath.classifyGpuTier("Mali-470 MP", "OpenGL ES 2.0 13a3c4d", "rt51 rtd285o")
+        )
+        assertEquals(
+            GpuPerformanceTier.MODERN_GLES3,
+            VideoSuperResolutionMath.classifyGpuTier("Mali-G52 MC2", "OpenGL ES 3.2 v1.r32p1", "amlogic")
+        )
+
+        val mali470LiveSport = VideoSuperResolutionMath.computeParams(
+            mode = VideoUpscaleMode.SPORT_2K,
+            sourceWidth = 1280,
+            sourceHeight = 720,
+            displayWidth = 1920,
+            displayHeight = 1080,
+            contentType = UpscaleContentType.LIVE_SPORT,
+            gpuTier = GpuPerformanceTier.LEGACY_ES2_UTGARD
+        )
+        assertTrue(mali470LiveSport.active)
+        assertFalse(mali470LiveSport.useGlShaderOverlay)
+        assertEquals(3840, mali470LiveSport.maxTrackWidth)
+        assertEquals(2160, mali470LiveSport.maxTrackHeight)
+        assertEquals("720p → 2K SPORT", mali470LiveSport.hudResolutionBadge)
+
+        val gles3LiveSport = VideoSuperResolutionMath.computeParams(
+            mode = VideoUpscaleMode.SPORT_2K,
+            sourceWidth = 1280,
+            sourceHeight = 720,
+            displayWidth = 1920,
+            displayHeight = 1080,
+            contentType = UpscaleContentType.LIVE_SPORT,
+            gpuTier = GpuPerformanceTier.MODERN_GLES3
+        )
+        assertTrue(gles3LiveSport.active)
+        assertTrue(gles3LiveSport.useGlShaderOverlay)
+        assertEquals(3840, gles3LiveSport.maxTrackWidth)
+
+        val (scaledW, scaledH) = VideoSuperResolutionMath.scaleFboDimension(1366, 768, 0.84f)
+        assertEquals(0, scaledW % 2)
+        assertEquals(0, scaledH % 2)
+        assertTrue(scaledW in 960..1366)
     }
 }
