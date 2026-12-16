@@ -160,9 +160,14 @@ class MovieRepository(
 
     fun getCachedHomeIfValid(): List<HomeSection>? {
         val key = homeCacheKey()
-        return synchronized(this) {
+        val rawSections = synchronized(this) {
             val entry = cachedHome ?: return null
             if (cachedHomeKey == key && !isExpired(entry.timestampMs)) entry.value else null
+        } ?: return null
+        if (!hideAdult()) return rawSections
+        return rawSections.mapNotNull { sec ->
+            val clean = filterAdultMovies(sec.movies)
+            if (clean.isEmpty()) null else sec.copy(movies = clean)
         }
     }
 
@@ -413,9 +418,16 @@ class MovieRepository(
         val key = "${sourceId.name}|$catalogId|$page|${genre.orEmpty()}|$adultHidden"
         val ttl = if (sourceId == SourceId.SPORT_TV) SPORT_CACHE_TTL_MS else CACHE_TTL_MS
         if (!bypassCache) {
-            synchronized(this) {
+            val cachedValue = synchronized(this) {
                 val cached = catalogCache[key]
-                if (cached != null && !isExpired(cached.timestampMs, ttl)) return cached.value
+                if (cached != null && !isExpired(cached.timestampMs, ttl)) cached.value else null
+            }
+            if (cachedValue != null) {
+                return if (adultHidden) {
+                    cachedValue.copy(items = filterAdultMovies(cachedValue.items))
+                } else {
+                    cachedValue
+                }
             }
         }
         val rawPaged = provider(sourceId).getCatalog(catalogId, page, genre)
@@ -627,6 +639,11 @@ class MovieRepository(
         val cb = cbDeferred.await()
         val vs = vsDeferred.await()
 
+        val partnerDetectedAdult = listOfNotNull(kk, cb, vs).any(AdultContentFilter::isAdultDetail)
+        if (partnerDetectedAdult) {
+            AdultContentFilter.markSlugAsAdult(primary.item.id)
+        }
+
         val taggedPrimaryServers = primary.servers.map { srv ->
             tagServerWithSourceLabel(srv, primarySrc)
         }
@@ -652,6 +669,7 @@ class MovieRepository(
             .ifBlank { vs?.tmdbId.orEmpty() }
 
         primary.copy(
+            item = if (partnerDetectedAdult) primary.item.copy(isAdult = true) else primary.item,
             servers = taggedPrimaryServers + partnerServers,
             imdbId = enrichedImdb,
             tmdbId = enrichedTmdb

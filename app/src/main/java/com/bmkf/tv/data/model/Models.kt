@@ -296,7 +296,7 @@ val DEFAULT_KHOPHIM_API_KEY: String = BuildConfig.DEFAULT_KHOPHIM_API_KEY
 @Immutable
 @Serializable
 data class AppSettings(
-    val schemaVersion: Int = 12,
+    val schemaVersion: Int = 13,
     val enabledSources: Set<SourceId> = setOf(
         SourceId.KKPHIM,
         SourceId.VSMOV,
@@ -339,6 +339,7 @@ data class AppSettings(
     val safeColorMode: Boolean = true,
     val autoSwitchOnLag: Boolean = true,
     val hideAdultContent: Boolean = true,
+    val parentalPinHash: String = "",
     val autoUpdateApp: Boolean = true,
     val skippedUpdateVersionCode: Int = 0,
     val aiAutoTranslateSubtitles: Boolean = true

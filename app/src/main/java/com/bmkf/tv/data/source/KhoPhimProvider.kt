@@ -444,7 +444,12 @@ class KhoPhimProvider(
                 episodeCurrent = epBadge,
                 mediaType = if (isSeries) MediaType.SERIES else MediaType.MOVIE,
                 isAdult = body.contains("phim-18", ignoreCase = true) ||
-                    body.contains("Phim 18+", ignoreCase = true)
+                    body.contains("Phim 18+", ignoreCase = true) ||
+                    AdultContentFilter.isKnownAdultSlug(slug) ||
+                    AdultContentFilter.isKnownAdultTitle(title) ||
+                    AdultContentFilter.isKnownAdultTitle(originTitle) ||
+                    AdultContentFilter.isAdultText(title) ||
+                    AdultContentFilter.isAdultText(originTitle)
             )
         }
         return seen.values.toList()

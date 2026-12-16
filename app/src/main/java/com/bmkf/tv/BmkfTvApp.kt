@@ -105,6 +105,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        AdultContentFilter.initialize(this)
         storage = LocalStorage(this)
         repository = MovieRepository(storage)
         liveTvRepository = LiveTvRepository(this, storage)
@@ -119,6 +120,8 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                 if (res != null && res.changedFields.contains("vmttvUrl")) {
                     runCatching { liveTvRepository.refreshPlaylist(force = true) }
                 }
+                val latest = storage.settings.value
+                runCatching { AdultContentFilter.syncRemoteAdultSlugs(latest.kkPhimBaseUrl, latest.k20ManifestUrl) }
                 runCatching { updateManager.checkForUpdate(manual = false) }
                 delay(15L * 60L * 1000L)
             }

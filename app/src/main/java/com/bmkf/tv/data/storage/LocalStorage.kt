@@ -202,12 +202,15 @@ class LocalStorage(context: Context) {
     }
 
     fun resetSettings() {
-        val defaults = AppSettings()
-        synchronized(stateLock) {
-            _settings.value = defaults
+        val updated = synchronized(stateLock) {
+            val current = _settings.value
+            // Preserve Parental Lock PIN & enforce hideAdultContent = true so children cannot bypass via Reset!
+            val next = buildSafeResetSettings(current)
+            _settings.value = next
+            next
         }
         ioScope.launch {
-            prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(defaults)).apply()
+            prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(updated)).apply()
         }
     }
 
@@ -252,7 +255,7 @@ class LocalStorage(context: Context) {
             .getOrDefault(AppSettings())
         // Migrate older saved settings so newly added sources (ShowBox in v2, Sport TV in v3) enable automatically
         val savedVersion = if (raw.contains("schemaVersion")) decoded.schemaVersion else 1
-        val migrated = migrateSettings(decoded, savedVersion)
+        val migrated = enforceColdBootFamilyLock(migrateSettings(decoded, savedVersion))
         if (migrated != decoded) {
             ioScope.launch {
                 prefs.edit().putString(KEY_SETTINGS, HttpClient.json.encodeToString(migrated)).apply()
@@ -273,7 +276,23 @@ class LocalStorage(context: Context) {
         private const val KEY_REMOTE_TOKEN = "tv_remote_token_v1"
         private const val MAX_HISTORY = 40
         private const val MAX_RECENT_CHANNELS = 8
-        private const val CURRENT_SCHEMA_VERSION = 12
+        private const val CURRENT_SCHEMA_VERSION = 13
+
+        internal fun enforceColdBootFamilyLock(settings: AppSettings): AppSettings {
+            // Always re-lock 18+ content on cold app startup so an evening unlock is never left open for kids next day
+            return if (!settings.hideAdultContent) {
+                settings.copy(hideAdultContent = true)
+            } else {
+                settings
+            }
+        }
+
+        internal fun buildSafeResetSettings(current: AppSettings): AppSettings {
+            return AppSettings(
+                hideAdultContent = true,
+                parentalPinHash = current.parentalPinHash
+            )
+        }
 
         internal fun migrateSettings(decoded: AppSettings, savedVersion: Int): AppSettings {
             val coBeNeedsUpgrade = decoded.coBeWebBaseUrl.isBlank() ||

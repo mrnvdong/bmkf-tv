@@ -68,7 +68,7 @@ class KkPhimProvider(
             !genre.isNullOrBlank() ->
                 "${baseUrl()}/v1/api/the-loai/$genre?page=$page&limit=24"
             catalogId == "phim-moi-cap-nhat" ->
-                "${baseUrl()}/danh-sach/phim-moi-cap-nhat-v3?page=$page"
+                "${baseUrl()}/v1/api/danh-sach/phim-moi-cap-nhat?page=$page&limit=24"
             else ->
                 "${baseUrl()}/v1/api/danh-sach/$catalogId?page=$page&limit=24"
         }

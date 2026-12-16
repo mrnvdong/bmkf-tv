@@ -67,6 +67,8 @@ import com.bmkf.tv.data.network.SourceCircuitState
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.update.OtaPhase
+import com.bmkf.tv.ui.components.ParentalPinDialog
+import com.bmkf.tv.ui.components.ParentalPinMode
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
@@ -125,6 +127,7 @@ fun SettingsScreen(
     var isSyncing by remember { mutableStateOf(false) }
     var showSourceDiagnostics by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var activePinModalMode by remember { mutableStateOf<ParentalPinMode?>(null) }
 
     val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 56.dp, bottomMargin = 32.dp)
 
@@ -310,21 +313,58 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Section 1: Playback, Family Filter & Visual Quality (8 cards = 4 balanced rows)
+            // 2. Section 1: Family Lock, Playback & Visual Quality (10 cards = 5 balanced rows)
             item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "heading_playback") {
-                BentoSectionHeading("Trình phát  ·  Hình ảnh & Phụ đề")
+                BentoSectionHeading("Khóa Trẻ Em  ·  Trình phát & Phụ đề")
             }
 
             item(key = "opt_family_safe") {
+                val hasPin = settings.parentalPinHash.isNotEmpty()
                 SettingBentoCard(
                     title = "Chế độ Gia đình (Ẩn 18+)",
-                    subtitle = "Chặn 4 tầng phim nhạy cảm & kênh người lớn trên mọi nguồn",
-                    valueLabel = if (settings.hideAdultContent) "Đang bật" else "Đã tắt",
+                    subtitle = when {
+                        settings.hideAdultContent && hasPin ->
+                            "Đang khóa bằng PIN 4 số · Nhấn OK nhập mật khẩu để mở"
+                        settings.hideAdultContent ->
+                            "Đang ẩn phim 18+ đa tầng · Nhấn OK đặt mã PIN phụ huynh"
+                        else ->
+                            "Đang mở 18+ · Nhấn OK khóa lại ngay (Tự khóa khi bật lại TV)"
+                    },
+                    valueLabel = if (settings.hideAdultContent) "Đang khóa" else "Đang mở",
                     isToggleOn = settings.hideAdultContent,
                     modifier = Modifier.focusRequester(contentFocusRequester),
                     onClick = {
-                        storage.updateSettings { it.copy(hideAdultContent = !it.hideAdultContent) }
-                        onInvalidateCaches()
+                        if (!settings.hideAdultContent) {
+                            // Instant 1-click re-lock without requiring PIN!
+                            storage.updateSettings { it.copy(hideAdultContent = true) }
+                            onInvalidateCaches()
+                            statusBanner = "Đã bật lại Chế độ Gia đình và ẩn toàn bộ nội dung 18+."
+                        } else if (hasPin) {
+                            activePinModalMode = ParentalPinMode.UNLOCK_ADULT
+                        } else {
+                            activePinModalMode = ParentalPinMode.SETUP_AND_UNLOCK
+                        }
+                    }
+                )
+            }
+
+            item(key = "opt_parental_pin") {
+                val hasPin = settings.parentalPinHash.isNotEmpty()
+                SettingBentoCard(
+                    title = "Mật khẩu Khóa Trẻ Em (18+)",
+                    subtitle = if (hasPin) {
+                        "Đã bảo vệ bằng mã PIN 4 số · Nhấn OK để đổi mật khẩu"
+                    } else {
+                        "Chưa đặt mã · Nhấn OK tạo PIN 4 số chống trẻ em tự mở"
+                    },
+                    valueLabel = if (hasPin) "Đổi PIN" else "Đặt PIN",
+                    isToggleOn = if (hasPin) true else null,
+                    onClick = {
+                        activePinModalMode = if (hasPin) {
+                            ParentalPinMode.CHANGE_PIN
+                        } else {
+                            ParentalPinMode.SETUP_ONLY
+                        }
                     }
                 )
             }
@@ -337,18 +377,6 @@ fun SettingsScreen(
                     isToggleOn = settings.autoSwitchOnLag,
                     onClick = {
                         storage.updateSettings { it.copy(autoSwitchOnLag = !it.autoSwitchOnLag) }
-                    }
-                )
-            }
-
-            item(key = "opt_auto_sync_domains") {
-                SettingBentoCard(
-                    title = "Tự cập nhật tên miền 24/7",
-                    subtitle = "Đồng bộ tên miền Phim · Thể thao · Truyền hình mỗi 15 phút",
-                    valueLabel = if (settings.autoSyncSourceDomains) "Đang bật" else "Đã tắt",
-                    isToggleOn = settings.autoSyncSourceDomains,
-                    onClick = {
-                        storage.updateSettings { it.copy(autoSyncSourceDomains = !it.autoSyncSourceDomains) }
                     }
                 )
             }
@@ -467,6 +495,18 @@ fun SettingsScreen(
                 )
             }
 
+            item(key = "opt_auto_sync_domains") {
+                SettingBentoCard(
+                    title = "Tự cập nhật tên miền 24/7",
+                    subtitle = "Đồng bộ tên miền Phim · Thể thao · Truyền hình mỗi 15 phút",
+                    valueLabel = if (settings.autoSyncSourceDomains) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.autoSyncSourceDomains,
+                    onClick = {
+                        storage.updateSettings { it.copy(autoSyncSourceDomains = !it.autoSyncSourceDomains) }
+                    }
+                )
+            }
+
             item(key = "opt_voice_qr_remote") {
                 SettingBentoCard(
                     title = "Remote Giọng nói HTTPS & Wi-Fi (QR)",
@@ -559,21 +599,6 @@ fun SettingsScreen(
                 )
             }
 
-            item(key = "opt_reset_defaults") {
-                SettingBentoCard(
-                    title = "Khôi phục cấu hình gốc",
-                    subtitle = "Đặt lại toàn bộ nguồn phát & tên miền chuẩn (giữ phim đã lưu)",
-                    valueLabel = "Đặt lại",
-                    isToggleOn = null,
-                    onClick = {
-                        storage.updateSettings { AppSettings() }
-                        app.repository.resetSourceHealth()
-                        onInvalidateCaches()
-                        statusBanner = "Đã khôi phục toàn bộ nguồn phát & cài đặt mặc định."
-                    }
-                )
-            }
-
             items(SourceId.entries, key = { "source_card_${it.name}" }) { source ->
                 val enabled = source in settings.enabledSources
                 val mbps = remember(speedSnap, source) { MovieSpeedRegistry.measuredMbpsLabel(source) }
@@ -597,7 +622,51 @@ fun SettingsScreen(
                     }
                 )
             }
+
+            item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "opt_reset_defaults") {
+                SettingBentoCard(
+                    title = "Khôi phục cấu hình gốc",
+                    subtitle = "Đặt lại nguồn phát & tên miền chuẩn (vẫn giữ nguyên mã PIN Khóa Trẻ Em & phim đã lưu)",
+                    valueLabel = "Đặt lại",
+                    isToggleOn = null,
+                    onClick = {
+                        storage.resetSettings()
+                        app.repository.resetSourceHealth()
+                        onInvalidateCaches()
+                        statusBanner = "Đã khôi phục nguồn phát mặc định (Khóa Trẻ Em vẫn được giữ an toàn)."
+                    }
+                )
+            }
         }
+    }
+
+    activePinModalMode?.let { pinMode ->
+        ParentalPinDialog(
+            mode = pinMode,
+            currentPinHash = settings.parentalPinHash,
+            onPinUnlocked = {
+                activePinModalMode = null
+                storage.updateSettings { it.copy(hideAdultContent = false) }
+                onInvalidateCaches()
+                statusBanner = "Đã mở khóa nội dung 18+ cho phiên xem hiện tại (tự khóa lại khi tắt TV)."
+            },
+            onPinUpdated = { newHash, unlockAfterSetup ->
+                activePinModalMode = null
+                storage.updateSettings {
+                    it.copy(
+                        parentalPinHash = newHash,
+                        hideAdultContent = !unlockAfterSetup
+                    )
+                }
+                onInvalidateCaches()
+                statusBanner = if (unlockAfterSetup) {
+                    "Đã lưu mã PIN Khóa Trẻ Em và mở khóa nội dung 18+ cho phiên hiện tại."
+                } else {
+                    "Đã lưu mã PIN Khóa Trẻ Em (4 số). Cài đặt 18+ đã được khóa an toàn."
+                }
+            },
+            onDismiss = { activePinModalMode = null }
+        )
     }
 }
 

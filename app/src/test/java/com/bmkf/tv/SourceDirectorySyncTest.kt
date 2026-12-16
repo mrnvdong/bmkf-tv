@@ -85,7 +85,7 @@ class SourceDirectorySyncTest {
             colaTvUrl = "https://colatv111.live/"
         )
         val migrated = LocalStorage.migrateSettings(old, savedVersion = 9)
-        assertEquals(12, migrated.schemaVersion)
+        assertEquals(13, migrated.schemaVersion)
         assertEquals(DEFAULT_XOILAC_URL, migrated.xoiLacUrl)
         assertEquals(DEFAULT_GAVANG_URL, migrated.gaVangUrl)
         assertEquals(DEFAULT_COLATV_URL, migrated.colaTvUrl)
