@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -63,6 +64,7 @@ import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.source.AdultContentFilter
+import com.bmkf.tv.data.update.OtaPhase
 import com.bmkf.tv.ui.components.SourceBadge
 import com.bmkf.tv.ui.components.TvActionButton
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
@@ -110,6 +112,8 @@ fun SettingsScreen(
     val storage = app.storage
     val settings by storage.settings.collectAsState()
     val speedSnap by MovieSpeedRegistry.snapshot.collectAsState()
+    val otaPhase by app.updateManager.phase.collectAsState()
+    val otaRelease by app.updateManager.availableRelease.collectAsState()
 
     var isSyncing by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
@@ -167,6 +171,24 @@ fun SettingsScreen(
                         Spacer(Modifier.width(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             TvActionButton(
+                                label = when {
+                                    otaPhase is OtaPhase.Checking -> "Đang kiểm tra…"
+                                    otaRelease != null -> "Cập nhật v${otaRelease?.versionName}"
+                                    else -> "Cập nhật bản mới"
+                                },
+                                icon = Icons.Rounded.SystemUpdateAlt,
+                                primary = otaRelease != null,
+                                onClick = {
+                                    val rel = otaRelease
+                                    if (rel != null) {
+                                        app.updateManager.startDownloadAndAutoInstall(rel)
+                                    } else {
+                                        statusBanner = null
+                                        app.updateManager.checkForUpdate(manual = true)
+                                    }
+                                }
+                            )
+                            TvActionButton(
                                 label = if (isSyncing) "Đang đồng bộ…" else "Đồng bộ nguồn",
                                 icon = Icons.Rounded.Sync,
                                 primary = true,
@@ -214,10 +236,17 @@ fun SettingsScreen(
                         }
                     }
 
-                    statusBanner?.let { msg ->
+                    val effectiveBanner = statusBanner ?: when (val p = otaPhase) {
+                        is OtaPhase.UpToDate ->
+                            "Bạn đang sử dụng bản mới nhất BMKF TV v${p.versionName} (mã ${p.versionCode})."
+                        is OtaPhase.Failed ->
+                            p.message
+                        else -> null
+                    }
+                    effectiveBanner?.let { msg ->
                         Text(
                             text = msg,
-                            color = CinemaLiveGreen,
+                            color = if (otaPhase is OtaPhase.Failed && statusBanner == null) Color(0xFFFF6B6B) else CinemaLiveGreen,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -372,10 +401,27 @@ fun SettingsScreen(
                 )
             }
 
-            // 3. Section 2: Live TV & Multi-Source Content Providers
+            // 3. Section 2: OTA Update, Live TV & Multi-Source Content Providers
             item(span = { GridItemSpan(SETTINGS_COLUMNS) }, key = "heading_sources") {
                 BentoSectionHeading(
-                    "Truyền hình & Nguồn nội dung (${settings.enabledSources.size}/${SourceId.entries.size} đang bật)"
+                    "Cập nhật Tự động · Truyền hình & Nguồn nội dung (${settings.enabledSources.size}/${SourceId.entries.size} đang bật)"
+                )
+            }
+
+            item(key = "opt_auto_update_ota") {
+                SettingBentoCard(
+                    title = "Tự động cập nhật từ xa (OTA)",
+                    subtitle = "Tự quét, tải sẵn & cài bản BMKF TV mới nhất khi bật ứng dụng",
+                    valueLabel = if (settings.autoUpdateApp) "Đang bật" else "Đã tắt",
+                    isToggleOn = settings.autoUpdateApp,
+                    onClick = {
+                        storage.updateSettings {
+                            it.copy(
+                                autoUpdateApp = !it.autoUpdateApp,
+                                skippedUpdateVersionCode = 0
+                            )
+                        }
+                    }
                 )
             }
 

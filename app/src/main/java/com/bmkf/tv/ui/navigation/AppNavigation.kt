@@ -47,6 +47,7 @@ import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.ui.components.AppleTvOtaUpdateModal
 import com.bmkf.tv.ui.components.AppleTvTopNavBar
 import com.bmkf.tv.ui.screens.BrowseCategoryScreen
 import com.bmkf.tv.ui.screens.DetailScreen
@@ -84,6 +85,9 @@ fun BmkfTvRoot(
 ) {
     val scope = rememberCoroutineScope()
     val settings by app.storage.settings.collectAsState()
+    val otaPhase by app.updateManager.phase.collectAsState()
+    val otaRelease by app.updateManager.availableRelease.collectAsState()
+    val otaDialogVisible by app.updateManager.dialogVisible.collectAsState()
 
     var currentTab by remember { mutableStateOf(TvNavTab.HOME) }
     var activeDetailMovie by remember { mutableStateOf<MovieItem?>(null) }
@@ -192,12 +196,13 @@ fun BmkfTvRoot(
     }
 
     // Focus primary Hero CTA once on cold start so D-Pad cursor lands on "Phát ngay" instead of TopNav Search icon
-    LaunchedEffect(homeSections.isNotEmpty(), currentTab, activeDetailMovie, searchOpen) {
+    LaunchedEffect(homeSections.isNotEmpty(), currentTab, activeDetailMovie, searchOpen, otaDialogVisible) {
         if (!initialHomeFocused &&
             currentTab == TvNavTab.HOME &&
             homeSections.isNotEmpty() &&
             activeDetailMovie == null &&
             !searchOpen &&
+            !otaDialogVisible &&
             !userNavigatedTopBar
         ) {
             initialHomeFocused = true
@@ -563,6 +568,18 @@ fun BmkfTvRoot(
                     fontWeight = FontWeight.SemiBold
                 )
             }
+        }
+        // Remote OTA Auto-Update Frosted Modal
+        val activeOtaRelease = otaRelease
+        if (otaDialogVisible && activeOtaRelease != null) {
+            AppleTvOtaUpdateModal(
+                release = activeOtaRelease,
+                phase = otaPhase,
+                onInstallOrRetry = { app.updateManager.installReadyUpdateNow() },
+                onDismissLater = { app.updateManager.dismissDialog() },
+                onSkipVersion = { app.updateManager.skipVersionForNow(activeOtaRelease.versionCode) },
+                modifier = Modifier.zIndex(25f)
+            )
         }
     }
 }

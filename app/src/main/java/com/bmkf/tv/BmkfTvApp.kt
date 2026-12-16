@@ -14,6 +14,7 @@ import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.repository.MovieRepository
 import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.storage.LocalStorage
+import com.bmkf.tv.data.update.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,6 +33,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     lateinit var liveTvRepository: LiveTvRepository
         private set
 
+    lateinit var updateManager: AppUpdateManager
+        private set
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
@@ -39,6 +43,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         storage = LocalStorage(this)
         repository = MovieRepository(storage)
         liveTvRepository = LiveTvRepository(this, storage)
+        updateManager = AppUpdateManager(this, storage)
         liveTvRepository.startPeriodicEpgRefresh(appScope)
 
         // Periodic 15-minute background sync for healed domains + Note 8 4-domain speed telemetry
@@ -48,6 +53,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                 if (res != null && res.changedFields.contains("vmttvUrl")) {
                     runCatching { liveTvRepository.refreshPlaylist(force = true) }
                 }
+                runCatching { updateManager.checkForUpdate(manual = false) }
                 delay(15L * 60L * 1000L)
             }
         }

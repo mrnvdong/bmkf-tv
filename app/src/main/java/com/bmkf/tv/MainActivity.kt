@@ -24,6 +24,7 @@ class MainActivity : AppCompatActivity() {
         hideSystemBars()
 
         val app = application as BmkfTvApp
+        app.updateManager.attachActivity(this)
 
         setContent {
             BmkfTvTheme {
@@ -40,6 +41,17 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+        (application as BmkfTvApp).updateManager.onActivityResumed(this)
+    }
+
+    override fun onDestroy() {
+        (application as BmkfTvApp).updateManager.detachActivity(this)
+        super.onDestroy()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -338,7 +338,9 @@ data class AppSettings(
     val defaultScaleMode: VideoScaleMode = VideoScaleMode.AUTO,
     val safeColorMode: Boolean = true,
     val autoSwitchOnLag: Boolean = true,
-    val hideAdultContent: Boolean = true
+    val hideAdultContent: Boolean = true,
+    val autoUpdateApp: Boolean = true,
+    val skippedUpdateVersionCode: Int = 0
 )
 
 @Immutable
