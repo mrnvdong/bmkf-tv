@@ -46,22 +46,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
-import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -70,6 +71,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -95,12 +97,15 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -109,6 +114,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -121,51 +127,148 @@ import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.model.VideoScaleMode
 import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.network.StreamSpeedTester
+import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.prettifyCardTitle
 import com.bmkf.tv.ui.theme.BmkfTvTheme
-import com.bmkf.tv.ui.theme.CinemaAccent
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaGlass
+import com.bmkf.tv.ui.theme.CinemaGlassActive
+import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGlassStrong
 import com.bmkf.tv.ui.theme.CinemaGold
+import com.bmkf.tv.ui.theme.CinemaLiveRed
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private enum class PlayerDrawer {
+private enum class TvosPlayerSheet {
     NONE,
     EPISODES,
-    STREAMS,
     SUBTITLES,
-    SPEED
+    STREAMS,
+    OPTIONS
 }
 
-private val TopHudScrim = Brush.verticalGradient(
+private data class AudioTrackOption(
+    val id: String,
+    val label: String,
+    val group: TrackGroup,
+    val trackIndex: Int,
+    val selected: Boolean
+)
+
+private fun extractAudioTrackOptions(tracks: Tracks): List<AudioTrackOption> {
+    val result = mutableListOf<AudioTrackOption>()
+    tracks.groups.forEachIndexed { gIdx, group ->
+        if (group.type != C.TRACK_TYPE_AUDIO) return@forEachIndexed
+        for (tIdx in 0 until group.length) {
+            if (!group.isTrackSupported(tIdx)) continue
+            val fmt = group.getTrackFormat(tIdx)
+            val langRaw = fmt.language.orEmpty().trim().lowercase()
+            val langName = when {
+                langRaw.startsWith("vi") -> "Tiếng Việt"
+                langRaw.startsWith("en") -> "English"
+                langRaw.startsWith("hi") -> "Hindi"
+                langRaw.startsWith("ja") -> "Japanese"
+                langRaw.startsWith("ko") -> "Korean"
+                langRaw.startsWith("zh") -> "Chinese"
+                langRaw.startsWith("es") -> "Español"
+                langRaw.startsWith("fr") -> "Français"
+                !fmt.label.isNullOrBlank() -> fmt.label!!.trim()
+                langRaw.isNotBlank() -> langRaw.uppercase()
+                else -> "Kênh âm thanh #${result.size + 1}"
+            }
+            val codecTag = when {
+                fmt.sampleMimeType?.contains("eac3", true) == true -> "DDP"
+                fmt.sampleMimeType?.contains("ac3", true) == true -> "AC3"
+                fmt.sampleMimeType?.contains("dts", true) == true -> "DTS"
+                fmt.sampleMimeType?.contains("aac", true) == true -> "AAC"
+                fmt.sampleMimeType?.contains("opus", true) == true -> "Opus"
+                else -> ""
+            }
+            val chTag = when {
+                fmt.channelCount >= 8 -> "7.1"
+                fmt.channelCount == 6 -> "5.1"
+                fmt.channelCount == 2 -> "2.0"
+                else -> ""
+            }
+            val meta = listOf(codecTag, chTag).filter { it.isNotBlank() }.joinToString(" ")
+            val fullLabel = if (meta.isNotBlank()) "$langName • $meta" else langName
+            result += AudioTrackOption(
+                id = "${gIdx}_$tIdx",
+                label = fullLabel,
+                group = group.mediaTrackGroup,
+                trackIndex = tIdx,
+                selected = group.isTrackSelected(tIdx)
+            )
+        }
+    }
+    return result
+}
+
+private val PureWhite = androidx.compose.ui.graphics.Color.White
+private val PureTransparent = androidx.compose.ui.graphics.Color.Transparent
+
+private val TopCornerVignette = Brush.verticalGradient(
     listOf(
-        CinemaBackground.copy(alpha = 0.88f),
-        CinemaBackground.copy(alpha = 0.42f),
-        androidx.compose.ui.graphics.Color.Transparent
+        CinemaBackground.copy(alpha = 0.52f),
+        PureTransparent
     )
 )
 private val BottomHudScrim = Brush.verticalGradient(
     listOf(
-        androidx.compose.ui.graphics.Color.Transparent,
-        CinemaBackground.copy(alpha = 0.56f),
+        PureTransparent,
+        CinemaBackground.copy(alpha = 0.62f),
         CinemaBackground.copy(alpha = 0.94f)
     )
 )
-private val DrawerRowShape = RoundedCornerShape(12.dp)
+private val SheetCardShape = RoundedCornerShape(14.dp)
 private val PillControlShape = RoundedCornerShape(50)
 private val ProgressBarShape = RoundedCornerShape(50)
+
+private fun cleanPlayerServerName(raw: String): String {
+    val trimmed = raw.trim()
+    val srcMatch = Regex("""^(KKPhim|VSMOV|NguonC|CoBePhim|KhoPhim)\s*(?:HLS)?\s*[•\-:]\s*(.+)$""", RegexOption.IGNORE_CASE)
+        .find(trimmed)
+    val prefixTag = srcMatch?.groupValues?.getOrNull(1)?.let { tag ->
+        when (tag.lowercase()) {
+            "kkphim" -> "KKPhim"
+            "vsmov" -> "VSMov"
+            "cobephim" -> "CoBePhim"
+            "khophim" -> "KhoPhim"
+            "nguonc" -> "NguonC"
+            else -> tag
+        }
+    }
+    var s = srcMatch?.groupValues?.getOrNull(2)?.trim() ?: trimmed
+    s = s.replace(Regex("""#\s*(?:Hà\s*Nội|Đà\s*Nẵng|Sài\s*Gòn|TP\.?\s*HCM|VIP)\s*""", RegexOption.IGNORE_CASE), "")
+    s = s.replace(Regex("""\s*\((?:KK|VS|NC|OP|CB|KP|SB|Vietsub\s*KK)\)\s*""", RegexOption.IGNORE_CASE), " ")
+    s = s.replace(Regex("""[()]"""), " ")
+    s = s.replace(Regex("""ShowBox\s+4K""", RegexOption.IGNORE_CASE), "Quốc tế 4K")
+    s = s.replace(Regex("""ShowBox\s+1080P""", RegexOption.IGNORE_CASE), "Quốc tế 1080p")
+    s = s.replace("1080P", "1080p")
+    s = s.replace(Regex("""\s+"""), " ").trim(' ', '•', '-')
+    val cleanCore = s.ifBlank { "Vietsub" }
+    return if (prefixTag != null && !cleanCore.contains(prefixTag, ignoreCase = true)) {
+        "$cleanCore · $prefixTag"
+    } else {
+        cleanCore
+    }
+}
 
 /**
  * Fullscreen TV player hosting native Media3 PlayerView (SurfaceView) directly inside a native FrameLayout
@@ -181,9 +284,14 @@ private val ProgressBarShape = RoundedCornerShape(50)
 class TvPlayerActivity : AppCompatActivity() {
 
     private var keyHandler: ((KeyEvent) -> Boolean)? = null
+    private var progressSaver: (() -> Unit)? = null
     private lateinit var playerView: PlayerView
     private var currentPlayer: ExoPlayer? = null
+    private var retiredPlayer: ExoPlayer? = null
     private var deviceSupportsDv: Boolean = false
+    @Volatile
+    private var isActivityForeground: Boolean = false
+    private val stopSignal = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -253,6 +361,8 @@ class TvPlayerActivity : AppCompatActivity() {
                         initialPlayer = initialPlayer,
                         playerView = playerView,
                         deviceSupportsDv = deviceSupportsDv,
+                        stopSignal = stopSignal.intValue,
+                        isInForeground = { isActivityForeground },
                         onRebuildPlayer = { preferSw ->
                             val newPlayer = createExoPlayer(
                                 preferSoftwareVideo = preferSw,
@@ -260,13 +370,23 @@ class TvPlayerActivity : AppCompatActivity() {
                                 isLiveSport = isLiveSport
                             )
                             val old = currentPlayer
+                            old?.playWhenReady = false
+                            old?.stop()
                             playerView.player = newPlayer
                             currentPlayer = newPlayer
-                            old?.release()
+                            retiredPlayer?.release()
+                            retiredPlayer = old
                             newPlayer
+                        },
+                        onReleaseRetiredPlayer = { bound ->
+                            if (bound !== currentPlayer) {
+                                runCatching { bound.release() }
+                                if (retiredPlayer === bound) retiredPlayer = null
+                            }
                         },
                         onApplyAspect = ::applyAspectToPlayerView,
                         onRegisterKeyHandler = { keyHandler = it },
+                        onRegisterProgressSaver = { progressSaver = it },
                         onOpenWebFallback = { url, referer, title ->
                             startActivity(WebViewPlayerActivity.createIntent(this@TvPlayerActivity, url, referer, title))
                             finish()
@@ -315,8 +435,22 @@ class TvPlayerActivity : AppCompatActivity() {
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector(codecSelector)
 
+        val trackSelector = DefaultTrackSelector(this).apply {
+            parameters = buildUponParameters()
+                .setPreferredAudioLanguages("vi", "vie", "en", "eng", "ja", "ko")
+                .setPreferredTextLanguages("vi", "vie", "en", "eng")
+                .build()
+        }
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         return ExoPlayer.Builder(this, renderersFactory)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .build().apply {
                 videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                 playWhenReady = true
@@ -359,8 +493,31 @@ class TvPlayerActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityForeground = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+    }
+
+    override fun onStop() {
+        isActivityForeground = false
+        stopSignal.intValue++
+        runCatching { progressSaver?.invoke() }
+        currentPlayer?.playWhenReady = false
+        currentPlayer?.pause()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        progressSaver = null
+        keyHandler = null
         playerView.player = null
+        retiredPlayer?.release()
+        retiredPlayer = null
         currentPlayer?.release()
         currentPlayer = null
         super.onDestroy()
@@ -393,9 +550,13 @@ private fun TvPlayerHudOverlay(
     initialPlayer: ExoPlayer,
     playerView: PlayerView,
     deviceSupportsDv: Boolean,
+    stopSignal: Int,
+    isInForeground: () -> Boolean,
     onRebuildPlayer: (preferSoftwareVideo: Boolean) -> ExoPlayer,
+    onReleaseRetiredPlayer: (ExoPlayer) -> Unit,
     onApplyAspect: (VideoScaleMode, VideoSize) -> ResolvedAspectConfig,
     onRegisterKeyHandler: ((KeyEvent) -> Boolean) -> Unit,
+    onRegisterProgressSaver: (() -> Unit) -> Unit,
     onOpenWebFallback: (url: String, referer: String, title: String) -> Unit,
     onExit: () -> Unit
 ) {
@@ -417,8 +578,10 @@ private fun TvPlayerHudOverlay(
     var streams by remember { mutableStateOf<List<StreamSource>>(emptyList()) }
     var activeStreamIndex by remember { mutableIntStateOf(0) }
     var laggedStreamIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var failedServerIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var rebufferTimestamps by remember { mutableStateOf<List<Long>>(emptyList()) }
     var isBenchmarking by remember { mutableStateOf(false) }
+    var benchmarkJob by remember { mutableStateOf<Job?>(null) }
     var isResolving by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -429,13 +592,14 @@ private fun TvPlayerHudOverlay(
     var showQuickScrubBar by remember { mutableStateOf(false) }
     var quickScrubTick by remember { mutableLongStateOf(0L) }
     var lastInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var activeDrawer by remember { mutableStateOf(PlayerDrawer.NONE) }
-    var lastNonNoneDrawer by remember { mutableStateOf(PlayerDrawer.EPISODES) }
+    var activeSheet by remember { mutableStateOf(TvosPlayerSheet.NONE) }
+    var lastNonNoneSheet by remember { mutableStateOf(TvosPlayerSheet.EPISODES) }
     var toastBadgeText by remember { mutableStateOf<String?>(null) }
     var clockText by remember { mutableStateOf("") }
 
     var subtitlesEnabled by remember { mutableStateOf(settings.subtitleEnabled) }
     var selectedSubtitleIdx by remember { mutableIntStateOf(0) }
+    var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var scaleMode by remember { mutableStateOf(settings.defaultScaleMode) }
     var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
@@ -448,9 +612,9 @@ private fun TvPlayerHudOverlay(
     val playPauseFocusRequester = remember { FocusRequester() }
     val upNextPlayFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(activeDrawer) {
-        if (activeDrawer != PlayerDrawer.NONE) {
-            lastNonNoneDrawer = activeDrawer
+    LaunchedEffect(activeSheet) {
+        if (activeSheet != TvosPlayerSheet.NONE) {
+            lastNonNoneSheet = activeSheet
             showQuickScrubBar = false
         }
     }
@@ -467,18 +631,18 @@ private fun TvPlayerHudOverlay(
         }
     }
 
-    LaunchedEffect(showQuickScrubBar, quickScrubTick, showControls, activeDrawer) {
-        if (showQuickScrubBar && !showControls && activeDrawer == PlayerDrawer.NONE) {
+    LaunchedEffect(showQuickScrubBar, quickScrubTick, showControls, activeSheet) {
+        if (showQuickScrubBar && !showControls && activeSheet == TvosPlayerSheet.NONE) {
             delay(2_600L)
             showQuickScrubBar = false
             seekAccelerator.reset()
         }
     }
 
-    fun persistProgress() {
+    fun persistProgress(playerSnapshot: ExoPlayer = exoPlayer) {
         val ep = currentEpisode ?: return
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration.coerceAtLeast(0L)
+        val pos = playerSnapshot.currentPosition.coerceAtLeast(0L)
+        val dur = playerSnapshot.duration.coerceAtLeast(0L)
         // Ephemeral live sports channels (no VOD duration) should not pollute Netflix "Tiếp tục xem"
         if (isLiveSport && dur <= 0L) return
         if (pos > 3_000L || dur > 0L) {
@@ -493,6 +657,10 @@ private fun TvPlayerHudOverlay(
                 )
             )
         }
+    }
+
+    SideEffect {
+        onRegisterProgressSaver { persistProgress(exoPlayer) }
     }
 
     fun applyCurrentAspect(mode: VideoScaleMode = scaleMode, size: VideoSize = lastVideoSize) {
@@ -510,6 +678,7 @@ private fun TvPlayerHudOverlay(
 
         errorMessage = null
         isBuffering = true
+        audioTracks = emptyList()
 
         val okHttpFactory = OkHttpDataSource.Factory(HttpClient.okHttp).apply {
             val headers = HashMap<String, String>()
@@ -523,7 +692,9 @@ private fun TvPlayerHudOverlay(
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(source.url))
 
-        if (source.isHls || source.url.contains(".m3u8", ignoreCase = true)) {
+        if (source.isDash || source.url.contains(".mpd", ignoreCase = true)) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+        } else if (source.isHls || source.url.contains(".m3u8", ignoreCase = true)) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
@@ -563,10 +734,11 @@ private fun TvPlayerHudOverlay(
             targetPlayer.seekTo(startPositionMs)
         }
         targetPlayer.prepare()
-        targetPlayer.playWhenReady = true
+        targetPlayer.playWhenReady = isInForeground()
     }
 
     fun switchDecoderMode(useSoftware: Boolean) {
+        persistProgress(exoPlayer)
         val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
         preferSoftwareDecoder = useSoftware
         val rebuilt = onRebuildPlayer(useSoftware)
@@ -581,39 +753,128 @@ private fun TvPlayerHudOverlay(
         }
     }
 
+    fun trySwitchToNextEpisodeServer(reasonToast: String): Boolean {
+        if (payload.servers.size <= 1) return false
+        currentServer?.let { srv ->
+            val degradedSrc = MovieSpeedRegistry.inferSourceFromServer(srv, payload.movie.source)
+            MovieSpeedRegistry.recordPlaybackStallOrError(degradedSrc)
+        }
+        val nextFailed = failedServerIndices + serverIndex
+        failedServerIndices = nextFailed
+
+        val candidateServers = payload.servers.indices.filter { idx ->
+            idx != serverIndex &&
+                idx !in nextFailed &&
+                payload.servers[idx].episodes.isNotEmpty()
+        }
+        if (candidateServers.isEmpty()) return false
+
+        fun matchEpisodeInServer(srvIdx: Int): Int {
+            val targetEps = payload.servers[srvIdx].episodes
+            val matched = currentEpisode?.findMatchingIndexIn(targetEps) ?: -1
+            if (matched >= 0) return matched
+            return if (targetEps.size == 1 && episodes.size == 1) 0 else -1
+        }
+
+        // Prefer Direct Native ExoPlayer servers over WebView-only fallback servers
+        val chosenSrvIdx = candidateServers.firstOrNull { idx ->
+            matchEpisodeInServer(idx) >= 0 &&
+                MovieSpeedRegistry.isDirectPlayableServer(payload.servers[idx], payload.movie.source)
+        } ?: candidateServers.firstOrNull { idx ->
+            matchEpisodeInServer(idx) >= 0
+        } ?: return false
+
+        val chosenEpIdx = matchEpisodeInServer(chosenSrvIdx).coerceAtLeast(0)
+        val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs)
+        pendingResumeMs = resume
+        rebufferTimestamps = emptyList()
+        episodeIndex = chosenEpIdx
+        serverIndex = chosenSrvIdx
+        toastBadgeText = "$reasonToast → ${cleanPlayerServerName(payload.servers[chosenSrvIdx].serverName)}"
+        return true
+    }
+
     fun switchToNextHealthyServer(reasonToast: String): Boolean {
         val nextMarked = laggedStreamIndices + activeStreamIndex
         laggedStreamIndices = nextMarked
         val candidateIdx = streams.indices.firstOrNull { idx ->
-            idx !in nextMarked && !streams[idx].isWebViewFallback && !streams[idx].name.startsWith("❌")
+            idx !in nextMarked &&
+                !streams[idx].isWebViewFallback &&
+                !streams[idx].name.startsWith("[Lỗi]") &&
+                !streams[idx].name.startsWith("❌")
         } ?: streams.indices.firstOrNull { idx ->
             idx !in nextMarked && !streams[idx].isWebViewFallback
         }
-        if (candidateIdx == null) return false
-
-        activeStreamIndex = candidateIdx
-        rebufferTimestamps = emptyList()
-        toastBadgeText = reasonToast
-        val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
-        prepareStream(streams[candidateIdx], resume)
-        return true
+        if (candidateIdx != null) {
+            activeStreamIndex = candidateIdx
+            rebufferTimestamps = emptyList()
+            toastBadgeText = reasonToast
+            val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
+            prepareStream(streams[candidateIdx], resume)
+            return true
+        }
+        return trySwitchToNextEpisodeServer(reasonToast)
     }
 
     fun rebenchmarkStreamsNow() {
-        if (isBenchmarking || streams.size <= 1) return
-        scope.launch {
+        if (isBenchmarking || (streams.size <= 1 && payload.servers.size <= 1)) return
+        benchmarkJob?.cancel()
+        benchmarkJob = scope.launch {
             isBenchmarking = true
-            toastBadgeText = "Đang đo tốc độ ${streams.size} server..."
-            val ranked = runCatching { StreamSpeedTester.rankFastestStreams(streams) }.getOrDefault(streams)
+            val candidatePool = if (streams.count { !it.isWebViewFallback } > 1) {
+                toastBadgeText = "Đang đo tốc độ ${streams.size} luồng..."
+                streams
+            } else {
+                val targetServers = payload.servers.take(6)
+                toastBadgeText = "Đang đo tốc độ ${targetServers.size} máy chủ..."
+                val dummyDetail = MovieDetail(
+                    item = payload.movie,
+                    servers = payload.servers,
+                    imdbId = payload.imdbId
+                )
+                val resolvedAcrossServers = targetServers.mapIndexed { sIdx, srv ->
+                    async {
+                        val ep = currentEpisode?.let { cur ->
+                            val mIdx = cur.findMatchingIndexIn(srv.episodes)
+                            if (mIdx >= 0) srv.episodes[mIdx]
+                            else if (srv.episodes.size == 1 && episodes.size == 1) srv.episodes[0]
+                            else null
+                        } ?: srv.episodes.getOrNull(episodeIndex)
+                        if (ep == null) return@async emptyList()
+                        val srvLabel = cleanPlayerServerName(srv.serverName)
+                        withTimeoutOrNull(4_500L) {
+                            runCatching { app.repository.resolveStreams(ep, dummyDetail) }
+                                .getOrDefault(emptyList())
+                                .filter { !it.isWebViewFallback }
+                                .map { st ->
+                                    if (st.name.contains(srvLabel, ignoreCase = true)) st
+                                    else st.copy(name = "$srvLabel • ${st.name}")
+                                }
+                        }.orEmpty()
+                    }
+                }.awaitAll().flatten().distinctBy { it.url }
+                if (resolvedAcrossServers.size > 1) resolvedAcrossServers + streams.filter { it.isWebViewFallback } else streams
+            }
+
+            val ranked = runCatching { StreamSpeedTester.rankFastestStreams(candidatePool) }.getOrDefault(candidatePool)
             streams = ranked
             laggedStreamIndices = emptySet()
             rebufferTimestamps = emptyList()
             isBenchmarking = false
+            if (!isInForeground()) return@launch
             val bestIdx = ranked.indexOfFirst { !it.isWebViewFallback }.takeIf { it >= 0 } ?: 0
             activeStreamIndex = bestIdx
             val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
             prepareStream(ranked[bestIdx], resume)
-            toastBadgeText = "Đã chọn server nhanh nhất: ${ranked[bestIdx].qualityLabel.ifBlank { ranked[bestIdx].name.take(28) }}"
+            toastBadgeText = "Đã chọn luồng nhanh nhất: ${ranked[bestIdx].qualityLabel.ifBlank { ranked[bestIdx].name.take(28) }}"
+        }
+    }
+
+    LaunchedEffect(stopSignal) {
+        if (stopSignal > 0) {
+            benchmarkJob?.cancel()
+            benchmarkJob = null
+            isBenchmarking = false
         }
     }
 
@@ -621,18 +882,20 @@ private fun TvPlayerHudOverlay(
         applyCurrentAspect(scaleMode, lastVideoSize)
     }
 
-    // Anti-lag stall watchdog: auto-switches server if stuck buffering >= 7s continuously
-    LaunchedEffect(isBuffering, activeStreamIndex, isResolving, isBenchmarking, errorMessage) {
-        if (settings.autoSwitchOnLag && isBuffering && !isResolving && !isBenchmarking && errorMessage == null && streams.size > 1) {
-            val timeoutMs = if (isLiveSport) 7_000L else 12_000L
+    // Anti-lag stall watchdog: auto-switches stream OR jumps across payload.servers if stuck buffering >= 7-8s continuously
+    LaunchedEffect(isBuffering, activeStreamIndex, serverIndex, isResolving, isBenchmarking, errorMessage) {
+        val hasFailoverTargets = streams.size > 1 || payload.servers.size > 1
+        if (settings.autoSwitchOnLag && isBuffering && !isResolving && !isBenchmarking && errorMessage == null && hasFailoverTargets) {
+            val timeoutMs = if (isLiveSport) 7_000L else 8_000L
             delay(timeoutMs)
             if (isBuffering && !isResolving && !isBenchmarking) {
-                switchToNextHealthyServer("Server đứng hình (${timeoutMs / 1000}s) → Tự chuyển server mượt hơn!")
+                switchToNextHealthyServer("Đứng hình (${timeoutMs / 1000}s)")
             }
         }
     }
 
     DisposableEffect(exoPlayer) {
+        val boundPlayer = exoPlayer
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -652,6 +915,7 @@ private fun TvPlayerHudOverlay(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                audioTracks = extractAudioTrackOptions(tracks)
                 // Runtime purple-tint guard: detect Dolby Vision Profile 5 on non-DV TVs and auto-switch stream!
                 if (!settings.safeColorMode || deviceSupportsDv) return
                 var hasPurpleRisk = false
@@ -687,13 +951,14 @@ private fun TvPlayerHudOverlay(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val nowBuffering = playbackState == Player.STATE_BUFFERING
-                if (nowBuffering && !isBuffering && settings.autoSwitchOnLag && streams.size > 1 && !isResolving && !isBenchmarking) {
+                val hasFailoverTargets = streams.size > 1 || payload.servers.size > 1
+                if (nowBuffering && !isBuffering && settings.autoSwitchOnLag && hasFailoverTargets && !isResolving && !isBenchmarking) {
                     val now = System.currentTimeMillis()
                     val recent = (rebufferTimestamps + now).filter { now - it <= 25_000L }
                     rebufferTimestamps = recent
                     // 3+ rebuffer stutters within 25 seconds -> server is congested, auto-switch!
                     if (recent.size >= 3) {
-                        if (switchToNextHealthyServer("Server giật liên tục → Tự chuyển server mượt hơn!")) {
+                        if (switchToNextHealthyServer("Máy chủ giật liên tục")) {
                             return
                         }
                     }
@@ -716,25 +981,38 @@ private fun TvPlayerHudOverlay(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val nextIdx = activeStreamIndex + 1
-                if (nextIdx < streams.size) {
-                    activeStreamIndex = nextIdx
+                val nextNativeIdx = ((activeStreamIndex + 1) until streams.size).firstOrNull { idx ->
+                    !streams[idx].isWebViewFallback
+                }
+                if (nextNativeIdx != null) {
+                    activeStreamIndex = nextNativeIdx
                     val resume = exoPlayer.currentPosition.coerceAtLeast(pendingResumeMs)
-                    prepareStream(streams[nextIdx], resume)
+                    prepareStream(streams[nextNativeIdx], resume)
+                } else if (trySwitchToNextEpisodeServer("Luồng lỗi")) {
+                    // Automatically hopped to next healthy EpisodeServer while preserving timestamp!
                 } else if (!preferSoftwareDecoder && error.errorCode in 4001..4005) {
                     // Hardware decoder rejected format (e.g. 10-bit H.264 / unusual profile): auto-fallback to SW
                     switchDecoderMode(useSoftware = true)
                 } else {
-                    isBuffering = false
-                    errorMessage = "Không thể phát luồng video (${error.errorCodeName}). Nhấn 'Nguồn' để đổi server."
-                    showControls = true
+                    val webFallbackIdx = ((activeStreamIndex + 1) until streams.size).firstOrNull { idx ->
+                        streams[idx].isWebViewFallback
+                    }
+                    if (webFallbackIdx != null) {
+                        activeStreamIndex = webFallbackIdx
+                        prepareStream(streams[webFallbackIdx], 0L)
+                    } else {
+                        isBuffering = false
+                        errorMessage = "Không thể phát luồng video (${error.errorCodeName}). Nhấn 'Nguồn' để đổi server."
+                        showControls = true
+                    }
                 }
             }
         }
-        exoPlayer.addListener(listener)
+        boundPlayer.addListener(listener)
         onDispose {
-            persistProgress()
-            exoPlayer.removeListener(listener)
+            runCatching { persistProgress(boundPlayer) }
+            runCatching { boundPlayer.removeListener(listener) }
+            onReleaseRetiredPlayer(boundPlayer)
         }
     }
 
@@ -771,10 +1049,16 @@ private fun TvPlayerHudOverlay(
         isResolving = false
 
         if (resolved.isEmpty()) {
+            if (trySwitchToNextEpisodeServer("Luồng không tồn tại")) {
+                return@LaunchedEffect
+            }
             errorMessage = "Không tìm thấy link phát cho ${ep.name}. Hãy thử chọn server khác."
             showControls = true
         } else {
             val firstNativeIdx = resolved.indexOfFirst { !it.isWebViewFallback }.takeIf { it >= 0 } ?: 0
+            if (resolved[firstNativeIdx].isWebViewFallback && trySwitchToNextEpisodeServer("Ưu tiên máy chủ HLS")) {
+                return@LaunchedEffect
+            }
             activeStreamIndex = firstNativeIdx
             val resume = pendingResumeMs
             pendingResumeMs = 0L
@@ -790,15 +1074,15 @@ private fun TvPlayerHudOverlay(
         }
     }
 
-    LaunchedEffect(showControls, lastInteractionTick, activeDrawer, isPlaying) {
-        if (showControls && activeDrawer == PlayerDrawer.NONE && isPlaying && errorMessage == null) {
+    LaunchedEffect(showControls, lastInteractionTick, activeSheet, isPlaying) {
+        if (showControls && activeSheet == TvosPlayerSheet.NONE && isPlaying && errorMessage == null) {
             delay(4500L)
             showControls = false
         }
     }
 
-    LaunchedEffect(showControls, activeDrawer) {
-        if (showControls && activeDrawer == PlayerDrawer.NONE) {
+    LaunchedEffect(showControls, activeSheet) {
+        if (showControls && activeSheet == TvosPlayerSheet.NONE) {
             delay(40L)
             runCatching { playPauseFocusRequester.requestFocus() }
         }
@@ -842,14 +1126,14 @@ private fun TvPlayerHudOverlay(
         exoPlayer.seekTo(target)
         val sec = deltaMs / 1000L
         toastBadgeText = if (sec > 0) "+${sec}s" else "${sec}s"
-        if (quickScrub && !showControls && activeDrawer == PlayerDrawer.NONE) {
+        if (quickScrub && !showControls && activeSheet == TvosPlayerSheet.NONE) {
             showQuickScrubBar = true
             quickScrubTick = System.currentTimeMillis()
         }
         bumpInteraction()
     }
 
-    DisposableEffect(showControls, showQuickScrubBar, activeDrawer, isPlaying, episodes.size, episodeIndex, nextEpisodeCountdown, exoPlayer) {
+    DisposableEffect(showControls, showQuickScrubBar, activeSheet, isPlaying, episodes.size, payload.servers.size, episodeIndex, nextEpisodeCountdown, exoPlayer) {
         onRegisterKeyHandler { event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
             bumpInteraction()
@@ -861,8 +1145,9 @@ private fun TvPlayerHudOverlay(
                             nextEpisodeCountdown = -1
                             true
                         }
-                        activeDrawer != PlayerDrawer.NONE -> {
-                            activeDrawer = PlayerDrawer.NONE
+                        activeSheet != TvosPlayerSheet.NONE -> {
+                            activeSheet = TvosPlayerSheet.NONE
+                            showControls = true
                             true
                         }
                         showQuickScrubBar -> {
@@ -930,7 +1215,7 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER -> {
-                    if (!showControls && activeDrawer == PlayerDrawer.NONE) {
+                    if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                         showControls = true
                         true
@@ -940,7 +1225,7 @@ private fun TvPlayerHudOverlay(
                 }
 
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (!showControls && activeDrawer == PlayerDrawer.NONE) {
+                    if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
                         if (isLiveSport && exoPlayer.duration <= 0L) {
                             showControls = true
                         } else {
@@ -953,7 +1238,7 @@ private fun TvPlayerHudOverlay(
                 }
 
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (!showControls && activeDrawer == PlayerDrawer.NONE) {
+                    if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
                         if (isLiveSport && exoPlayer.duration <= 0L) {
                             toastBadgeText = "Đang phát trực tiếp"
                         } else {
@@ -965,10 +1250,26 @@ private fun TvPlayerHudOverlay(
                     }
                 }
 
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (!showControls && activeDrawer == PlayerDrawer.NONE) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
                         showControls = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
+                        showControls = true
+                        true
+                    } else if (showControls && activeSheet == TvosPlayerSheet.NONE) {
+                        // Authentic tvOS Swipe-Down gesture opens the floating frosted-glass info/options sheet!
+                        activeSheet = when {
+                            episodes.size > 1 || payload.servers.size > 1 -> TvosPlayerSheet.EPISODES
+                            !(isLiveSport && exoPlayer.duration <= 0L) -> TvosPlayerSheet.SUBTITLES
+                            else -> TvosPlayerSheet.STREAMS
+                        }
                         true
                     } else {
                         false
@@ -992,25 +1293,32 @@ private fun TvPlayerHudOverlay(
         } else {
             cleanMovieTitle
         }
+        val isPureLive = isLiveSport && exoPlayer.duration <= 0L
 
         if (isResolving || isBuffering || isBenchmarking) {
             Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(22.dp))
+                    .padding(horizontal = 24.dp, vertical = 16.dp)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     CircularProgressIndicator(
-                        color = androidx.compose.ui.graphics.Color.White,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(42.dp)
+                        color = PureWhite,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp)
                     )
-                    Spacer(Modifier.height(12.dp))
                     Text(
                         text = when {
-                            isBenchmarking -> "Đang đo tốc độ & chọn server mượt nhất..."
-                            isResolving && isLiveSport -> "Đang đo tốc độ các server Sport TV..."
-                            isResolving -> "Đang tìm nguồn phát tối ưu..."
-                            else -> "Đang tải video..."
+                            isBenchmarking -> "Đang đo tốc độ & chọn nguồn mượt nhất…"
+                            isResolving && isLiveSport -> "Đang kết nối luồng trực tiếp…"
+                            isResolving -> "Đang chuẩn bị nguồn phát…"
+                            else -> "Đang tải video…"
                         },
                         color = CinemaTextPrimary,
                         fontSize = 14.sp,
@@ -1020,27 +1328,28 @@ private fun TvPlayerHudOverlay(
             }
         }
 
-        // Anchored cleanly above bottom timeline so it NEVER collides with center buffering spinner!
+        // Discreet floating tvOS status capsule above bottom transport bar
         AnimatedVisibility(
             visible = toastBadgeText != null,
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 114.dp)
+                .padding(bottom = if (activeSheet != TvosPlayerSheet.NONE) 304.dp else 136.dp)
         ) {
             toastBadgeText?.let { badge ->
-                Surface(
-                    color = CinemaGlassStrong,
-                    shape = PillControlShape,
-                    border = BorderStroke(1.dp, CinemaGlassRim)
+                Box(
+                    modifier = Modifier
+                        .clip(PillControlShape)
+                        .background(CinemaGlassStrong)
+                        .border(0.75.dp, CinemaGlassRim, PillControlShape)
+                        .padding(horizontal = 20.dp, vertical = 9.dp)
                 ) {
                     Text(
                         text = badge,
-                        color = androidx.compose.ui.graphics.Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp)
+                        color = PureWhite,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -1051,22 +1360,22 @@ private fun TvPlayerHudOverlay(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(horizontal = 64.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(22.dp))
                     .background(CinemaGlassStrong)
-                    .border(1.dp, CinemaAccent.copy(alpha = 0.7f), RoundedCornerShape(16.dp))
-                    .padding(24.dp)
+                    .border(0.75.dp, CinemaLiveRed.copy(alpha = 0.50f), RoundedCornerShape(22.dp))
+                    .padding(horizontal = 26.dp, vertical = 20.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Lỗi phát video", color = CinemaAccent, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(8.dp))
-                    Text(err, color = CinemaTextPrimary, fontSize = 14.sp)
+                    Text("Không thể phát luồng hiện tại", color = CinemaLiveRed, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(err, color = CinemaTextPrimary, fontSize = 13.5.sp)
                 }
             }
         }
 
-        // Netflix-style minimalist bottom scrub rail during D-pad Left/Right fast-seek
+        // Minimalist tvOS white glass scrub rail during D-pad Left/Right fast-seek
         AnimatedVisibility(
-            visible = showQuickScrubBar && !showControls && activeDrawer == PlayerDrawer.NONE,
+            visible = showQuickScrubBar && !showControls && activeSheet == TvosPlayerSheet.NONE,
             enter = fadeIn(tween(150)) + slideInVertically(tween(180)) { it / 3 },
             exit = fadeOut(tween(240)) + slideOutVertically(tween(220)) { it / 3 },
             modifier = Modifier.align(Alignment.BottomCenter)
@@ -1075,15 +1384,15 @@ private fun TvPlayerHudOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(BottomHudScrim)
-                    .padding(horizontal = 42.dp, vertical = 22.dp)
+                    .padding(horizontal = 48.dp, vertical = 26.dp)
             ) {
                 Text(
                     text = listOfNotNull(
                         displayPrimaryTitle,
                         cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) }
-                    ).joinToString("  •  "),
+                    ).joinToString("  ·  "),
                     color = CinemaTextSecondary,
-                    fontSize = 13.sp,
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -1093,149 +1402,80 @@ private fun TvPlayerHudOverlay(
             }
         }
 
+        // Apple TV+ Up Next Floating Card
         AnimatedVisibility(
             visible = isUpNextVisible,
             enter = fadeIn(tween(220)) + slideInVertically(tween(240)) { it / 2 },
             exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { it / 2 },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(38.dp)
+                .padding(horizontal = 48.dp, vertical = 34.dp)
         ) {
             val nextEp = episodes.getOrNull(episodeIndex + 1)
-            Surface(
-                color = CinemaGlassStrong,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, CinemaGlassRim)
+            Column(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(22.dp))
+                    .padding(22.dp)
             ) {
-                Column(modifier = Modifier.padding(22.dp)) {
-                    Text(
-                        text = "TẬP TIẾP THEO SAU ${nextEpisodeCountdown}S",
-                        color = CinemaTextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp
+                Text(
+                    text = "Tiếp theo sau ${nextEpisodeCountdown} giây",
+                    color = CinemaTextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = nextEp?.name.orEmpty(),
+                    color = PureWhite,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvosTransportPillButton(
+                        label = "Phát ngay",
+                        emphasized = true,
+                        modifier = Modifier.focusRequester(upNextPlayFocusRequester),
+                        onClick = {
+                            nextEpisodeCountdown = -1
+                            episodeIndex += 1
+                        }
                     )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = nextEp?.name.orEmpty(),
-                        color = androidx.compose.ui.graphics.Color.White,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Bold
+                    TvosTransportPillButton(
+                        label = "Để sau",
+                        onClick = { nextEpisodeCountdown = -1 }
                     )
-                    Spacer(Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        PlayerPillButton(
-                            label = "Phát ngay",
-                            primary = true,
-                            modifier = Modifier.focusRequester(upNextPlayFocusRequester),
-                            onClick = {
-                                nextEpisodeCountdown = -1
-                                episodeIndex += 1
-                            }
-                        )
-                        PlayerPillButton(
-                            label = "Hủy",
-                            onClick = { nextEpisodeCountdown = -1 }
-                        )
-                    }
                 }
             }
         }
 
+        // Authentic tvOS 18 AVPlayerViewController Hovering Bottom Transport Overlay
         AnimatedVisibility(
-            visible = showControls && activeDrawer == PlayerDrawer.NONE,
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(300)),
+            visible = showControls && activeSheet == TvosPlayerSheet.NONE,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(260)),
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter)
-                        .background(TopHudScrim)
-                        .padding(horizontal = 38.dp, vertical = 22.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    PlayerIconButton(
-                        icon = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Quay lại",
-                        onClick = {
-                            persistProgress()
-                            onExit()
-                        }
-                    )
-                    Spacer(Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = displayPrimaryTitle,
-                            color = androidx.compose.ui.graphics.Color.White,
-                            fontSize = 21.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val activeStreamName = streams.getOrNull(activeStreamIndex)?.name.orEmpty()
-                        val serverLabel = currentServer?.serverName.orEmpty()
-                        val cleanedStreamTag = if (!isLiveSport) {
-                            val stripped = activeStreamName
-                                .replace("• Trực tiếp", "", ignoreCase = true)
-                                .replace("Trực tiếp", "", ignoreCase = true)
-                                .trim(' ', '•', '-')
-                            val serverPrefix = serverLabel.take(10)
-                            if (stripped.isBlank() || (serverPrefix.isNotBlank() && stripped.contains(serverPrefix, ignoreCase = true))) {
-                                null
-                            } else {
-                                stripped
-                            }
-                        } else {
-                            activeStreamName.takeIf { it.isNotBlank() }
-                        }
-                        val resTag = if (lastVideoSize.width > 0 && lastVideoSize.height > 0) {
-                            "${lastVideoSize.width}×${lastVideoSize.height}"
-                        } else null
-                        val decTag = if (preferSoftwareDecoder) "SW Fix Màu" else "HW"
-                        Text(
-                            text = listOfNotNull(
-                                cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) },
-                                serverLabel.takeIf { it.isNotBlank() },
-                                resTag,
-                                aspectStatusBadge,
-                                decTag,
-                                cleanedStreamTag
-                            ).joinToString("  •  "),
-                            color = CinemaTextSecondary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                // Discreet unboxed top-right clock (zero top-bar clutter over cinema frame!)
+                if (clockText.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .align(Alignment.TopCenter)
+                            .background(TopCornerVignette)
+                            .padding(horizontal = 48.dp, vertical = 18.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(PillControlShape)
-                                .background(CinemaGlass)
-                                .border(1.dp, CinemaGlassRim, PillControlShape)
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = payload.movie.source.displayName,
-                                color = CinemaTextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        if (clockText.isNotBlank()) {
-                            Text(
-                                text = clockText,
-                                color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.88f),
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                        Text(
+                            text = clockText,
+                            color = PureWhite.copy(alpha = 0.78f),
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.align(Alignment.TopEnd)
+                        )
                     }
                 }
 
@@ -1244,24 +1484,83 @@ private fun TvPlayerHudOverlay(
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
                         .background(BottomHudScrim)
-                        .padding(horizontal = 36.dp, vertical = 22.dp)
+                        .padding(start = 48.dp, end = 48.dp, top = 40.dp, bottom = 26.dp)
                 ) {
-                    PlayerProgressBar(exoPlayer = exoPlayer, isLiveSport = isLiveSport, activeScrub = false)
-
-                    Spacer(Modifier.height(14.dp))
-
-                    val isPureLive = isLiveSport && exoPlayer.duration <= 0L
+                    // Upper Row: Editorial Title + Etched Format Badges (Left) & Glass Transport Controls (Right)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 24.dp)
+                        ) {
+                            val cleanSrv = remember(currentServer?.serverName) {
+                                cleanPlayerServerName(currentServer?.serverName.orEmpty())
+                            }
+                            val subtitleKicker = remember(cleanEpisodeLabel, displayPrimaryTitle, cleanSrv, isLiveSport) {
+                                listOfNotNull(
+                                    cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) },
+                                    if (isLiveSport) payload.movie.source.displayName else cleanSrv.takeIf { it.isNotBlank() && !it.equals("Mặc định", true) }
+                                ).joinToString("  ·  ")
+                            }
+                            if (subtitleKicker.isNotBlank()) {
+                                Text(
+                                    text = subtitleKicker,
+                                    color = CinemaTextSecondary.copy(alpha = 0.85f),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(3.dp))
+                            }
+
+                            val qualityTag = remember(lastVideoSize, payload.movie.quality) {
+                                when {
+                                    lastVideoSize.height >= 1800 || payload.movie.quality.contains("4K", ignoreCase = true) -> "4K"
+                                    else -> "HD"
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = displayPrimaryTitle,
+                                    color = PureWhite,
+                                    fontSize = 23.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-0.3).sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (isPureLive) {
+                                    AppleTvFormatBadge(text = "LIVE", isLive = true)
+                                }
+                                AppleTvFormatBadge(text = qualityTag)
+                                if (subtitlesEnabled && !isPureLive) {
+                                    AppleTvFormatBadge(text = "CC")
+                                }
+                                if (preferSoftwareDecoder) {
+                                    AppleTvFormatBadge(text = "SW")
+                                }
+                                if (playbackSpeed != 1.0f && !isPureLive) {
+                                    AppleTvFormatBadge(text = "${playbackSpeed}x")
+                                }
+                            }
+                        }
+
+                        // Compact Borderless tvOS Glass Transport & Sheet Triggers
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (episodeIndex > 0) {
-                                PlayerIconButton(
+                                TvosTransportIconButton(
                                     icon = Icons.Default.SkipPrevious,
                                     contentDescription = if (isLiveSport) "Trận trước" else "Tập trước",
                                     onClick = {
@@ -1271,13 +1570,13 @@ private fun TvPlayerHudOverlay(
                                 )
                             }
                             if (!isPureLive) {
-                                PlayerIconButton(
+                                TvosTransportIconButton(
                                     icon = Icons.Default.FastRewind,
                                     contentDescription = "Tua lùi 10s",
                                     onClick = { seekBy(-10_000L) }
                                 )
                             }
-                            PlayerIconButton(
+                            TvosTransportIconButton(
                                 icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = if (isPlaying) "Tạm dừng" else "Phát",
                                 primary = true,
@@ -1287,14 +1586,14 @@ private fun TvPlayerHudOverlay(
                                 }
                             )
                             if (!isPureLive) {
-                                PlayerIconButton(
+                                TvosTransportIconButton(
                                     icon = Icons.Default.FastForward,
                                     contentDescription = "Tua tới 10s",
                                     onClick = { seekBy(10_000L) }
                                 )
                             }
                             if (episodeIndex + 1 < episodes.size) {
-                                PlayerIconButton(
+                                TvosTransportIconButton(
                                     icon = Icons.Default.SkipNext,
                                     contentDescription = if (isLiveSport) "Trận sau" else "Tập sau",
                                     onClick = {
@@ -1303,71 +1602,58 @@ private fun TvPlayerHudOverlay(
                                     }
                                 )
                             }
-                        }
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (!isPureLive || episodes.size > 1) {
-                                PlayerChipAction(
+                            Spacer(Modifier.width(4.dp))
+
+                            if (episodes.size > 1 || payload.servers.size > 1) {
+                                TvosTransportPillButton(
                                     icon = Icons.AutoMirrored.Filled.List,
-                                    label = if (isLiveSport) "Trận (${episodes.size})" else "Tập (${episodes.size})",
-                                    onClick = { activeDrawer = PlayerDrawer.EPISODES }
+                                    label = if (isLiveSport) "Trận" else "Tập",
+                                    onClick = { activeSheet = TvosPlayerSheet.EPISODES }
                                 )
                             }
-                            PlayerChipAction(
+                            if (!isPureLive) {
+                                TvosTransportPillButton(
+                                    icon = Icons.Default.ClosedCaption,
+                                    label = "Phụ đề",
+                                    onClick = { activeSheet = TvosPlayerSheet.SUBTITLES }
+                                )
+                            }
+                            TvosTransportPillButton(
                                 icon = Icons.Default.Tune,
                                 label = "Nguồn (${streams.size})",
-                                onClick = { activeDrawer = PlayerDrawer.STREAMS }
+                                onClick = { activeSheet = TvosPlayerSheet.STREAMS }
                             )
-                            if (!isPureLive) {
-                                PlayerChipAction(
-                                    icon = Icons.Default.ClosedCaption,
-                                    label = if (subtitlesEnabled) "Sub" else "Tắt Sub",
-                                    onClick = { activeDrawer = PlayerDrawer.SUBTITLES }
-                                )
-                            }
-                            PlayerChipAction(
-                                icon = Icons.Default.Memory,
-                                label = if (preferSoftwareDecoder) "Fix màu: SW" else "Giải mã: HW",
-                                onClick = { switchDecoderMode(!preferSoftwareDecoder) }
-                            )
-                            if (!isPureLive) {
-                                PlayerChipAction(
-                                    icon = Icons.Default.Speed,
-                                    label = "${playbackSpeed}x",
-                                    onClick = { activeDrawer = PlayerDrawer.SPEED }
-                                )
-                            }
-                            PlayerChipAction(
-                                icon = Icons.Default.AspectRatio,
-                                label = scaleMode.label,
-                                onClick = {
-                                    val next = scaleMode.next()
-                                    scaleMode = next
-                                    val resolved = onApplyAspect(next, lastVideoSize)
-                                    aspectStatusBadge = resolved.statusBadge
-                                    toastBadgeText = "Màn hình: ${resolved.statusBadge}"
-                                }
+                            TvosTransportPillButton(
+                                icon = Icons.Default.MoreHoriz,
+                                label = "Tùy chọn",
+                                onClick = { activeSheet = TvosPlayerSheet.OPTIONS }
                             )
                         }
                     }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // Iconic Pure-White Luminous tvOS Scrubber
+                    PlayerProgressBar(exoPlayer = exoPlayer, isLiveSport = isLiveSport, activeScrub = false)
                 }
             }
         }
 
+        // Authentic tvOS 18 Floating Bottom Frosted-Glass Tabbed Sheet
         AnimatedVisibility(
-            visible = activeDrawer != PlayerDrawer.NONE,
-            enter = slideInHorizontally(tween(220)) { it / 3 } + fadeIn(tween(180)),
-            exit = slideOutHorizontally(tween(180)) { it / 3 } + fadeOut(tween(150)),
+            visible = activeSheet != TvosPlayerSheet.NONE,
+            enter = slideInVertically(tween(210)) { it / 2 } + fadeIn(tween(170)),
+            exit = slideOutVertically(tween(180)) { it / 2 } + fadeOut(tween(140)),
             modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .width(390.dp)
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(start = 48.dp, end = 48.dp, bottom = 24.dp)
         ) {
-            PlayerSideDrawer(
-                drawer = if (activeDrawer != PlayerDrawer.NONE) activeDrawer else lastNonNoneDrawer,
+            TvosPlayerBottomSheet(
+                activeTab = if (activeSheet != TvosPlayerSheet.NONE) activeSheet else lastNonNoneSheet,
+                isPureLive = isPureLive,
+                isLiveSport = isLiveSport,
                 payload = payload,
                 serverIndex = serverIndex,
                 episodeIndex = episodeIndex,
@@ -1375,7 +1661,18 @@ private fun TvPlayerHudOverlay(
                 activeStreamIndex = activeStreamIndex,
                 subtitlesEnabled = subtitlesEnabled,
                 selectedSubtitleIdx = selectedSubtitleIdx,
+                audioTracks = audioTracks,
                 playbackSpeed = playbackSpeed,
+                scaleMode = scaleMode,
+                preferSoftwareDecoder = preferSoftwareDecoder,
+                onSelectTab = { activeSheet = it },
+                onSelectAudioTrack = { opt ->
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setOverrideForType(TrackSelectionOverride(opt.group, opt.trackIndex))
+                        .build()
+                    toastBadgeText = "Âm thanh: ${opt.label}"
+                },
                 onSelectServer = { idx ->
                     val targetServer = payload.servers.getOrNull(idx)
                     val targetEps = targetServer?.episodes.orEmpty()
@@ -1383,6 +1680,7 @@ private fun TvPlayerHudOverlay(
                     val prevEp = currentEpisode
                     persistProgress()
                     if (idx != serverIndex && targetEps.isNotEmpty()) {
+                        failedServerIndices = emptySet()
                         val matchedIdx = prevEp?.findMatchingIndexIn(targetEps) ?: -1
                         if (matchedIdx >= 0) {
                             pendingResumeMs = currentPos
@@ -1392,24 +1690,24 @@ private fun TvPlayerHudOverlay(
                             episodeIndex = episodeIndex.coerceIn(0, targetEps.lastIndex)
                         }
                         serverIndex = idx
-                        activeDrawer = PlayerDrawer.NONE
-                        toastBadgeText = "Đổi sang ${targetServer?.serverName.orEmpty()}"
+                        toastBadgeText = "Đã chuyển sang ${cleanPlayerServerName(targetServer?.serverName.orEmpty())}"
                     }
                 },
                 onSelectEpisode = { idx ->
                     persistProgress()
+                    failedServerIndices = emptySet()
                     episodeIndex = idx
-                    activeDrawer = PlayerDrawer.NONE
+                    activeSheet = TvosPlayerSheet.NONE
                 },
                 onSelectStream = { idx ->
                     activeStreamIndex = idx
                     rebufferTimestamps = emptyList()
                     val resume = if (isLiveSport) 0L else exoPlayer.currentPosition.coerceAtLeast(0L)
                     streams.getOrNull(idx)?.let { prepareStream(it, resume) }
-                    activeDrawer = PlayerDrawer.NONE
+                    activeSheet = TvosPlayerSheet.NONE
                 },
                 onBenchmarkStreams = {
-                    activeDrawer = PlayerDrawer.NONE
+                    activeSheet = TvosPlayerSheet.NONE
                     rebenchmarkStreamsNow()
                 },
                 onToggleSubtitles = { enabled, subIdx ->
@@ -1418,14 +1716,24 @@ private fun TvPlayerHudOverlay(
                     playerView.subtitleView?.visibility = if (enabled) View.VISIBLE else View.GONE
                     val resume = exoPlayer.currentPosition.coerceAtLeast(0L)
                     streams.getOrNull(activeStreamIndex)?.let { prepareStream(it, resume) }
-                    activeDrawer = PlayerDrawer.NONE
+                    activeSheet = TvosPlayerSheet.NONE
                 },
                 onSelectSpeed = { spd ->
                     playbackSpeed = spd
                     exoPlayer.playbackParameters = PlaybackParameters(spd)
-                    activeDrawer = PlayerDrawer.NONE
+                    toastBadgeText = "Tốc độ phát: ${spd}x"
                 },
-                onClose = { activeDrawer = PlayerDrawer.NONE }
+                onSelectScaleMode = { nextMode ->
+                    scaleMode = nextMode
+                    val resolved = onApplyAspect(nextMode, lastVideoSize)
+                    aspectStatusBadge = resolved.statusBadge
+                    toastBadgeText = "Khung hình: ${resolved.statusBadge}"
+                },
+                onToggleDecoder = { useSw ->
+                    if (useSw != preferSoftwareDecoder) {
+                        switchDecoderMode(useSw)
+                    }
+                }
             )
         }
     }
@@ -1462,7 +1770,7 @@ private fun PlayerProgressBar(
         durMs > 0L -> (bufMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
         else -> 0f
     }
-    val thumbSize = if (activeScrub) 14.dp else 10.dp
+    val thumbSize = if (activeScrub) 14.dp else 11.dp
 
     Column(modifier = Modifier.fillMaxWidth()) {
         BoxWithConstraints(
@@ -1475,21 +1783,23 @@ private fun PlayerProgressBar(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (activeScrub) 6.dp else 4.5.dp)
+                    .height(if (activeScrub) 6.5.dp else 5.dp)
                     .clip(ProgressBarShape)
-                    .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f))
+                    .background(PureWhite.copy(alpha = 0.22f))
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
                         .fillMaxWidth(buffered)
-                        .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.34f))
+                        .clip(ProgressBarShape)
+                        .background(PureWhite.copy(alpha = 0.40f))
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
                         .fillMaxWidth(progress)
-                        .background(CinemaAccent)
+                        .clip(ProgressBarShape)
+                        .background(PureWhite)
                 )
             }
 
@@ -1500,16 +1810,11 @@ private fun PlayerProgressBar(
                         .offset(x = thumbOffset)
                         .size(thumbSize)
                         .clip(CircleShape)
-                        .background(androidx.compose.ui.graphics.Color.White)
-                        .border(
-                            width = if (isLive) 2.dp else 1.5.dp,
-                            color = CinemaAccent,
-                            shape = CircleShape
-                        )
+                        .background(PureWhite)
                 )
             }
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(7.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1517,42 +1822,37 @@ private fun PlayerProgressBar(
         ) {
             Text(
                 text = if (isLive) "Đang phát trực tiếp" else formatTime(posMs),
-                color = androidx.compose.ui.graphics.Color.White,
+                color = PureWhite.copy(alpha = 0.90f),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            if (durMs > 0L) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = SeekAccelerator.formatRemaining(posMs, durMs),
-                        color = CinemaTextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "/  ${formatTime(durMs)}",
-                        color = CinemaTextMuted,
-                        fontSize = 12.sp
-                    )
-                }
-            } else {
+            if (!activeScrub) {
                 Text(
-                    text = "● LIVE",
-                    color = CinemaAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
+                    text = "▼ Nhấn Xuống để mở Tập phim, Phụ đề & Tùy chọn",
+                    color = CinemaTextMuted.copy(alpha = 0.78f),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
+            Text(
+                text = when {
+                    durMs > 0L -> SeekAccelerator.formatRemaining(posMs, durMs)
+                    isLive -> "LIVE"
+                    else -> "--:--"
+                },
+                color = CinemaTextSecondary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }
 
 @Composable
-private fun PlayerSideDrawer(
-    drawer: PlayerDrawer,
+private fun TvosPlayerBottomSheet(
+    activeTab: TvosPlayerSheet,
+    isPureLive: Boolean,
+    isLiveSport: Boolean,
     payload: PlayerLaunchPayload,
     serverIndex: Int,
     episodeIndex: Int,
@@ -1560,138 +1860,185 @@ private fun PlayerSideDrawer(
     activeStreamIndex: Int,
     subtitlesEnabled: Boolean,
     selectedSubtitleIdx: Int,
+    audioTracks: List<AudioTrackOption>,
     playbackSpeed: Float,
+    scaleMode: VideoScaleMode,
+    preferSoftwareDecoder: Boolean,
+    onSelectTab: (TvosPlayerSheet) -> Unit,
+    onSelectAudioTrack: (AudioTrackOption) -> Unit,
     onSelectServer: (Int) -> Unit,
     onSelectEpisode: (Int) -> Unit,
     onSelectStream: (Int) -> Unit,
     onBenchmarkStreams: () -> Unit,
     onToggleSubtitles: (Boolean, Int) -> Unit,
     onSelectSpeed: (Float) -> Unit,
-    onClose: () -> Unit
+    onSelectScaleMode: (VideoScaleMode) -> Unit,
+    onToggleDecoder: (Boolean) -> Unit
 ) {
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(drawer) {
+    val episodeRowState = rememberLazyListState()
+    val eps = payload.servers.getOrNull(serverIndex)?.episodes.orEmpty()
+
+    LaunchedEffect(activeTab, serverIndex) {
+        if (activeTab == TvosPlayerSheet.EPISODES && eps.isNotEmpty()) {
+            runCatching { episodeRowState.scrollToItem((episodeIndex - 1).coerceAtLeast(0)) }
+        }
+        delay(45L)
         runCatching { firstFocus.requestFocus() }
+    }
+
+    val availableTabs = remember(episodesCountKey(payload, serverIndex), isPureLive, isLiveSport, streams.size) {
+        buildList {
+            if ((payload.servers.getOrNull(serverIndex)?.episodes?.size ?: 0) > 1 || payload.servers.size > 1) {
+                add(TvosPlayerSheet.EPISODES to if (isLiveSport) "Trận & Kênh" else "Tập & Máy chủ")
+            }
+            if (!isPureLive) {
+                add(TvosPlayerSheet.SUBTITLES to "Phụ đề")
+            }
+            add(TvosPlayerSheet.STREAMS to "Nguồn phát (${streams.size})")
+            add(TvosPlayerSheet.OPTIONS to "Hình ảnh & Tốc độ")
+        }
     }
 
     Column(
         modifier = Modifier
-            .fillMaxSize()
+            .fillMaxWidth()
+            .height(258.dp)
+            .clip(RoundedCornerShape(24.dp))
             .background(CinemaGlassStrong)
-            .border(1.dp, CinemaGlassRim)
-            .padding(24.dp)
+            .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(24.dp))
+            .padding(horizontal = 24.dp, vertical = 18.dp)
     ) {
-        val heading = when (drawer) {
-            PlayerDrawer.EPISODES -> "Chọn tập & Server"
-            PlayerDrawer.STREAMS -> "Nguồn phát video"
-            PlayerDrawer.SUBTITLES -> "Phụ đề"
-            PlayerDrawer.SPEED -> "Tốc độ phát"
-            PlayerDrawer.NONE -> ""
-        }
-        Text(heading, color = CinemaTextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(14.dp))
+        // Top Segmented tvOS Tab Pill Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                availableTabs.forEach { (tab, title) ->
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    val selected = tab == activeTab
+                    Box(
+                        modifier = Modifier
+                            .clip(PillControlShape)
+                            .background(
+                                when {
+                                    focused -> PureWhite
+                                    selected -> CinemaGlassActive
+                                    else -> CinemaGlassPill
+                                }
+                            )
+                            .clickable(interactionSource = interaction, indication = null) {
+                                onSelectTab(tab)
+                            }
+                            .padding(horizontal = 15.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = title,
+                            color = when {
+                                focused -> CinemaBackground
+                                selected -> PureWhite
+                                else -> CinemaTextSecondary
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
 
-        when (drawer) {
-            PlayerDrawer.EPISODES -> {
+            Text(
+                text = "BACK Đóng bảng",
+                color = CinemaTextMuted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        when (activeTab) {
+            TvosPlayerSheet.EPISODES -> {
                 if (payload.servers.size > 1) {
-                    Text("Server", color = CinemaTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(6.dp))
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.height(160.dp)
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 10.dp)
                     ) {
                         itemsIndexed(payload.servers) { idx, srv ->
-                            DrawerOptionRow(
-                                title = srv.serverName,
-                                subtitle = "${srv.episodes.size} tập",
+                            TvosSheetOptionPill(
+                                label = "${cleanPlayerServerName(srv.serverName)} (${srv.episodes.size})",
                                 selected = idx == serverIndex,
-                                modifier = if (idx == serverIndex) Modifier.focusRequester(firstFocus) else Modifier,
+                                modifier = if (eps.isEmpty() && idx == serverIndex) Modifier.focusRequester(firstFocus) else Modifier,
                                 onClick = { onSelectServer(idx) }
                             )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
                 }
-                val eps = payload.servers.getOrNull(serverIndex)?.episodes.orEmpty()
-                Text("Danh sách tập (${eps.size})", color = CinemaTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(8.dp))
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                    modifier = Modifier.weight(1f)
+
+                val safeEpIdx = episodeIndex.coerceIn(0, (eps.size - 1).coerceAtLeast(0))
+                LazyRow(
+                    state = episodeRowState,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     itemsIndexed(eps, key = { _, e -> e.id }) { idx, ep ->
-                        DrawerOptionRow(
-                            title = ep.name,
-                            subtitle = if (idx == episodeIndex) "Đang phát" else null,
-                            selected = idx == episodeIndex,
-                            modifier = if (payload.servers.size <= 1 && idx == episodeIndex) Modifier.focusRequester(firstFocus) else Modifier,
+                        val selected = idx == safeEpIdx
+                        TvosSheetCheckCard(
+                            title = prettifyCardTitle(ep.name),
+                            subtitle = if (selected) "Đang phát" else "Nhấn OK để phát",
+                            selected = selected,
+                            cardWidth = 178.dp,
+                            modifier = if (selected) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onSelectEpisode(idx) }
                         )
                     }
                 }
             }
 
-            PlayerDrawer.STREAMS -> {
-                if (streams.size > 1) {
-                    DrawerOptionRow(
-                        title = "⚡ Đo tốc độ & Chọn server mượt nhất",
-                        subtitle = "Tự kiểm tra ping + băng thông từ mạng TV của bạn",
-                        selected = false,
-                        modifier = Modifier.focusRequester(firstFocus),
-                        onClick = onBenchmarkStreams
-                    )
-                    Spacer(Modifier.height(10.dp))
-                }
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    itemsIndexed(streams) { idx, stream ->
-                        DrawerOptionRow(
-                            title = stream.name,
-                            subtitle = when {
-                                stream.isWebViewFallback -> "Mở bằng trình phát Web"
-                                stream.isHls -> "Media3 HLS Native"
-                                else -> "Direct HTTP MKV / MP4 / TS"
-                            },
-                            selected = idx == activeStreamIndex,
-                            modifier = if (streams.size <= 1 && idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onSelectStream(idx) }
-                        )
-                    }
-                }
-            }
-
-            PlayerDrawer.SUBTITLES -> {
+            TvosPlayerSheet.SUBTITLES -> {
                 val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    item {
-                        DrawerOptionRow(
+                    item(key = "sub_off") {
+                        TvosSheetCheckCard(
                             title = "Tắt phụ đề",
+                            subtitle = "Ẩn toàn bộ phụ đề trên khung hình",
                             selected = !subtitlesEnabled,
-                            modifier = Modifier.focusRequester(firstFocus),
+                            cardWidth = 220.dp,
+                            modifier = if (!subtitlesEnabled) Modifier.focusRequester(firstFocus) else Modifier,
                             onClick = { onToggleSubtitles(false, 0) }
                         )
                     }
                     if (activeSubs.isEmpty()) {
-                        item {
-                            DrawerOptionRow(
-                                title = "Phụ đề tích hợp trong luồng",
-                                subtitle = "Tự động hiển thị nếu video có phụ đề",
+                        item(key = "sub_embedded") {
+                            TvosSheetCheckCard(
+                                title = "Phụ đề tích hợp",
+                                subtitle = "Tự động hiển thị phụ đề trong luồng video",
                                 selected = subtitlesEnabled,
+                                cardWidth = 240.dp,
+                                modifier = if (subtitlesEnabled) Modifier.focusRequester(firstFocus) else Modifier,
                                 onClick = { onToggleSubtitles(true, 0) }
                             )
                         }
                     } else {
+                        val safeSubIdx = selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
                         itemsIndexed(activeSubs) { idx, sub ->
-                            DrawerOptionRow(
+                            val isSel = subtitlesEnabled && idx == safeSubIdx
+                            TvosSheetCheckCard(
                                 title = sub.label,
                                 subtitle = sub.language.uppercase(),
-                                selected = subtitlesEnabled && idx == selectedSubtitleIdx,
+                                selected = isSel,
+                                cardWidth = 210.dp,
+                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
                                 onClick = { onToggleSubtitles(true, idx) }
                             )
                         }
@@ -1699,35 +2046,249 @@ private fun PlayerSideDrawer(
                 }
             }
 
-            PlayerDrawer.SPEED -> {
-                val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+            TvosPlayerSheet.STREAMS -> {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    itemsIndexed(speeds) { idx, spd ->
-                        DrawerOptionRow(
-                            title = if (spd == 1.0f) "1.0x (Chuẩn)" else "${spd}x",
-                            selected = spd == playbackSpeed,
-                            modifier = if (idx == 2) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onSelectSpeed(spd) }
+                    if (streams.size > 1 || payload.servers.size > 1) {
+                        item(key = "stream_benchmark") {
+                            TvosSheetCheckCard(
+                                title = "Đo tốc độ tự động",
+                                subtitle = "Kiểm tra băng thông các máy chủ & chọn nguồn mượt nhất",
+                                selected = false,
+                                leadingIcon = Icons.Default.Bolt,
+                                cardWidth = 248.dp,
+                                modifier = Modifier.focusRequester(firstFocus),
+                                onClick = onBenchmarkStreams
+                            )
+                        }
+                    }
+                    itemsIndexed(streams) { idx, stream ->
+                        val isSel = idx == activeStreamIndex
+                        TvosSheetCheckCard(
+                            title = stream.name,
+                            subtitle = when {
+                                stream.isWebViewFallback -> "Trình phát Web dự phòng"
+                                stream.isDash -> "Luồng MPEG-DASH Native"
+                                stream.isHls -> "Luồng HLS Native"
+                                else -> "Luồng trực tiếp MP4 / MKV"
+                            },
+                            selected = isSel,
+                            cardWidth = 228.dp,
+                            modifier = if (streams.size <= 1 && idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                            onClick = { onSelectStream(idx) }
                         )
                     }
                 }
             }
 
-            PlayerDrawer.NONE -> {}
-        }
+            TvosPlayerSheet.OPTIONS -> {
+                val speeds = remember { listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (audioTracks.size > 1) {
+                        item(key = "opt_audio") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = "Âm thanh",
+                                    color = CinemaTextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.width(104.dp)
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    itemsIndexed(audioTracks, key = { _, a -> a.id }) { _, opt ->
+                                        TvosSheetOptionPill(
+                                            label = opt.label,
+                                            selected = opt.selected,
+                                            onClick = { onSelectAudioTrack(opt) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-        Spacer(Modifier.height(10.dp))
-        PlayerPillButton(label = "Đóng (BACK)", onClick = onClose)
+                    item(key = "opt_aspect") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Khung hình",
+                                color = CinemaTextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(VideoScaleMode.entries) { _, mode ->
+                                    val isSel = mode == scaleMode
+                                    TvosSheetOptionPill(
+                                        label = mode.label,
+                                        selected = isSel,
+                                        modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
+                                        onClick = { onSelectScaleMode(mode) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "opt_decoder") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Giải mã màu",
+                                color = CinemaTextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvosSheetOptionPill(
+                                    label = "Phần cứng (HW · Mượt nhất)",
+                                    selected = !preferSoftwareDecoder,
+                                    onClick = { onToggleDecoder(false) }
+                                )
+                                TvosSheetOptionPill(
+                                    label = "Chống tím màu Dolby (SW)",
+                                    selected = preferSoftwareDecoder,
+                                    onClick = { onToggleDecoder(true) }
+                                )
+                            }
+                        }
+                    }
+
+                    if (!isPureLive) {
+                        item(key = "opt_speed") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = "Tốc độ phát",
+                                    color = CinemaTextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.width(104.dp)
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    itemsIndexed(speeds) { _, spd ->
+                                        TvosSheetOptionPill(
+                                            label = if (spd == 1.0f) "1.0x (Chuẩn)" else "${spd}x",
+                                            selected = spd == playbackSpeed,
+                                            onClick = { onSelectSpeed(spd) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            TvosPlayerSheet.NONE -> Unit
+        }
+    }
+}
+
+private fun episodesCountKey(payload: PlayerLaunchPayload, serverIndex: Int): Int =
+    payload.servers.getOrNull(serverIndex)?.episodes?.size ?: 0
+
+@Composable
+private fun TvosSheetCheckCard(
+    title: String,
+    subtitle: String? = null,
+    selected: Boolean,
+    leadingIcon: ImageVector? = null,
+    cardWidth: androidx.compose.ui.unit.Dp = 210.dp,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.04f else 1f,
+        animationSpec = tween(110),
+        label = "tvosSheetCardScale"
+    )
+    val bg = when {
+        focused -> PureWhite
+        selected -> PureWhite.copy(alpha = 0.18f)
+        else -> CinemaSurface.copy(alpha = 0.76f)
+    }
+
+    Column(
+        modifier = modifier
+            .width(cardWidth)
+            .height(92.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(SheetCardShape)
+            .background(bg)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = title,
+                color = if (focused) CinemaBackground else PureWhite,
+                fontSize = 14.sp,
+                fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (selected) {
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Đang chọn",
+                    tint = if (focused) CinemaBackground else PureWhite,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else if (leadingIcon != null) {
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = if (focused) CinemaBackground else CinemaGold,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
+                fontSize = 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
 @Composable
-private fun DrawerOptionRow(
-    title: String,
-    subtitle: String? = null,
+private fun TvosSheetOptionPill(
+    label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
@@ -1735,54 +2296,53 @@ private fun DrawerOptionRow(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.03f else 1f,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow),
-        label = "drawer_row_scale"
+        targetValue = if (focused) 1.05f else 1f,
+        animationSpec = tween(100),
+        label = "tvosOptPillScale"
     )
-    val bg = when {
-        focused -> androidx.compose.ui.graphics.Color.White
-        selected -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f)
-        else -> CinemaSurface.copy(alpha = 0.72f)
-    }
-    val borderColor = when {
-        focused -> androidx.compose.ui.graphics.Color.White
-        selected -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.45f)
-        else -> CinemaGlassRim
-    }
-    Column(
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = modifier
-            .fillMaxWidth()
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(DrawerRowShape)
-            .background(bg)
-            .border(if (focused) 2.dp else 1.dp, borderColor, DrawerRowShape)
+            .clip(PillControlShape)
+            .background(
+                when {
+                    focused -> PureWhite
+                    selected -> CinemaGlassActive
+                    else -> CinemaGlassPill
+                }
+            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .padding(horizontal = 14.dp, vertical = 7.dp)
     ) {
-        Text(
-            text = title,
-            color = if (focused) CinemaBackground else CinemaTextPrimary,
-            fontSize = 14.sp,
-            fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        if (!subtitle.isNullOrBlank()) {
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                color = if (focused) CinemaBackground.copy(alpha = 0.76f) else CinemaTextMuted,
-                fontSize = 11.sp
+        if (selected) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = null,
+                tint = if (focused) CinemaBackground else PureWhite,
+                modifier = Modifier.size(14.dp)
             )
         }
+        Text(
+            text = label,
+            color = when {
+                focused -> CinemaBackground
+                selected -> PureWhite
+                else -> CinemaTextSecondary
+            },
+            fontSize = 12.5.sp,
+            fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
     }
 }
 
 @Composable
-private fun PlayerIconButton(
+private fun TvosTransportIconButton(
     icon: ImageVector,
     contentDescription: String,
     primary: Boolean = false,
@@ -1792,15 +2352,15 @@ private fun PlayerIconButton(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.12f else 1f,
-        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow),
-        label = "player_icon_scale"
+        targetValue = if (focused) 1.10f else 1f,
+        animationSpec = spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMediumLow),
+        label = "tvosTransportIconScale"
     )
-    val size = if (primary) 50.dp else 40.dp
+    val size = if (primary) 44.dp else 36.dp
     val bg = when {
-        focused -> androidx.compose.ui.graphics.Color.White
-        primary -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f)
-        else -> CinemaGlass
+        focused -> PureWhite
+        primary -> PureWhite.copy(alpha = 0.24f)
+        else -> CinemaGlassPill
     }
     Box(
         contentAlignment = Alignment.Center,
@@ -1812,72 +2372,22 @@ private fun PlayerIconButton(
             .size(size)
             .clip(CircleShape)
             .background(bg)
-            .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlassRim,
-                shape = CircleShape
-            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = if (focused) CinemaBackground else androidx.compose.ui.graphics.Color.White,
-            modifier = Modifier.size(if (primary) 26.dp else 20.dp)
+            tint = if (focused) CinemaBackground else PureWhite,
+            modifier = Modifier.size(if (primary) 24.dp else 19.dp)
         )
     }
 }
 
 @Composable
-private fun PlayerChipAction(
-    icon: ImageVector,
+private fun TvosTransportPillButton(
     label: String,
-    onClick: () -> Unit
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.07f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-        label = "player_chip_scale"
-    )
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(PillControlShape)
-            .background(if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlass)
-            .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlassRim,
-                shape = PillControlShape
-            )
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 8.dp)
-    ) {
-        Icon(
-            icon,
-            contentDescription = label,
-            tint = if (focused) CinemaBackground else CinemaTextPrimary,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = label,
-            color = if (focused) CinemaBackground else CinemaTextPrimary,
-            fontSize = 12.sp,
-            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium
-        )
-    }
-}
-
-@Composable
-private fun PlayerPillButton(
-    label: String,
-    primary: Boolean = false,
+    icon: ImageVector? = null,
+    emphasized: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -1886,15 +2396,16 @@ private fun PlayerPillButton(
     val scale by animateFloatAsState(
         targetValue = if (focused) 1.06f else 1f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-        label = "player_pill_scale"
+        label = "tvosTransportPillScale"
     )
     val bg = when {
-        focused -> androidx.compose.ui.graphics.Color.White
-        primary -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.24f)
-        else -> CinemaGlass
+        focused -> PureWhite
+        emphasized -> PureWhite.copy(alpha = 0.24f)
+        else -> CinemaGlassPill
     }
-    Box(
-        contentAlignment = Alignment.Center,
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = modifier
             .graphicsLayer {
                 scaleX = scale
@@ -1902,19 +2413,23 @@ private fun PlayerPillButton(
             }
             .clip(PillControlShape)
             .background(bg)
-            .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) androidx.compose.ui.graphics.Color.White else CinemaGlassRim,
-                shape = PillControlShape
-            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp)
+            .padding(horizontal = 13.dp, vertical = 8.dp)
     ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (focused) CinemaBackground else CinemaTextPrimary,
+                modifier = Modifier.size(15.dp)
+            )
+        }
         Text(
             text = label,
-            color = if (focused) CinemaBackground else androidx.compose.ui.graphics.Color.White,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold
+            color = if (focused) CinemaBackground else CinemaTextPrimary,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
     }
 }

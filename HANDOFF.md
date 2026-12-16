@@ -1,37 +1,35 @@
-# HANDOFF — BMKF TV (Android TV)
+# HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ & cài đặt mọi TV)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-14` — **Phiên bản:** `v3.3.0` (`versionCode = 17`), `schemaVersion = 10`.
-- **Trạng thái build, test & cài đặt TV:**
-  - `assembleRelease` biên dịch trên **Google Colab Pro** (`GDrive:ColabCache/android-cache.tar.zst`, `BUILD SUCCESSFUL in 3m 12s`, đã tắt sạch VM `0` session), `aapt2` xác nhận `versionCode='17' versionName='3.3.0'`, `apksigner verify` PASS (v1/v2). R8 Minified Release APK (`3.72 MB`, ký khớp `~/.android/debug.keystore`) đã lưu tại `/Users/dongnv/Downloads/BMKF-TV.apk` và cài trực tiếp lên **VINATV 4K** (`192.168.1.31:5555`, `lastUpdateTime=2026-12-14 11:26:05`).
-  - JUnit `testDebugUnitTest` trong lần build trên đạt `31/32` PASS (`1` skipped là `LiveProvidersSmokeTest` khi `bmkf.liveSmoke=false`; `1` fail cũ ở `ProviderParsingTest.kt:861` do còn assert `schemaVersion == 9` — đã cập nhật lên `10` trong mã nguồn, cần chạy lại `testDebugUnitTest` ở lần build Colab kế tiếp).
+- **Ngày cập nhật:** `2026-12-16` — **Phiên bản:** `v3.4.0` (`versionCode = 18`), `schemaVersion = 12`, `minSdk = 21` / `targetSdk = 34` (tương thích mọi Android TV, Google TV, Fire TV & TV Box từ Android 5.0+).
+- **Build, Test & Unslop Audit (`colab-build-guard` trần 5 phút + dọn sạch daemon):**
+  - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`)** trên toàn bộ 65 file nguồn.
+  - **`53/53` Unit Tests PASS** (`1` skipped là `LiveProvidersSmokeTest` khi `bmkf.liveSmoke=false`, **`0` failed**) + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v3.4.0-release.apk` (**`3.9 MB`**, SHA-256 `ed7c418e6041ea184844843fbbb9d48150076b8db87098f082591b2746613a24`); `0` session Colab treo, `0` Gradle/Kotlin daemon tồn đọng.
+- **Triển khai & Kiểm định thực tế trên VINATV 4K (`192.168.1.31:5555`, Android 9 / SDK 28, 2 GB RAM):**
+  - `adb install -r /Users/dongnv/Downloads/BMKF-TV.apk` **Success** (`versionCode=18`, `versionName=3.4.0`), khởi chạy mượt `0` crash.
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
 ## 2. Đã hoàn thành
-- **Tự động đồng bộ tên miền nguồn Phim & Bóng đá (`v3.3.0`, 2026-12-14):**
-  - Thêm `SourceDirectorySync.kt` + `SourceDirectorySyncTest.kt`: tự đồng bộ danh bạ 10 nguồn từ `https://car.nguyendong.cv/api/sources` (fallback `https://carhub-vf5.pages.dev/api/sources`) khi mở app (`BmkfTvApp.kt`), chỉ cập nhật URL đang khỏe và giữ nguyên manifest Stremio tùy chỉnh của người dùng.
-  - Nâng `AppSettings` lên `schemaVersion = 10` (`Models.kt`, `LocalStorage.kt`): cập nhật mặc định `xoilaczlz.co`, `gavango.com`, `colatvwsi.cc`, tự nâng cấp dữ liệu cũ từ `xoilacz.ca`/`gavang69.com`/`colatv111.live`; `VsMovProvider.kt` dùng Referer động theo domain hiện tại.
-  - `SettingsScreen.kt`: thêm công tắc *"Tự động cập nhật tên miền nguồn"* và nút *"Đồng bộ tên miền ngay"*.
-- **Chuẩn kiến trúc Apple TV tvOS 18 (`v3.2.0`):**
-- **Full-Bleed 100% 16:9 Cinema Hero & Detail (`HeroSpotlight.kt`, `HomeScreen.kt`, `DetailScreen.kt`):**
-  - Ảnh nền phim tràn kín toàn bộ màn hình `1920×1080` (`16:9` thực, `Alignment.TopCenter`, tự chuyển `Fit` + nền ambient nếu nguồn chỉ có ảnh dọc `< 1.35`) — **0% cắt đầu/mặt**, không còn cột đen cố định ăn mép trái hay hộp poster đè nền.
-  - Phủ chuyển sắc tối mượt nửa dưới kiểu tvOS 18; cụm tiêu đề + mô tả ngắn (rộng `45%` không đè cụm chấm tròn giữa) tự mờ đi (`alpha = 0`) khi bung sidebar hoặc cuộn xuống kệ dưới; nền tự hạ sáng `86%` obsidian khi cuộn xuống để toàn bộ phụ đề các kệ phim sắc nét tuyệt đối.
-  - Màn hình Chi tiết tràn viền 100%, đưa **Danh sách tập** lên ngay sau nút *Phát ngay*, khử sạch ký hiệu scraper `(NC)/(KK)/(VS)/ShowBox` thành `Phụ đề #1`, `Thuyết minh 1080p`, `Quốc tế 4K`.
-- **Floating Rounded Frosted-Glass Sidebar chuẩn tvOS 18 (`AppNavigation.kt`, `TvFocusSpec.kt`):**
-  - Ẩn hoàn toàn (`0dp`) khi duyệt phim để TV tràn điện ảnh 4 cạnh; bấm `Trái` ở cột đầu tiên bất kỳ (`onLeftOpenMenu`) hoặc bấm `Back` sẽ trượt thẻ kính mờ bo tròn `24dp` lơ lửng (`97%` nền obsidian mịn, header `BMKF TV + đồng hồ`, pill focus trắng tinh, **Sport TV** đẩy xuống nhóm dưới ngay trên *Cài đặt*); bấm `Phải` (`onRightCloseMenu`) đóng mượt ngay về nội dung.
-- **Thẻ Apple TV 16:9 & Lưới Phim lẻ/Phim bộ tức thì (`MovieCard.kt`, `MovieRepository.kt`, `BrowseCategoryScreen.kt`, `SearchScreen.kt`, `SportTvScreen.kt`, `LibraryScreen.kt`, `SettingsScreen.kt`):**
-  - `AppleTvWideCard` (`208dp`, `16:9`, 4 thẻ + thẻ thứ 5 ló mép phải) giữ **100% ảnh thuần sạch** (chỉ thanh tiến độ trắng mảnh kiểu `CODA` cho *Tiếp tục xem*), 2 dòng Tiêu đề & Phụ đề gọn gàng nằm hẳn **bên dưới ảnh**; `PosterMovieCard` (lưới 6 cột) cũng sạch tuyệt đối bên trong ảnh kèm viền đệm tối `2.5dp` trong khung trắng focus và thẻ chữ fallback khi ảnh lỗi.
-  - `streamUnifiedBrowse()` trả ngay cache Home tức thì (`0ms`) rồi đổ dần từng nguồn nhanh nhất (timeout `3.8s`/nguồn) giúp **Phim lẻ** & **Phim bộ** bung lưới đầy đủ dưới `2.5s` thay vì treo chờ nguồn chậm; **Sport TV** tô đỏ Apple Red cho huy hiệu `HOT`/LIVE và nằm ở cuối Trang chủ & cuối Sidebar; **Tìm kiếm** dùng nút trigger không bung bàn phím ảo trước (hết bẫy phím `Trái`).
-- **Trình phát Netflix (`TvPlayerActivity.kt`, `SeekAccelerator.kt`):**
-  - Tua nhanh thích ứng `±10s/±30s/±60s`, thanh quick-scrub tối giản đáy màn hình + chấm tua trắng + đếm ngược `-MM:SS`, HUD/Drawer kính mờ, tự ẩn nút VOD thừa trên luồng `● LIVE`.
+- **`v3.4.0` — Đồng bộ Toàn diện Nguồn Phim 4K, Truyền hình Live TV (~740+ kênh & Quốc Tế `vmt47`), Sport TV 5 BLV + 28 FAST, Lọc 18+ Gia đình & Đo tốc độ 24/7 (`2026-12-16`):**
+  - **5 Engine Phim Quốc tế 4K/1080p + MPEG-DASH & Đa kênh âm thanh (`ShowBoxProvider.kt`, `TvPlayerActivity.kt`):** Thay thế ShowBox đơn lẻ cũ bằng bộ tổng hợp 5 nguồn (`NoTorrent` · `MovieBox` · `4KHDHub R2` · `CNCVerse` · `ShowBox Custom`), tự lọc phim chưa chiếu rạp/chưa có bản đẹp, ghép cầu nối `Vietsub` tự động, hỗ trợ luồng `MPEG-DASH` (`media3-exoplayer-dash`) và chọn kênh `Âm thanh`.
+  - **Bổ sung mục `Truyền hình` (Live TV ~740+ kênh + EPG) ngay trên Floating Sidebar (`VmtTvParser.kt`, `LiveChannelAggregator.kt`, `LiveTvRepository.kt`, `LiveStreamResolver.kt`, `ClearKeyDrmHelper.kt`, `LiveTvScreen.kt`, `LiveTvActivity.kt`):**
+    - Gộp 48 kênh chuẩn nhà đài Việt Nam không mã hóa (`VTV`, `HTV`, `SCTV`, `VTVcab`, `THVL`) + `tinyurl.com/vmt47` (EPG `lichphatsong.io.vn/epg.xml`, Radio VOV/VOH, địa phương) + 5 kho IPTV VN + 28 kênh Thể thao FAST 24/7.
+    - Tách nổi bật 2 tab **`Quốc Tế` (`48` kênh: `HBO`, `Cinemax HD`, `Warner TV`, `AXN HD`, `Box Movie 1`, `Box Hits`, `Hollywood Classics`, `Discovery`, `BBC Earth`, `Cartoon Network HD`, `CNN`, `Bloomberg`, `NHK World`, `KBS World`...)** và **`Hàn · Trung · Châu Á` (`40` kênh: `CCTV1..17`, `MBC`, `SBS`, `TVN`, `MONOMAX SPORT`...)** ngay trước `Địa phương`; chặn triệt để link multicast `udpxy` ngụy trang chết (`khaitv.giize.com`, `toiyeuvietnam.dpdns.org`) và tự chuyển mirror khi kẹt sóng quá `8s`.
+  - **Live Sport 5 Nhà đài BLV Việt + 28 Kênh Thể thao Quốc tế FAST 24/7 + Highlights (`SutBongClient.kt`, `FreeGlobalSportsCatalog.kt`, `SportTvProvider.kt`, `SportTvScreen.kt`):** Tích hợp trực tiếp API trận đấu hàng ngày của **Sút Bóng TV / SportzX (`biz.vnres.co`)** cùng ColaTV, Gà Vàng, Xôi Chè, Xôi Lạc, 28 kênh FAST 24/7 (`FIFA+`, `beIN SPORTS XTRA`, `CBS Golazo`, `Red Bull TV`, `DAZN`...) và Highlights `ScoreBat v3`.
+  - **Đo tốc độ 4 mảng & Tự chữa lành tên miền 15 phút/lần cho mọi mạng bạn bè (`MovieSpeedRegistry.kt`, `SourceDirectorySync.kt`, `BmkfTvApp.kt`, `MovieRepository.kt`, `StreamSpeedTester.kt`, `DetailScreen.kt`, `SettingsScreen.kt`):**
+    - Đồng bộ định kỳ 15 phút/lần từ endpoint HTTPS công khai `https://car.nguyendong.cv/api/sources` (do Note 8 Homeserver cập nhật 24/7) → tự chữa lành 10/10 tên miền Phim/Bóng đá + `resolvedVmttvUrl` và đồng bộ băng thông thực (`movieSpeed`, `sportSpeed`, `tvSpeed`) cho mọi TV cài app mà không cần chỉnh tay.
+    - Tự dò chéo Server Direct HLS xuyên nguồn (`enrichWithFastPartnerDirectServers`), xác thực `#EXTM3U` thật trên VSMov, đo phân đoạn giữa phim (`middle segment`), hiển thị `Mbps` thực trên chip server & Cài đặt, và tự động nhảy sang `EpisodeServer` kế tiếp (giữ nguyên giây đang xem) nếu kẹt tải quá `8s`.
+  - **Chế độ Gia đình · Ẩn phim & kênh 18+ đa tầng (`AdultContentFilter.kt`, bật mặc định):** Chặn tự động 4 tầng (`category` JSON gốc, đồng bộ slug `phim-18` chéo nguồn, mã JAV/từ khóa chặt, khóa Chi tiết/Thư viện/Live TV) kèm công tắc bật/tắt ngay đầu mục Cài đặt.
+- **Chuẩn kiến trúc Apple TV tvOS 18 (`v3.2.0–v3.3.0`):** Full-bleed 16:9 Cinema Hero & Detail, Floating Rounded Frosted-Glass Sidebar (`onLeftOpenMenu` / `onRightCloseMenu`), thẻ Apple TV 16:9 sạch chữ bên dưới ảnh và trình phát tua nhanh thích ứng `±10s/±30s/±60s`.
 
 ## 3. Quyết định đã chốt & Không làm ngược lại
-- **Build nặng BẮT BUỘC chạy trên Google Colab Pro:** Không chạy `./gradlew` trên MacBook Air 8 GB RAM; truyền tạm `~/.android/debug.keystore` để ký khớp key nâng cấp giữ dữ liệu TV, rồi xóa sạch file tạm và `colab stop`.
+- **Build nặng chạy qua `~/.local/bin/colab-build-guard --max-total 300 --max-stall 90`:** Ký bằng `~/.android/debug.keystore` để nâng cấp đè giữ nguyên dữ liệu người dùng, xuất ra cả `/Users/dongnv/Downloads/BMKF-TV.apk` (file chia sẻ bạn bè) và `dist_builds/bmkf-tv-v3.4.0-release.apk`, đảm bảo `0` session Colab và `0` daemon Gradle/Kotlin tồn đọng.
 - **Không đổi tên enum `SourceId.K20` hay khóa JSON `k20ManifestUrl`:** Giữ tương thích 100% `favorites_v1`, `history_v1`, `settings_v1`.
-- **Dùng `onLeftOpenMenu` / `onRightCloseMenu` (`onPreviewKeyEvent`)** cho Floating Sidebar và nút trigger cho `SearchScreen` để remote Android TV không bao giờ bị cụt focus hay bị Gboard TV nuốt phím.
 - **Không đọc/ghi/commit `local.properties` hay `.apk`**, luôn kiểm tra `nc -z -G 2 192.168.1.31 5555` trước khi `adb connect`.
 
-## 4. Lệnh cài nhanh lên TV
+## 4. Lệnh cài nhanh lên TV & File chia sẻ
+- File APK chia sẻ cho bạn bè: `/Users/dongnv/Downloads/BMKF-TV.apk`
+- Cài nhanh qua ADB:
 ```bash
 nc -z -G 2 192.168.1.31 5555 && adb connect 192.168.1.31:5555 && adb -s 192.168.1.31:5555 install -r /Users/dongnv/Downloads/BMKF-TV.apk
 ```

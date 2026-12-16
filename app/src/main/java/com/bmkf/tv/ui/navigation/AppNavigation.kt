@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SportsSoccer
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -62,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
@@ -71,6 +73,7 @@ import com.bmkf.tv.ui.screens.BrowseCategoryScreen
 import com.bmkf.tv.ui.screens.DetailScreen
 import com.bmkf.tv.ui.screens.HomeScreen
 import com.bmkf.tv.ui.screens.LibraryScreen
+import com.bmkf.tv.ui.screens.LiveTvScreen
 import com.bmkf.tv.ui.screens.SearchScreen
 import com.bmkf.tv.ui.screens.SettingsScreen
 import com.bmkf.tv.ui.screens.SportTvScreen
@@ -97,6 +100,7 @@ enum class TvNavTab(
     MOVIES("Phim lẻ", Icons.Rounded.Movie),
     SERIES("Phim bộ", Icons.Rounded.LiveTv),
     LIBRARY("Thư viện", Icons.Rounded.Bookmarks),
+    LIVE_TV("Truyền hình", Icons.Rounded.Tv, isSecondarySection = true),
     SPORT_TV("Sport TV", Icons.Rounded.SportsSoccer, isSecondarySection = true),
     SETTINGS("Cài đặt", Icons.Rounded.Settings, isSecondarySection = true)
 }
@@ -122,7 +126,8 @@ fun BmkfTvRoot(
     app: BmkfTvApp,
     searchShortcutTick: Int = 0,
     onExitApp: () -> Unit = {},
-    onLaunchPlayer: (PlayerLaunchPayload) -> Unit
+    onLaunchPlayer: (PlayerLaunchPayload) -> Unit,
+    onLaunchLiveTv: (LiveChannel) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
 
@@ -334,6 +339,13 @@ fun BmkfTvRoot(
                                 onQuickPlay = ::handleQuickPlay
                             )
 
+                            TvNavTab.LIVE_TV -> LiveTvScreen(
+                                app = app,
+                                contentFocusRequester = contentFocusRequester,
+                                onRequestOpenMenu = ::openSidebar,
+                                onPlayChannel = onLaunchLiveTv
+                            )
+
                             TvNavTab.SPORT_TV -> SportTvScreen(
                                 repository = app.repository,
                                 contentFocusRequester = contentFocusRequester,
@@ -344,7 +356,11 @@ fun BmkfTvRoot(
                             TvNavTab.SETTINGS -> SettingsScreen(
                                 storage = app.storage,
                                 contentFocusRequester = contentFocusRequester,
-                                onRequestOpenMenu = ::openSidebar
+                                onRequestOpenMenu = ::openSidebar,
+                                onInvalidateCaches = {
+                                    app.repository.trimCaches()
+                                    scope.launch { app.liveTvRepository.refreshPlaylist(force = true) }
+                                }
                             )
                         }
                     }

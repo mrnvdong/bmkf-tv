@@ -2,11 +2,15 @@ package com.bmkf.tv.data.network
 
 import com.bmkf.tv.data.model.AppSettings
 import com.bmkf.tv.data.model.DEFAULT_COBE_WEB_URL
+import com.bmkf.tv.data.model.DEFAULT_COLATV_API_URL
 import com.bmkf.tv.data.model.DEFAULT_COLATV_URL
 import com.bmkf.tv.data.model.DEFAULT_GAVANG_URL
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_API_BASE
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_WEB_BASE
 import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
+import com.bmkf.tv.data.model.DEFAULT_SUTBONG_API_URL
+import com.bmkf.tv.data.model.DEFAULT_SUTBONG_URL
+import com.bmkf.tv.data.model.DEFAULT_VMTTV_URL
 import com.bmkf.tv.data.model.DEFAULT_XOICHE_URL
 import com.bmkf.tv.data.model.DEFAULT_XOILAC_URL
 import com.bmkf.tv.data.storage.LocalStorage
@@ -90,6 +94,7 @@ object SourceDirectorySync {
 
         val healthyCount = root["healthyCount"]?.jsonPrimitive?.intOrNull ?: sources.size
         val totalCount = root["totalCount"]?.jsonPrimitive?.intOrNull ?: sources.size
+        MovieSpeedRegistry.updateFromSourcesRootJson(root)
         val nextLastAuto = current.lastAutoSyncedUrls.toMutableMap()
         val changedFields = mutableListOf<String>()
 
@@ -142,6 +147,9 @@ object SourceDirectorySync {
         val gvRemote = sourceField("gavang", "url")
         val xcRemote = sourceField("xoiche", "url")
         val clRemote = sourceField("cola", "webUrl")
+        val clApiRemote = sourceField("cola", "apiUrl", fallbackField = "apiUrl")
+        val sbWebRemote = sourceField("sutbong", "webUrl")
+        val sbApiRemote = sourceField("sutbong", "apiUrl", fallbackField = "apiUrl")
 
         val nextKk = resolveUpdatedUrl("kkPhimBaseUrl", current.kkPhimBaseUrl, kkRemote, LEGACY_KKPHIM)
         val nextVs = resolveUpdatedUrl("vsMovBaseUrl", current.vsMovBaseUrl, vsRemote, LEGACY_VSMOV)
@@ -162,8 +170,15 @@ object SourceDirectorySync {
         val nextGv = resolveUpdatedUrl("gaVangUrl", current.gaVangUrl, gvRemote, LEGACY_GAVANG)
         val nextXc = resolveUpdatedUrl("xoiCheUrl", current.xoiCheUrl, xcRemote, LEGACY_XOICHE)
         val nextCl = resolveUpdatedUrl("colaTvUrl", current.colaTvUrl, clRemote, LEGACY_COLA)
+        val nextClApi = resolveUpdatedUrl("colaTvApiUrl", current.colaTvApiUrl, clApiRemote, LEGACY_COLA_API)
+        val nextSbWeb = resolveUpdatedUrl("sutBongUrl", current.sutBongUrl, sbWebRemote, LEGACY_SUTBONG_WEB)
+        val nextSbApi = resolveUpdatedUrl("sutBongApiUrl", current.sutBongApiUrl, sbApiRemote, LEGACY_SUTBONG_API)
+        val vmttvRemote = MovieSpeedRegistry.latestResolvedVmttvUrl()
+            ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        val nextVmttv = resolveUpdatedUrl("vmttvUrl", current.vmttvUrl, vmttvRemote, LEGACY_VMTTV)
 
         val updated = current.copy(
+            vmttvUrl = nextVmttv,
             kkPhimBaseUrl = nextKk,
             vsMovBaseUrl = nextVs,
             coBeWebBaseUrl = nextCbWeb,
@@ -175,6 +190,9 @@ object SourceDirectorySync {
             gaVangUrl = nextGv,
             xoiCheUrl = nextXc,
             colaTvUrl = nextCl,
+            colaTvApiUrl = nextClApi,
+            sutBongUrl = nextSbWeb,
+            sutBongApiUrl = nextSbApi,
             lastSourceSyncEpochMs = nowMs,
             lastAutoSyncedUrls = nextLastAuto
         )
@@ -218,8 +236,12 @@ object SourceDirectorySync {
         normalizeCompare(DEFAULT_XOILAC_URL),
         "https://xoilacz.ca",
         "https://xoilaczlz.co",
+        "https://xoilaczmz.co",
+        "https://xoilaczdd.tv",
         "xoilacz.ca",
-        "xoilaczlz.co"
+        "xoilaczlz.co",
+        "xoilaczmz.co",
+        "xoilaczdd.tv"
     )
     private val LEGACY_GAVANG = setOf(
         normalizeCompare(DEFAULT_GAVANG_URL),
@@ -233,7 +255,32 @@ object SourceDirectorySync {
         normalizeCompare(DEFAULT_COLATV_URL),
         "https://colatv111.live",
         "https://colatvwsi.cc",
+        "https://colatvwsj.cc",
+        "https://colatvwsk.cc",
         "colatv111.live",
-        "colatvwsi.cc"
+        "colatvwsi.cc",
+        "colatvwsj.cc",
+        "colatvwsk.cc"
+    )
+    private val LEGACY_COLA_API = setOf(
+        normalizeCompare(DEFAULT_COLATV_API_URL),
+        "https://api.cltvlv.com",
+        "api.cltvlv.com"
+    )
+    private val LEGACY_SUTBONG_WEB = setOf(
+        normalizeCompare(DEFAULT_SUTBONG_URL),
+        "https://sutbongtv.tv",
+        "https://sutbong.tv",
+        "sutbongtv.tv",
+        "sutbong.tv"
+    )
+    private val LEGACY_SUTBONG_API = setOf(
+        normalizeCompare(DEFAULT_SUTBONG_API_URL),
+        "https://biz.vnres.co/api/live/livingRoom",
+        "biz.vnres.co"
+    )
+    private val LEGACY_VMTTV = setOf(
+        normalizeCompare(DEFAULT_VMTTV_URL),
+        "https://tinyurl.com/vmt47"
     )
 }

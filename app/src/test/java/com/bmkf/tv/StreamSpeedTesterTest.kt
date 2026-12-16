@@ -33,9 +33,9 @@ class StreamSpeedTesterTest {
         assertTrue(smoothMediumBitrate.smoothnessScore > starvedHighBitrate.smoothnessScore)
         assertTrue(starvedHighBitrate.smoothnessScore > deadServer.smoothnessScore)
 
-        assertTrue(smoothMediumBitrate.toAnnotatedStream().name.startsWith("🟢"))
-        assertTrue(starvedHighBitrate.toAnnotatedStream().name.startsWith("🟡"))
-        assertTrue(deadServer.toAnnotatedStream().name.startsWith("❌"))
+        assertTrue(smoothMediumBitrate.toAnnotatedStream().name.startsWith("[Nhanh]"))
+        assertTrue(starvedHighBitrate.toAnnotatedStream().name.startsWith("[Ổn]"))
+        assertTrue(deadServer.toAnnotatedStream().name.startsWith("[Lỗi]"))
     }
 
     @Test
@@ -48,5 +48,37 @@ class StreamSpeedTesterTest {
             tracks-v2a1/mono.m3u8
         """.trimIndent()
         assertEquals(3.2, StreamSpeedTester.parseLowestBandwidthMbps(m3u8), 0.01)
+    }
+
+    @Test
+    fun pickProbeSegmentLineSelectsMiddleSegmentForVodAndLatestSegmentForLive() {
+        val vodM3u8 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:6
+            #EXTINF:6.0,
+            seg_000.ts
+            #EXTINF:6.0,
+            seg_001.ts
+            #EXTINF:6.0,
+            seg_002.ts
+            #EXTINF:6.0,
+            seg_003.ts
+            #EXTINF:1.2,
+            seg_004_credits_tail.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        assertEquals("seg_002.ts", StreamSpeedTester.pickProbeSegmentLine(vodM3u8))
+
+        val liveM3u8 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:4
+            #EXTINF:4.0,
+            live_101.ts
+            #EXTINF:4.0,
+            live_102.ts
+            #EXTINF:4.0,
+            live_103.ts
+        """.trimIndent()
+        assertEquals("live_103.ts", StreamSpeedTester.pickProbeSegmentLine(liveM3u8))
     }
 }

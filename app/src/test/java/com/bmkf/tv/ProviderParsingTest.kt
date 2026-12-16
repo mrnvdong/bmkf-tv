@@ -4,13 +4,18 @@ import com.bmkf.tv.data.model.AppSettings
 import com.bmkf.tv.data.model.DEFAULT_COBE_WEB_URL
 import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
 import com.bmkf.tv.data.model.EpisodeItem
+import com.bmkf.tv.data.model.GenreItem
 import com.bmkf.tv.data.model.MediaType
+import com.bmkf.tv.data.model.MovieDetail
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.WatchHistoryEntry
+import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.StreamResolver
+import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.source.CoBePhimProvider
 import com.bmkf.tv.data.source.ColaTvClient
+import com.bmkf.tv.data.source.FreeGlobalSportsCatalog
 import com.bmkf.tv.data.source.GaVangClient
 import com.bmkf.tv.data.source.K20StremioProvider
 import com.bmkf.tv.data.source.KhoPhimProvider
@@ -556,7 +561,7 @@ class ProviderParsingTest {
 
     @Test
     fun colaTvParsesMatchesAndMultiCdnDetailStreams() {
-        val cl = ColaTvClient { "https://colatv111.live/" }
+        val cl = ColaTvClient(entryUrlProvider = { "https://colatv111.live/" })
         val listJson = """
             {
               "code": "0000",
@@ -858,7 +863,7 @@ class ProviderParsingTest {
             k20ManifestUrl = "https://sc.k-20.xyz/manifest.json"
         )
         val migrated = LocalStorage.migrateSettings(oldV8, savedVersion = 8)
-        assertEquals(10, migrated.schemaVersion)
+        assertEquals(12, migrated.schemaVersion)
         assertEquals(DEFAULT_COBE_WEB_URL, migrated.coBeWebBaseUrl)
         assertEquals(DEFAULT_NGUONC_API_URL, migrated.k20ManifestUrl)
 
@@ -899,5 +904,225 @@ class ProviderParsingTest {
 
         val kkEp12 = EpisodeItem(id = "Vietsub_tap-12", name = "Tập 12", slug = "tap-12", season = 1, episodeNumber = 12)
         assertEquals(1, kkEp12.findMatchingIndexIn(showBoxSeriesEps))
+    }
+
+    @Test
+    fun multiEngineInternationalAggregatorParsesFiltersAndRoutesTiers() {
+        val provider = ShowBoxProvider(
+            manifestUrlProvider = { "" },
+            k20BaseUrlProvider = { "https://phim.nguonc.com/api" }
+        )
+
+        // Active addon pool includes all 5 live zero-torrent direct engines even when custom ShowBox URL is empty
+        val endpoints = provider.activeAddonEndpoints()
+        assertTrue(endpoints.size >= 5)
+        assertTrue(endpoints.any { it.label == "NoTorrent" })
+        assertTrue(endpoints.any { it.label == "MovieBox" })
+        assertTrue(endpoints.any { it.label == "4KHDHub" })
+
+        // 1. NoTorrent parsing (strips emojis, normalizes provider badge, filters Latino after Original)
+        val noTorrentJson = """
+            {
+              "streams": [
+                {"name": "🇲🇽 1080p - MPV Player", "title": "Audio Latino VidPlay - Notorrent", "url": "https://cdn.example.com/latino.m3u8"},
+                {"name": "🌐 1080p - MPV Player", "title": "Original Audio [FREE TRIAL] VidPlay - Notorrent", "url": "https://cdn.example.com/orig.m3u8"}
+              ]
+            }
+        """.trimIndent()
+        val ntStreams = provider.parseShowBoxStreamsResponse(noTorrentJson, sourcePrefix = "NoTorrent")
+        assertEquals(2, ntStreams.size)
+        assertTrue(ntStreams.all { it.name.startsWith("NoTorrent") && it.isHls })
+
+        // 2. 4KHDHub parsing (drops HTML download-only & hubdrive wrappers, formats videoSize bytes, ranks WEB-DL ahead of 65GB REMUX)
+        val hdhubJson = """
+            {
+              "streams": [
+                {"name": "4KHDHub 4K", "title": "[10Gbps Download Only] Movie 2160p", "url": "https://cryptonewz.online/dl.php?link=abc"},
+                {"name": "4KHDHub 4K", "title": "[HubDrive] Movie 2160p", "url": "https://hubdrive.blog/file/12345"},
+                {"name": "4KHDHub 4K", "title": "Dune Part Two 2024 2160p UHD BluRay REMUX HDR", "url": "https://pub.r2.cloudflarestorage.com/remux.mkv", "behaviorHints": {"videoSize": 69680000000}},
+                {"name": "HdHub 2160p", "title": "Dune.Part.Two.2024.2160p.AMZN.WEB-DL.SDR.mkv", "url": "https://pub.r2.cloudflarestorage.com/webdl4k.mkv", "behaviorHints": {"videoSize": 18900000000}}
+              ]
+            }
+        """.trimIndent()
+        val hdStreams = provider.parseShowBoxStreamsResponse(hdhubJson, sourcePrefix = "4KHDHub")
+        assertEquals(2, hdStreams.size)
+        assertTrue(hdStreams.any { it.name.contains("17.60 GB") || it.name.contains("GB") })
+
+        // 3. MovieBox / Stravo II MPEG-DASH (.mpd) + proxyHeaders detection
+        val stravoJson = """
+            {
+              "streams": [
+                {
+                  "name": "None",
+                  "title": "🌏 720P • Original Audio [DASH]",
+                  "url": "https://sbcdnw.hakunaymatata.com/dash/123/index_web.mpd",
+                  "behaviorHints": {
+                    "proxyHeaders": {
+                      "request": {"Referer": "https://mzfi.me/", "X-MB-Token": "tok123"}
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val mbStreams = provider.parseShowBoxStreamsResponse(stravoJson, sourcePrefix = "MovieBox")
+        assertEquals(1, mbStreams.size)
+        assertTrue(mbStreams.first().isDash)
+        assertFalse(mbStreams.first().isHls)
+        assertEquals("https://mzfi.me/", mbStreams.first().headers["Referer"])
+        assertTrue(mbStreams.first().name.startsWith("MovieBox"))
+
+        // 4. Tier routing across combined pool
+        val combined = ntStreams + hdStreams + mbStreams
+        val tier4k = provider.orderStreamsByTier(combined, ShowBoxProvider.TIER_4K)
+        // Smooth 18.9 GB WEB-DL 4K must rank ahead of 65 GB BluRay REMUX!
+        assertEquals("https://pub.r2.cloudflarestorage.com/webdl4k.mkv", tier4k.first().url)
+
+        val tierNt = provider.orderStreamsByTier(combined, ShowBoxProvider.TIER_NOTORRENT)
+        // Original audio NoTorrent HLS must rank ahead of Audio Latino!
+        assertEquals("https://cdn.example.com/orig.m3u8", tierNt.first().url)
+
+        val tierMb = provider.orderStreamsByTier(combined, ShowBoxProvider.TIER_MOVIEBOX)
+        assertEquals("https://sbcdnw.hakunaymatata.com/dash/123/index_web.mpd", tierMb.first().url)
+
+        val tierHd = provider.orderStreamsByTier(combined, ShowBoxProvider.TIER_HDHUB)
+        assertTrue(tierHd.first().name.startsWith("4KHDHub"))
+    }
+
+    @Test
+    fun freeGlobalSportsCatalogExposesFastStreamsAndParsesScoreBatHighlights() {
+        val tabs = FreeGlobalSportsCatalog.catalogTabs()
+        assertEquals(5, tabs.size)
+        assertTrue(tabs.any { it.id == FreeGlobalSportsCatalog.TAB_FAST_ALL })
+        assertTrue(tabs.any { it.id == FreeGlobalSportsCatalog.TAB_HIGHLIGHTS_FOOTBALL })
+
+        val footballFast = FreeGlobalSportsCatalog.getFastSportItems(FreeGlobalSportsCatalog.TAB_FAST_FOOTBALL)
+        assertTrue(footballFast.any { it.title == "FIFA+ HD" })
+        assertTrue(footballFast.any { it.title == "beIN SPORTS XTRA HD" })
+
+        val streams = FreeGlobalSportsCatalog.resolveFastChannelStreams("fast::fast_bein_xtra")
+        assertEquals(4, streams.size)
+        assertTrue(streams.all { it.isHls && !it.isWebViewFallback })
+
+        val sampleScoreBatJson = """
+            {
+              "response": [
+                {
+                  "title": "Liverpool - Crystal Palace",
+                  "competition": "ENGLAND: Premier League",
+                  "thumbnail": "https://www.scorebat.com/og/m/og123.jpeg",
+                  "date": "2026-04-25T14:00:00+00:00",
+                  "videos": [
+                    {
+                      "title": "Highlights",
+                      "embed": "<div style='width:100%;'><iframe src='https://www.scorebat.com/embed/v/69ed9358a0b56/?utm_source=api' frameborder='0'></iframe></div>"
+                    },
+                    {
+                      "title": "Extended Highlights",
+                      "embed": "<div><iframe src=\"https://www.scorebat.com/embed/v/69ed9358bbbb/\" frameborder=\"0\"></iframe></div>"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsedHighlights = FreeGlobalSportsCatalog.parseScoreBatResponse(sampleScoreBatJson)
+        assertEquals(1, parsedHighlights.size)
+        val entry = parsedHighlights.first()
+        assertEquals("Premier League · England", entry.competition)
+        assertEquals(2, entry.clips.size)
+
+        val detail = FreeGlobalSportsCatalog.getCachedHighlightDetail(entry.id)!!
+        assertEquals(2, detail.servers.first().episodes.size)
+        val hlStreams = FreeGlobalSportsCatalog.resolveHighlightStreams("${entry.id}#clip=1")
+        assertEquals(2, hlStreams.size)
+        assertTrue(hlStreams.first().url.contains("69ed9358bbbb"))
+        assertTrue(hlStreams.first().isWebViewFallback)
+    }
+
+    @Test
+    fun adultContentFilterBlocks18PlusJavAndDisguisedSlugsWithoutFalsePositives() {
+        AdultContentFilter.clearLearnedSlugsForTest()
+        assertTrue("Family Safe Mode must be ON by default", AppSettings().hideAdultContent)
+
+        // 1. Raw JSON category detection on KKPhim / CoBePhim / Cinemeta even with innocent title
+        val kkDisguisedJson = HttpClient.json.parseToJsonElement(
+            """
+            {
+              "name": "Dòng Sông Trắng",
+              "origin_name": "White River",
+              "slug": "dong-song-trang",
+              "category": [
+                {"name": "Chính Kịch", "slug": "chinh-kich"},
+                {"name": "Phim 18+", "slug": "phim-18"}
+              ]
+            }
+            """.trimIndent()
+        ).let { it as kotlinx.serialization.json.JsonObject }
+        assertTrue(AdultContentFilter.detectFromJson(kkDisguisedJson))
+
+        val cinemetaAdultJson = HttpClient.json.parseToJsonElement(
+            """
+            {
+              "id": "tt9999999",
+              "name": "Innocent Title",
+              "behaviorHints": {"adult": true}
+            }
+            """.trimIndent()
+        ).let { it as kotlinx.serialization.json.JsonObject }
+        assertTrue(AdultContentFilter.detectFromJson(cinemetaAdultJson))
+
+        // 2. Title, JAV code, explicit phrases, and genre filtering
+        assertTrue(AdultContentFilter.isAdultGenre(GenreItem("phim-18", "Phim 18+")))
+        assertTrue(AdultContentFilter.isAdultGenre(GenreItem("erotic", "Erotic")))
+        assertFalse(AdultContentFilter.isAdultGenre(GenreItem("tinh-cam", "Tình Cảm")))
+        assertFalse(AdultContentFilter.isAdultGenre(GenreItem("tam-ly", "Tâm Lý")))
+
+        val javMovie = MovieItem(SourceId.VSMOV, "co-thu-ky-ssis-891", "SSIS-891 Cô Thư Ký")
+        assertTrue(AdultContentFilter.isAdultMovie(javMovie))
+
+        val viExplicit = MovieItem(SourceId.K20, "chuyen-tinh", "Phim Cấp 3: Dục Vọng Thể Xác")
+        assertTrue(AdultContentFilter.isAdultMovie(viExplicit))
+
+        val tagged18 = MovieItem(SourceId.KHOPHIM, "bi-mat-phong-ben", "[18+] Bí Mật Phòng Bên")
+        assertTrue(AdultContentFilter.isAdultMovie(tagged18))
+
+        // 3. Cross-source synced slug blocklist catches NguonC/VSMOV items whose list JSON omits category
+        val slugs = AdultContentFilter.extractSlugsFromListJson(
+            """{"items":[{"slug":"ran-va-khuyen-luoi"},{"slug":"nu-gia-su-tre"}]}"""
+        )
+        slugs.forEach(AdultContentFilter::markSlugAsAdult)
+        val disguisedOnVsmov = MovieItem(SourceId.VSMOV, "ran-va-khuyen-luoi", "Rắn Và Khuyên Lưỡi")
+        assertTrue(AdultContentFilter.isAdultMovie(disguisedOnVsmov))
+
+        // 4. Detail-screen genre guard self-learns adult slug
+        val hiddenInDetail = MovieDetail(
+            item = MovieItem(SourceId.K20, "ky-nghi-mua-he-2026", "Kỳ Nghỉ Mùa Hè"),
+            genres = listOf("Tâm Lý", "Phim 18+")
+        )
+        assertTrue(AdultContentFilter.isAdultDetail(hiddenInDetail))
+        assertTrue(AdultContentFilter.isKnownAdultSlug("ky-nghi-mua-he-2026"))
+
+        // 5. Explicit adult search queries blocked
+        assertTrue(AdultContentFilter.isExplicitAdultSearchQuery("phim sex"))
+        assertTrue(AdultContentFilter.isExplicitAdultSearchQuery("Phim 18+"))
+        assertTrue(AdultContentFilter.isExplicitAdultSearchQuery("JAV"))
+        assertTrue(AdultContentFilter.isExplicitAdultSearchQuery("SSIS-891"))
+        assertFalse(AdultContentFilter.isExplicitAdultSearchQuery("John Wick"))
+
+        // 6. ZERO false positives on normal Hollywood / Asian family & action movies!
+        val safeMovies = listOf(
+            MovieItem(SourceId.SHOWBOX, "tt0167404", "The Sixth Sense", originTitle = "Giác Quan Thứ Sáu"),
+            MovieItem(SourceId.SHOWBOX, "tt8579674", "1917", year = "2019"),
+            MovieItem(SourceId.KKPHIM, "avatar-dong-chay-cua-nuoc", "Avatar: Dòng Chảy Của Nước"),
+            MovieItem(SourceId.COBEPHIM, "vu-an-tai-sussex", "Mystery in Sussex", originTitle = "Middlesex Chronicles"),
+            MovieItem(SourceId.KHOPHIM, "john-wick-4", "Sát Thủ John Wick 4", year = "2023"),
+            MovieItem(SourceId.K20, "tham-tu-lung-danh-conan-tap-18", "Thám Tử Lừng Danh Conan", episodeCurrent = "Tập 18")
+        )
+        safeMovies.forEach { safe ->
+            assertFalse("Must NOT false-positive block ${safe.title}", AdultContentFilter.isAdultMovie(safe))
+        }
+        AdultContentFilter.clearLearnedSlugsForTest()
     }
 }

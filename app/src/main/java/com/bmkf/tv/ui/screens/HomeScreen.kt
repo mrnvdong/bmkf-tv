@@ -38,6 +38,7 @@ import com.bmkf.tv.data.model.HomeSection
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.repository.MovieRepository
+import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.ui.components.AppleTvHeroOverlay
 import com.bmkf.tv.ui.components.ContinueWatchingCard
 import com.bmkf.tv.ui.components.ErrorRetryState
@@ -64,8 +65,11 @@ fun HomeScreen(
     val rawHistory by repository.storage.history.collectAsState()
     val settings by repository.storage.settings.collectAsState()
 
-    val vodHistory = remember(rawHistory) {
-        rawHistory.filter { it.movie.source != SourceId.SPORT_TV || it.durationMs > 0L }
+    val vodHistory = remember(rawHistory, settings.hideAdultContent) {
+        rawHistory.filter {
+            (it.movie.source != SourceId.SPORT_TV || it.durationMs > 0L) &&
+                (!settings.hideAdultContent || !AdultContentFilter.isAdultMovie(it.movie))
+        }
     }
 
     val cachedInitial = remember { repository.getCachedHomeIfValid().orEmpty() }
@@ -98,7 +102,9 @@ fun HomeScreen(
         settings.xoiLacUrl,
         settings.gaVangUrl,
         settings.xoiCheUrl,
-        settings.colaTvUrl
+        settings.colaTvUrl,
+        settings.sutBongUrl,
+        settings.hideAdultContent
     ) {
         val force = reloadKey > 0
         if (force || sections.isEmpty()) {

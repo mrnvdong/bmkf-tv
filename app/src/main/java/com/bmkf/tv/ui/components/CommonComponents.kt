@@ -337,10 +337,11 @@ fun ErrorRetryState(
 fun EmptyState(
     title: String,
     subtitle: String,
+    fillMaxSize: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     Box(
-        modifier = modifier.fillMaxSize(),
+        modifier = if (fillMaxSize) modifier.fillMaxSize() else modifier,
         contentAlignment = Alignment.Center
     ) {
         Column(

@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.bmkf.tv.player.LiveTvActivity
 import com.bmkf.tv.player.TvPlayerActivity
 import com.bmkf.tv.ui.navigation.BmkfTvRoot
 import com.bmkf.tv.ui.theme.BmkfTvTheme
@@ -32,6 +33,9 @@ class MainActivity : AppCompatActivity() {
                     onExitApp = { finish() },
                     onLaunchPlayer = { payload ->
                         startActivity(TvPlayerActivity.createIntent(this, payload))
+                    },
+                    onLaunchLiveTv = { channel ->
+                        startActivity(LiveTvActivity.createIntent(this, channel.id))
                     }
                 )
             }

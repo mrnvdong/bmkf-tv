@@ -8,7 +8,12 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 object HttpClient {
 
@@ -69,6 +74,36 @@ object HttpClient {
         .readTimeout(12, TimeUnit.SECONDS)
         .connectionPool(ConnectionPool(4, 90, TimeUnit.SECONDS))
         .build()
+
+    /**
+     * Dedicated OkHttp client strictly for public Live TV IPTV stream playback & pre-tune sniffing.
+     * Android 9 TV boxes (2018 trust store) often fail SSL handshakes on modern Let's Encrypt
+     * ISRG Root X1 / Cloudflare ECC / regional VN TV station certs; permissive TLS here matches
+     * VLC / TiviMate / OTT Navigator behavior for public broadcast feeds.
+     */
+    val liveTvOkHttp: OkHttpClient by lazy {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        runCatching {
+            val trustAll = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+            }
+            builder.sslSocketFactory(sslContext.socketFactory, trustAll)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        builder.build()
+    }
 
     suspend fun getString(
         url: String,

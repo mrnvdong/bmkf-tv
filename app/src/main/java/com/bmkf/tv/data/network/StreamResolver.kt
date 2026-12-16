@@ -184,6 +184,11 @@ object StreamResolver {
             // Fall back to deterministic /stream/{hash}/master.m3u8 URL constructed above
         }
 
+        // Verify that VSMOV's HLS playlist actually exists (#EXTM3U) instead of feeding dead 404 Backblaze links to ExoPlayer
+        if (!verifyHlsPlaylistExists(masterUrl, headers)) {
+            return emptyList()
+        }
+
         // Put Vietnamese subtitle first
         val sortedSubs = subtitles.sortedBy { if (it.language == "vi") 0 else 1 }
 
@@ -197,6 +202,31 @@ object StreamResolver {
                 subtitles = sortedSubs
             )
         )
+    }
+
+    private suspend fun verifyHlsPlaylistExists(
+        m3u8Url: String,
+        headers: Map<String, String>
+    ): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        try {
+            val reqBuilder = okhttp3.Request.Builder().url(m3u8Url).get()
+            headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+            val fastClient = HttpClient.okHttp.newBuilder()
+                .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            fastClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                val snippet = resp.body?.byteStream()?.let { stream ->
+                    val buf = ByteArray(2048)
+                    val n = stream.read(buf)
+                    if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                }.orEmpty()
+                snippet.trimStart().startsWith("#EXTM3U")
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private suspend fun hasUnsupportedKeyPlaceholder(

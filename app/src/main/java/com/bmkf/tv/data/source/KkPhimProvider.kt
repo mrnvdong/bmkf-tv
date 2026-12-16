@@ -68,7 +68,7 @@ class KkPhimProvider(
             !genre.isNullOrBlank() ->
                 "${baseUrl()}/v1/api/the-loai/$genre?page=$page&limit=24"
             catalogId == "phim-moi-cap-nhat" ->
-                "${baseUrl()}/danh-sach/phim-moi-cap-nhat?page=$page"
+                "${baseUrl()}/danh-sach/phim-moi-cap-nhat-v3?page=$page"
             else ->
                 "${baseUrl()}/v1/api/danh-sach/$catalogId?page=$page&limit=24"
         }
@@ -239,7 +239,8 @@ class KkPhimProvider(
             lang = obj["lang"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             episodeCurrent = obj["episode_current"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             rating = voteAvg,
-            mediaType = mediaType
+            mediaType = mediaType,
+            isAdult = AdultContentFilter.detectFromJson(obj)
         )
     }
 

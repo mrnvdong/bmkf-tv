@@ -24,7 +24,8 @@ import java.util.TimeZone
  * fresh Vietnamese BLV (`anchorAppointmentVoList` HLS/FLV/multi-CDN) + official broadcast (`video_url`) streams.
  */
 class ColaTvClient(
-    private val entryUrlProvider: () -> String
+    private val entryUrlProvider: () -> String,
+    private val apiUrlProvider: () -> String = { DEFAULT_API_BASE }
 ) {
     data class ParsedMatch(
         val slug: String,
@@ -44,13 +45,12 @@ class ColaTvClient(
         fun toMovieItem(): MovieItem {
             val kickoff = formatEpoch(matchTimeSec)
             val badge = when {
-                isLive -> "🥤 LIVE"
-                blvNames.isNotEmpty() -> "🔥 BLV"
+                isLive -> "LIVE"
+                blvNames.isNotEmpty() -> "BLV"
                 else -> kickoff.ifBlank { if (sportId == 2) "Bóng rổ" else "Bóng đá" }
             }
             val displayTitle = when {
-                isLive && scoreText.isNotBlank() -> "🔴 $title ($scoreText)"
-                isLive -> "🔴 $title"
+                isLive && scoreText.isNotBlank() -> "$title ($scoreText)"
                 else -> title
             }
             val blvLabel = blvNames.take(2).joinToString(", ")
@@ -82,10 +82,11 @@ class ColaTvClient(
         val host = runCatching { URI(raw).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: "colatv111.live"
         // If user puts a custom API domain directly (e.g. https://api.xxx.com), call it directly;
         // otherwise use Cola TV's backend API with X-Domain set to the configured site domain.
-        val apiBase = if (host.startsWith("api.", ignoreCase = true)) {
-            raw.trimEnd('/')
-        } else {
-            DEFAULT_API_BASE
+        val configuredApi = apiUrlProvider().trim().trimEnd('/')
+        val apiBase = when {
+            host.startsWith("api.", ignoreCase = true) -> raw.trimEnd('/')
+            configuredApi.startsWith("http://") || configuredApi.startsWith("https://") -> configuredApi
+            else -> DEFAULT_API_BASE
         }
         return host to apiBase
     }
@@ -248,25 +249,25 @@ class ColaTvClient(
 
             // Primary HLS from BLV
             val hls2 = a["playStreamAddress2"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            addStreamIfValid(hls2, "🥤 $nick (HLS)", streamHeaders, hlsStreams, flvStreams)
+            addStreamIfValid(hls2, "Cola • $nick (HLS)", streamHeaders, hlsStreams, flvStreams)
 
             // Extra CDN servers[] from BLV
             val extraServers = a["servers"] as? JsonArray
             extraServers?.forEachIndexed { sIdx, sElem ->
                 val sUrl = sElem.jsonPrimitive.contentOrNull?.trim().orEmpty()
-                addStreamIfValid(sUrl, "🥤 $nick (CDN ${sIdx + 2})", streamHeaders, hlsStreams, flvStreams)
+                addStreamIfValid(sUrl, "Cola • $nick (CDN ${sIdx + 2})", streamHeaders, hlsStreams, flvStreams)
             }
 
             // HTTP-FLV low-latency stream from BLV
             val flv = a["playStreamAddress"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            addStreamIfValid(flv, "🥤 $nick (FLV)", streamHeaders, hlsStreams, flvStreams)
+            addStreamIfValid(flv, "Cola • $nick (FLV)", streamHeaders, hlsStreams, flvStreams)
         }
 
         // Official broadcast HD feed (`video_url` in detail response, `videoUrl` in list response)
         val officialUrl = obj["video_url"]?.jsonPrimitive?.contentOrNull?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: obj["videoUrl"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        addStreamIfValid(officialUrl, "🥤 Cola HD (Gốc không BLV)", streamHeaders, hlsStreams, flvStreams)
+        addStreamIfValid(officialUrl, "Cola HD (Gốc không BLV)", streamHeaders, hlsStreams, flvStreams)
 
         return blvNames.distinct() to (hlsStreams + flvStreams).distinctBy { it.url }
     }

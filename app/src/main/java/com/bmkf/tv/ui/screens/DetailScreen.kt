@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import com.bmkf.tv.data.model.MovieDetail
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
+import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.repository.MovieRepository
 import com.bmkf.tv.ui.components.ErrorRetryState
 import com.bmkf.tv.ui.components.FullBleedAppleBackdrop
@@ -95,6 +96,7 @@ fun DetailScreen(
 ) {
     val favorites by repository.storage.favorites.collectAsState()
     val history by repository.storage.history.collectAsState()
+    val speedSnap by MovieSpeedRegistry.snapshot.collectAsState()
 
     val isFav = remember(favorites, movie) { favorites.any { it.uniqueKey == movie.uniqueKey } }
     val savedProgress = remember(history, movie) { history.firstOrNull { it.movie.uniqueKey == movie.uniqueKey } }
@@ -420,19 +422,22 @@ fun DetailScreen(
                                     )
                                     Spacer(Modifier.height(8.dp))
                                     CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
-                                        val cleanServerLabels = remember(servers) {
+                                        val cleanServerLabels = remember(servers, speedSnap) {
                                             val rawCleaned = servers.map { cleanUserFacingServerName(it.serverName) }
                                             val totals = rawCleaned.groupingBy { it.lowercase() }.eachCount()
                                             val seenCounts = HashMap<String, Int>()
                                             rawCleaned.mapIndexed { idx, base ->
                                                 val key = base.lowercase()
-                                                val epSuffix = if (episodes.size > 1) " (${servers[idx].episodes.size})" else ""
+                                                val srv = servers[idx]
+                                                val inferredSrc = MovieSpeedRegistry.inferSourceFromServer(srv, d.item.source)
+                                                val mbpsBadge = MovieSpeedRegistry.measuredMbpsLabel(inferredSrc)?.let { " · $it" }.orEmpty()
+                                                val epSuffix = if (episodes.size > 1) " (${srv.episodes.size})" else ""
                                                 if ((totals[key] ?: 0) > 1) {
                                                     val n = (seenCounts[key] ?: 0) + 1
                                                     seenCounts[key] = n
-                                                    "$base #$n$epSuffix"
+                                                    "$base #$n$epSuffix$mbpsBadge"
                                                 } else {
-                                                    "$base$epSuffix"
+                                                    "$base$epSuffix$mbpsBadge"
                                                 }
                                             }
                                         }

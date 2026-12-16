@@ -100,7 +100,7 @@ class LiveProvidersSmokeTest {
         val gvAnyLiveWithStreams = gvLive.take(3).any { gv.resolveMatchStreams(it.id).isNotEmpty() }
         assertTrue("GaVang v2 runtime streams failed on top 3 live matches", gvStreams.isNotEmpty() || gvAnyLiveWithStreams)
 
-        val cl = ColaTvClient { DEFAULT_COLATV_URL }
+        val cl = ColaTvClient(entryUrlProvider = { DEFAULT_COLATV_URL })
         val clMatches = cl.fetchMatches("all", bypassCache = true)
         assertTrue("ColaTV matches empty", clMatches.isNotEmpty())
 

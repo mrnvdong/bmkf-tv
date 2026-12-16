@@ -132,6 +132,8 @@ class TsDisguiseStrippingDataSource(
 
     private fun isMetadataPath(path: String): Boolean {
         return path.endsWith(".m3u8", ignoreCase = true) ||
+            path.endsWith(".mpd", ignoreCase = true) ||
+            path.endsWith(".m4s", ignoreCase = true) ||
             path.endsWith(".vtt", ignoreCase = true) ||
             path.endsWith(".srt", ignoreCase = true) ||
             path.endsWith(".json", ignoreCase = true) ||

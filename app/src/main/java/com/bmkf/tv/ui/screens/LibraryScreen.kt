@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
+import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.storage.LocalStorage
 import com.bmkf.tv.ui.components.ContinueWatchingCard
 import com.bmkf.tv.ui.components.EmptyState
@@ -59,9 +60,17 @@ fun LibraryScreen(
     onQuickPlay: (MovieItem) -> Unit = onOpenDetail
 ) {
     val rawHistory by storage.history.collectAsState()
-    val favorites by storage.favorites.collectAsState()
-    val history = remember(rawHistory) {
-        rawHistory.filter { it.movie.source != SourceId.SPORT_TV || it.durationMs > 0L }
+    val rawFavorites by storage.favorites.collectAsState()
+    val settings by storage.settings.collectAsState()
+    val history = remember(rawHistory, settings.hideAdultContent) {
+        rawHistory.filter {
+            (it.movie.source != SourceId.SPORT_TV || it.durationMs > 0L) &&
+                (!settings.hideAdultContent || !AdultContentFilter.isAdultMovie(it.movie))
+        }
+    }
+    val favorites = remember(rawFavorites, settings.hideAdultContent) {
+        if (!settings.hideAdultContent) rawFavorites
+        else rawFavorites.filterNot { AdultContentFilter.isAdultMovie(it) }
     }
     var activeTab by remember { mutableIntStateOf(0) }
     val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 16.dp, bottomMargin = 24.dp)

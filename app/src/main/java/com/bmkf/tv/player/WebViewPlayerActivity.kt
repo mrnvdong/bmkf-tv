@@ -73,8 +73,8 @@ class WebViewPlayerActivity : AppCompatActivity() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val target = request?.url?.toString().orEmpty()
                     if (!(target.startsWith("http://") || target.startsWith("https://"))) return true
-                    // Block pop-up ad redirects outside the embed player domain
-                    if (allowedHost.isNotBlank()) {
+                    // Block top-level pop-up ad redirects outside the embed player domain, while allowing cross-domain player iframes
+                    if (request?.isForMainFrame == true && allowedHost.isNotBlank()) {
                         val targetHost = runCatching { URI(target).host.orEmpty().lowercase() }.getOrDefault("")
                         if (targetHost.isNotBlank() && targetHost != allowedHost && !targetHost.endsWith(".$allowedHost")) {
                             return true
@@ -92,7 +92,7 @@ class WebViewPlayerActivity : AppCompatActivity() {
                             (function(){
                               var v = document.querySelector('video');
                               if (v) { v.style.objectFit = 'contain'; v.muted = false; }
-                              var btn = document.querySelector('#play-btn, #play-overlay, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .art-state, button[aria-label*="Play"]');
+                              var btn = document.querySelector('#VideoPlayerBl, .VideoPlayerThW, #play-btn, #play-overlay, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .art-state, button[aria-label*="Play"]');
                               if (btn && btn.offsetParent !== null) { btn.click(); }
                               if (v && v.paused) { v.play().catch(function(){}); }
                             })();
@@ -153,7 +153,7 @@ class WebViewPlayerActivity : AppCompatActivity() {
                         """
                         (function(){
                           var overlay = document.querySelector('#play-overlay');
-                          var btn = document.querySelector('#play-btn, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .art-state');
+                          var btn = document.querySelector('#VideoPlayerBl, .VideoPlayerThW, #play-btn, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .art-state');
                           if (overlay && !overlay.classList.contains('hidden') && btn) {
                             btn.click(); return 'Đang phát...';
                           }
@@ -213,12 +213,25 @@ class WebViewPlayerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        webView?.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+        webView?.onResume()
+    }
+
     override fun onDestroy() {
         hintBanner?.removeCallbacks(hideHintRunnable)
         hintBanner = null
         webView?.apply {
+            (parent as? ViewGroup)?.removeView(this)
             stopLoading()
             loadUrl("about:blank")
+            removeAllViews()
             destroy()
         }
         webView = null

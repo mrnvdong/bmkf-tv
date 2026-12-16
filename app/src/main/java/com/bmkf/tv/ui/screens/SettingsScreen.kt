@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import coil.Coil
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.VideoScaleMode
+import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.storage.LocalStorage
 import kotlinx.coroutines.launch
@@ -71,16 +72,18 @@ import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, coil.annotation.ExperimentalCoilApi::class)
 @Composable
 fun SettingsScreen(
     storage: LocalStorage,
     contentFocusRequester: FocusRequester,
-    onRequestOpenMenu: () -> Unit
+    onRequestOpenMenu: () -> Unit,
+    onInvalidateCaches: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by storage.settings.collectAsState()
+    val speedSnap by MovieSpeedRegistry.snapshot.collectAsState()
 
     var kkUrl by remember(settings.kkPhimBaseUrl) { mutableStateOf(settings.kkPhimBaseUrl) }
     var vsUrl by remember(settings.vsMovBaseUrl) { mutableStateOf(settings.vsMovBaseUrl) }
@@ -97,6 +100,8 @@ fun SettingsScreen(
     var gaVangUrl by remember(settings.gaVangUrl) { mutableStateOf(settings.gaVangUrl) }
     var xoiCheUrl by remember(settings.xoiCheUrl) { mutableStateOf(settings.xoiCheUrl) }
     var colaTvUrl by remember(settings.colaTvUrl) { mutableStateOf(settings.colaTvUrl) }
+    var sutBongUrl by remember(settings.sutBongUrl) { mutableStateOf(settings.sutBongUrl) }
+    var vmttvUrl by remember(settings.vmttvUrl) { mutableStateOf(settings.vmttvUrl) }
     var showAdvancedUrls by remember { mutableStateOf(false) }
     var savedBanner by remember { mutableStateOf<String?>(null) }
 
@@ -157,15 +162,25 @@ fun SettingsScreen(
                     modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    SectionHeading("Trình phát & Phụ đề")
+                    SectionHeading("Trình phát, Gia đình & Phụ đề")
                     Spacer(Modifier.height(2.dp))
+                    SettingsToggleRow(
+                        title = "Chế độ Gia đình · Ẩn phim & kênh 18+",
+                        subtitle = "Chặn tự động 4 tầng phim nhạy cảm, mã JAV và kênh người lớn trên mọi nguồn",
+                        checked = settings.hideAdultContent,
+                        modifier = Modifier
+                            .focusRequester(contentFocusRequester)
+                            .onLeftOpenMenu(onRequestOpenMenu),
+                        onToggle = {
+                            storage.updateSettings { it.copy(hideAdultContent = !it.hideAdultContent) }
+                            onInvalidateCaches()
+                        }
+                    )
                     SettingsToggleRow(
                         title = "Tự động chuyển tập tiếp theo",
                         subtitle = "Hiển thị thẻ đếm ngược 5 giây và tự phát tập kế tiếp khi hết phim",
                         checked = settings.autoPlayNext,
-                        modifier = Modifier
-                            .focusRequester(contentFocusRequester)
-                            .onLeftOpenMenu(onRequestOpenMenu),
+                        modifier = Modifier.onLeftOpenMenu(onRequestOpenMenu),
                         onToggle = { storage.updateSettings { it.copy(autoPlayNext = !it.autoPlayNext) } }
                     )
                     SettingsToggleRow(
@@ -233,8 +248,9 @@ fun SettingsScreen(
                     Spacer(Modifier.height(2.dp))
                     SourceId.entries.forEach { source ->
                         val enabled = source in settings.enabledSources
+                        val mbps = remember(speedSnap, source) { MovieSpeedRegistry.measuredMbpsLabel(source) }
                         SettingsToggleRow(
-                            title = source.displayName,
+                            title = if (mbps != null) "${source.displayName}  ·  $mbps" else source.displayName,
                             subtitle = source.description,
                             badge = { SourceBadge(source = source, compact = true) },
                             checked = enabled,
@@ -329,6 +345,8 @@ fun SettingsScreen(
                             EndpointTextField("Sport TV URL (Gà Vàng TV)", gaVangUrl) { gaVangUrl = it }
                             EndpointTextField("Sport TV URL (Xôi Chè TV)", xoiCheUrl) { xoiCheUrl = it }
                             EndpointTextField("Sport TV URL (Cola TV)", colaTvUrl) { colaTvUrl = it }
+                            EndpointTextField("Sport TV URL (Sút Bóng TV)", sutBongUrl) { sutBongUrl = it }
+                            EndpointTextField("Live TV Playlist M3U (tinyurl.com/vmt47)", vmttvUrl) { vmttvUrl = it }
                         }
                         Spacer(Modifier.height(14.dp))
                         TvActionButton(
@@ -352,10 +370,13 @@ fun SettingsScreen(
                                         xoiLacUrl = xoiLacUrl.trim().ifBlank { it.xoiLacUrl },
                                         gaVangUrl = gaVangUrl.trim().ifBlank { it.gaVangUrl },
                                         xoiCheUrl = xoiCheUrl.trim().ifBlank { it.xoiCheUrl },
-                                        colaTvUrl = colaTvUrl.trim().ifBlank { it.colaTvUrl }
+                                        colaTvUrl = colaTvUrl.trim().ifBlank { it.colaTvUrl },
+                                        sutBongUrl = sutBongUrl.trim().ifBlank { it.sutBongUrl },
+                                        vmttvUrl = vmttvUrl.trim().ifBlank { it.vmttvUrl }
                                     )
                                 }
-                                savedBanner = "Đã lưu cấu hình nguồn phim thành công!"
+                                onInvalidateCaches()
+                                savedBanner = "Đã lưu cấu hình nguồn phim & truyền hình thành công!"
                             }
                         )
                     }

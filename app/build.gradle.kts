@@ -28,8 +28,8 @@ android {
         applicationId = "com.bmkf.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 17
-        versionName = "3.3.0"
+        versionCode = 18
+        versionName = "3.4.0"
 
         buildConfigField("String", "DEFAULT_SHOWBOX_MANIFEST_URL", "\"${localProp("bmkf.showbox.manifestUrl")}\"")
         buildConfigField("String", "DEFAULT_HIGHFLY_SPORT_URL", "\"${localProp("bmkf.highfly.manifestUrl")}\"")
@@ -79,6 +79,7 @@ android {
     }
 
     testOptions {
+        unitTests.isReturnDefaultValues = true
         unitTests.all {
             it.systemProperty("bmkf.liveSmoke", System.getProperty("bmkf.liveSmoke") ?: "false")
         }
@@ -101,10 +102,11 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Media3 ExoPlayer (HLS + OkHttp DataSource)
+    // Media3 ExoPlayer (HLS + MPEG-DASH + ClearKey DRM + OkHttp DataSource)
     val media3Version = "1.4.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")

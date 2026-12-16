@@ -188,10 +188,13 @@ class CoBePhimProvider(
     }
 
     override suspend fun resolveStream(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
+        val movieSlug = episode.k20VideoId.removePrefix("cobephim:")
+            .takeIf { episode.k20VideoId.startsWith("cobephim:") && it.isNotBlank() }
+            ?: detail.item.id
         val watchUrl = if (episode.coBeEpisodeId > 0L) {
-            "${webBase()}/phim/${detail.item.id}/tap-${episode.coBeEpisodeId}"
+            "${webBase()}/phim/$movieSlug/tap-${episode.coBeEpisodeId}"
         } else {
-            "${webBase()}/xem-phim/${detail.item.id}"
+            "${webBase()}/xem-phim/$movieSlug"
         }
 
         val html = HttpClient.getString(watchUrl, apiHeaders())
@@ -337,7 +340,8 @@ class CoBePhimProvider(
             episodeCurrent = obj["episode_current"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             rating = imdbRating,
             mediaType = mediaType,
-            description = HttpClient.stripHtml(obj["description"]?.jsonPrimitive?.contentOrNull)
+            description = HttpClient.stripHtml(obj["description"]?.jsonPrimitive?.contentOrNull),
+            isAdult = AdultContentFilter.detectFromJson(obj)
         )
     }
 
@@ -403,7 +407,10 @@ class CoBePhimProvider(
                     title = title,
                     originTitle = origin,
                     posterUrl = thumb.ifBlank { poster },
-                    backdropUrl = poster.ifBlank { thumb }
+                    backdropUrl = poster.ifBlank { thumb },
+                    isAdult = AdultContentFilter.isAdultText(title) ||
+                        AdultContentFilter.isAdultText(origin) ||
+                        AdultContentFilter.isKnownAdultSlug(slug)
                 )
             }
         }

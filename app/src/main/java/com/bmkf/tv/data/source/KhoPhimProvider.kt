@@ -402,7 +402,8 @@ class KhoPhimProvider(
             quality = quality,
             episodeCurrent = latestEp,
             mediaType = if (epTotal > 1) MediaType.SERIES else MediaType.MOVIE,
-            description = desc
+            description = desc,
+            isAdult = AdultContentFilter.detectFromJson(obj)
         )
     }
 
@@ -441,7 +442,9 @@ class KhoPhimProvider(
                 year = year,
                 quality = quality.ifBlank { "FHD" },
                 episodeCurrent = epBadge,
-                mediaType = if (isSeries) MediaType.SERIES else MediaType.MOVIE
+                mediaType = if (isSeries) MediaType.SERIES else MediaType.MOVIE,
+                isAdult = body.contains("phim-18", ignoreCase = true) ||
+                    body.contains("Phim 18+", ignoreCase = true)
             )
         }
         return seen.values.toList()

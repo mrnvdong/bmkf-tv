@@ -430,10 +430,14 @@ private fun SportMatchCard(
         match.quality == "24/7 TV" -> CinemaLiveGreen.copy(alpha = 0.85f)
         else -> CinemaBackground.copy(alpha = 0.84f)
     }
-    val isCrestLogo = imageUrl.contains("imgts.", ignoreCase = true) ||
+    val isCrestLogo = match.quality.contains("24/7", ignoreCase = true) ||
+        imageUrl.contains("imgts.", ignoreCase = true) ||
         imageUrl.contains("static.sportsfeed.pro", ignoreCase = true) ||
         imageUrl.contains("img.thesports.com", ignoreCase = true) ||
         imageUrl.contains("img.cltvap.cc", ignoreCase = true) ||
+        imageUrl.contains("vnres.co", ignoreCase = true) ||
+        imageUrl.contains("wikimedia.org", ignoreCase = true) ||
+        imageUrl.contains("imgur.com", ignoreCase = true) ||
         imageUrl.contains("apiv3.apifootball.com/badges", ignoreCase = true)
 
     Box(

@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.bmkf.tv.data.model.AppSettings
 import com.bmkf.tv.data.model.DEFAULT_COBE_WEB_URL
+import com.bmkf.tv.data.model.DEFAULT_COLATV_API_URL
 import com.bmkf.tv.data.model.DEFAULT_COLATV_URL
+import com.bmkf.tv.data.model.DEFAULT_EPG_URL
 import com.bmkf.tv.data.model.DEFAULT_GAVANG_URL
 import com.bmkf.tv.data.model.DEFAULT_HIGHFLY_SPORT_URL
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_API_BASE
@@ -12,6 +14,9 @@ import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_WEB_BASE
 import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
 import com.bmkf.tv.data.model.DEFAULT_SHOWBOX_MANIFEST_URL
 import com.bmkf.tv.data.model.DEFAULT_SPORT_TV_URL
+import com.bmkf.tv.data.model.DEFAULT_SUTBONG_API_URL
+import com.bmkf.tv.data.model.DEFAULT_SUTBONG_URL
+import com.bmkf.tv.data.model.DEFAULT_VMTTV_URL
 import com.bmkf.tv.data.model.DEFAULT_XOICHE_URL
 import com.bmkf.tv.data.model.DEFAULT_XOILAC_URL
 import com.bmkf.tv.data.model.MovieItem
@@ -35,6 +40,8 @@ class LocalStorage(context: Context) {
     // Serialize & persist JSON off the Main UI thread so TV scrolling & playback never stutter
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val stateLock = Any()
+
     private val _favorites = MutableStateFlow(loadFavorites())
     val favorites: StateFlow<List<MovieItem>> = _favorites.asStateFlow()
 
@@ -43,6 +50,15 @@ class LocalStorage(context: Context) {
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _favoriteChannelIds = MutableStateFlow(loadFavoriteChannelIds())
+    val favoriteChannelIds: StateFlow<List<String>> = _favoriteChannelIds.asStateFlow()
+
+    private val _lastChannelId = MutableStateFlow(prefs.getString(KEY_LAST_CHANNEL_ID, null))
+    val lastChannelId: StateFlow<String?> = _lastChannelId.asStateFlow()
+
+    private val _recentChannelIds = MutableStateFlow(loadRecentChannelIds())
+    val recentChannelIds: StateFlow<List<String>> = _recentChannelIds.asStateFlow()
 
     fun isFavorite(movie: MovieItem): Boolean {
         return _favorites.value.any { it.uniqueKey == movie.uniqueKey }
@@ -64,6 +80,46 @@ class LocalStorage(context: Context) {
             prefs.edit().putString(KEY_FAVORITES, HttpClient.json.encodeToString(snapshot)).apply()
         }
         return added
+    }
+
+    fun isFavoriteChannel(channelId: String): Boolean = channelId in _favoriteChannelIds.value
+
+    fun toggleFavoriteChannel(channelId: String): Boolean {
+        val (added, snapshot) = synchronized(stateLock) {
+            val current = _favoriteChannelIds.value.toMutableList()
+            val wasAdded = if (channelId in current) {
+                current.remove(channelId)
+                false
+            } else {
+                current.add(0, channelId)
+                true
+            }
+            val next = current.toList()
+            _favoriteChannelIds.value = next
+            wasAdded to next
+        }
+        ioScope.launch {
+            prefs.edit().putString(KEY_FAV_CHANNELS, HttpClient.json.encodeToString(snapshot)).apply()
+        }
+        return added
+    }
+
+    fun saveLastChannelId(channelId: String) {
+        val clean = channelId.trim()
+        if (clean.isEmpty()) return
+        val updatedRecent = synchronized(stateLock) {
+            _lastChannelId.value = clean
+            val next = (listOf(clean) + _recentChannelIds.value.filterNot { it == clean })
+                .take(MAX_RECENT_CHANNELS)
+            _recentChannelIds.value = next
+            next
+        }
+        ioScope.launch {
+            prefs.edit()
+                .putString(KEY_LAST_CHANNEL_ID, clean)
+                .putString(KEY_RECENT_CHANNELS, HttpClient.json.encodeToString(updatedRecent))
+                .apply()
+        }
     }
 
     fun saveWatchProgress(entry: WatchHistoryEntry) {
@@ -122,6 +178,21 @@ class LocalStorage(context: Context) {
         return runCatching { HttpClient.json.decodeFromString<List<WatchHistoryEntry>>(raw) }.getOrDefault(emptyList())
     }
 
+    private fun loadFavoriteChannelIds(): List<String> {
+        val raw = prefs.getString(KEY_FAV_CHANNELS, null) ?: return emptyList()
+        return runCatching { HttpClient.json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun loadRecentChannelIds(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_CHANNELS, null)
+        if (!raw.isNullOrBlank()) {
+            val decoded = runCatching { HttpClient.json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+            if (decoded.isNotEmpty()) return decoded.take(MAX_RECENT_CHANNELS)
+        }
+        val last = prefs.getString(KEY_LAST_CHANNEL_ID, null)?.takeIf { it.isNotBlank() }
+        return if (last != null) listOf(last) else emptyList()
+    }
+
     private fun loadSettings(): AppSettings {
         val raw = prefs.getString(KEY_SETTINGS, null) ?: return AppSettings()
         val decoded = runCatching { HttpClient.json.decodeFromString<AppSettings>(raw) }
@@ -142,8 +213,12 @@ class LocalStorage(context: Context) {
         private const val KEY_FAVORITES = "favorites_v1"
         private const val KEY_HISTORY = "history_v1"
         private const val KEY_SETTINGS = "settings_v1"
+        private const val KEY_FAV_CHANNELS = "fav_channels_v1"
+        private const val KEY_LAST_CHANNEL_ID = "last_channel_id_v1"
+        private const val KEY_RECENT_CHANNELS = "recent_channels_v1"
         private const val MAX_HISTORY = 40
-        private const val CURRENT_SCHEMA_VERSION = 10
+        private const val MAX_RECENT_CHANNELS = 8
+        private const val CURRENT_SCHEMA_VERSION = 12
 
         internal fun migrateSettings(decoded: AppSettings, savedVersion: Int): AppSettings {
             val coBeNeedsUpgrade = decoded.coBeWebBaseUrl.isBlank() ||
@@ -176,6 +251,8 @@ class LocalStorage(context: Context) {
             return decoded.copy(
                 schemaVersion = CURRENT_SCHEMA_VERSION,
                 enabledSources = nextSources,
+                vmttvUrl = decoded.vmttvUrl.ifBlank { DEFAULT_VMTTV_URL },
+                epgUrl = decoded.epgUrl.ifBlank { DEFAULT_EPG_URL },
                 coBeWebBaseUrl = if (coBeNeedsUpgrade) DEFAULT_COBE_WEB_URL else decoded.coBeWebBaseUrl,
                 k20ManifestUrl = if (k20NeedsUpgrade) DEFAULT_NGUONC_API_URL else decoded.k20ManifestUrl,
                 showBoxManifestUrl = decoded.showBoxManifestUrl.ifBlank { DEFAULT_SHOWBOX_MANIFEST_URL },
@@ -186,7 +263,10 @@ class LocalStorage(context: Context) {
                 xoiLacUrl = if (xlNeedsUpgrade) DEFAULT_XOILAC_URL else decoded.xoiLacUrl,
                 gaVangUrl = if (gvNeedsUpgrade) DEFAULT_GAVANG_URL else decoded.gaVangUrl,
                 xoiCheUrl = decoded.xoiCheUrl.ifBlank { DEFAULT_XOICHE_URL },
-                colaTvUrl = if (clNeedsUpgrade) DEFAULT_COLATV_URL else decoded.colaTvUrl
+                colaTvUrl = if (clNeedsUpgrade) DEFAULT_COLATV_URL else decoded.colaTvUrl,
+                colaTvApiUrl = decoded.colaTvApiUrl.ifBlank { DEFAULT_COLATV_API_URL },
+                sutBongUrl = decoded.sutBongUrl.ifBlank { DEFAULT_SUTBONG_URL },
+                sutBongApiUrl = decoded.sutBongApiUrl.ifBlank { DEFAULT_SUTBONG_API_URL }
             )
         }
     }

@@ -8,13 +8,17 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.bmkf.tv.data.livetv.LiveTvRepository
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.repository.MovieRepository
+import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.storage.LocalStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class BmkfTvApp : Application(), ImageLoaderFactory {
@@ -25,14 +29,34 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     lateinit var repository: MovieRepository
         private set
 
+    lateinit var liveTvRepository: LiveTvRepository
+        private set
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         storage = LocalStorage(this)
         repository = MovieRepository(storage)
+        liveTvRepository = LiveTvRepository(this, storage)
+        liveTvRepository.startPeriodicEpgRefresh(appScope)
+
+        // Periodic 15-minute background sync for healed domains + Note 8 4-domain speed telemetry
         appScope.launch {
-            runCatching { SourceDirectorySync.syncNow(storage) }
+            while (isActive) {
+                val res = runCatching { SourceDirectorySync.syncNow(storage) }.getOrNull()
+                if (res != null && res.changedFields.contains("vmttvUrl")) {
+                    runCatching { liveTvRepository.refreshPlaylist(force = true) }
+                }
+                delay(15L * 60L * 1000L)
+            }
+        }
+        appScope.launch {
+            val s = storage.settings.value
+            runCatching { AdultContentFilter.syncRemoteAdultSlugs(s.kkPhimBaseUrl, s.k20ManifestUrl) }
+        }
+        appScope.launch {
+            runCatching { liveTvRepository.loadInitialIfNeeded() }
         }
     }
 
@@ -64,6 +88,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             Coil.imageLoader(this).memoryCache?.clear()
             repository.trimCaches()
+            liveTvRepository.trimCaches()
         }
     }
 }

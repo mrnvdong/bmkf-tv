@@ -2,6 +2,7 @@ package com.bmkf.tv.data.repository
 
 import com.bmkf.tv.data.model.CatalogTab
 import com.bmkf.tv.data.model.EpisodeItem
+import com.bmkf.tv.data.model.EpisodeServer
 import com.bmkf.tv.data.model.GenreItem
 import com.bmkf.tv.data.model.HomeSection
 import com.bmkf.tv.data.model.MediaType
@@ -10,6 +11,7 @@ import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PagedMovies
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
+import com.bmkf.tv.data.source.AdultContentFilter
 import com.bmkf.tv.data.source.CoBePhimProvider
 import com.bmkf.tv.data.source.K20StremioProvider
 import com.bmkf.tv.data.source.KhoPhimProvider
@@ -19,13 +21,22 @@ import com.bmkf.tv.data.source.ShowBoxProvider
 import com.bmkf.tv.data.source.SportTvProvider
 import com.bmkf.tv.data.source.VsMovProvider
 import com.bmkf.tv.data.storage.LocalStorage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.MovieSpeedRegistry
+import com.bmkf.tv.data.network.SourceCircuitBreaker
+import com.bmkf.tv.data.network.SourceHealthSnapshot
+import com.bmkf.tv.data.network.StreamResolver
 import java.text.Normalizer
 import kotlin.math.abs
 
@@ -71,8 +82,14 @@ class MovieRepository(
         xoiLacUrlProvider = { storage.settings.value.xoiLacUrl },
         gaVangUrlProvider = { storage.settings.value.gaVangUrl },
         xoiCheUrlProvider = { storage.settings.value.xoiCheUrl },
-        colaTvUrlProvider = { storage.settings.value.colaTvUrl }
+        colaTvUrlProvider = { storage.settings.value.colaTvUrl },
+        colaTvApiUrlProvider = { storage.settings.value.colaTvApiUrl },
+        sutBongUrlProvider = { storage.settings.value.sutBongUrl },
+        sutBongApiUrlProvider = { storage.settings.value.sutBongApiUrl }
     )
+
+    val circuitBreaker = SourceCircuitBreaker()
+    val sourceHealth: StateFlow<Map<SourceId, SourceHealthSnapshot>> = circuitBreaker.healthFlow
 
     private val providers: Map<SourceId, MovieSourceProvider> = mapOf(
         SourceId.KKPHIM to kkPhimProvider,
@@ -95,15 +112,58 @@ class MovieRepository(
 
     fun trimCaches() {
         synchronized(this) {
+            cachedHomeKey = null
+            cachedHome = null
             catalogCache.clear()
             detailCache.clear()
         }
     }
 
+    fun resetSourceHealth() {
+        circuitBreaker.resetAll()
+    }
+
+    private fun hideAdult(): Boolean = storage.settings.value.hideAdultContent
+
+    private fun filterAdultMovies(items: List<MovieItem>): List<MovieItem> {
+        return if (hideAdult()) items.filterNot(AdultContentFilter::isAdultMovie) else items
+    }
+
+    private fun filterAdultGenres(genres: List<GenreItem>): List<GenreItem> {
+        return if (hideAdult()) genres.filterNot(AdultContentFilter::isAdultGenre) else genres
+    }
+
+    private suspend fun <T> executeWithCircuitBreaker(
+        sourceId: SourceId,
+        defaultValue: T,
+        isEmptyResult: (T) -> Boolean = { false },
+        block: suspend () -> T
+    ): T {
+        if (!circuitBreaker.canAttempt(sourceId)) return defaultValue
+        val t0 = System.currentTimeMillis()
+        return try {
+            val res = block()
+            val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            if (isEmptyResult(res)) {
+                circuitBreaker.recordFailure(sourceId, "Dữ liệu trống")
+            } else {
+                circuitBreaker.recordSuccess(sourceId, elapsed)
+            }
+            res
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            circuitBreaker.recordFailure(sourceId, t.message ?: t.javaClass.simpleName)
+            defaultValue
+        }
+    }
+
     fun getCachedHomeIfValid(): List<HomeSection>? {
         val key = homeCacheKey()
-        val entry = cachedHome ?: return null
-        return if (cachedHomeKey == key && !isExpired(entry.timestampMs)) entry.value else null
+        return synchronized(this) {
+            val entry = cachedHome ?: return null
+            if (cachedHomeKey == key && !isExpired(entry.timestampMs)) entry.value else null
+        }
     }
 
     /**
@@ -121,27 +181,39 @@ class MovieRepository(
         }
 
         val enabled = storage.settings.value.enabledSources
-        val ordered = listOf(
-            SourceId.COBEPHIM,
-            SourceId.KKPHIM,
-            SourceId.KHOPHIM,
-            SourceId.VSMOV,
-            SourceId.K20,
-            SourceId.SHOWBOX,
-            SourceId.SPORT_TV
-        ).filter { it in enabled }
+        val ordered = MovieSpeedRegistry.sortMovieSources(
+            listOf(
+                SourceId.COBEPHIM,
+                SourceId.KKPHIM,
+                SourceId.KHOPHIM,
+                SourceId.VSMOV,
+                SourceId.K20,
+                SourceId.SHOWBOX,
+                SourceId.SPORT_TV
+            ).filter { it in enabled }
+        )
 
         val collectedBySource = LinkedHashMap<SourceId, List<HomeSection>>()
         val lock = Any()
+        val fetchSemaphore = Semaphore(MAX_CONCURRENT_HOME_FETCHES)
 
         coroutineScope {
             ordered.forEach { source ->
                 launch {
-                    val fetched = runCatching {
-                        provider(source).getHomeSections()
-                            .take(MAX_SECTIONS_PER_SOURCE_ON_HOME)
-                            .map { sec -> sec.copy(movies = sec.movies.take(MAX_MOVIES_PER_HOME_ROW)) }
-                    }.getOrDefault(emptyList())
+                    val fetched = fetchSemaphore.withPermit {
+                        executeWithCircuitBreaker(
+                            sourceId = source,
+                            defaultValue = emptyList(),
+                            isEmptyResult = { it.isEmpty() }
+                        ) {
+                            provider(source).getHomeSections()
+                                .take(MAX_SECTIONS_PER_SOURCE_ON_HOME)
+                                .mapNotNull { sec ->
+                                    val clean = filterAdultMovies(sec.movies).take(MAX_MOVIES_PER_HOME_ROW)
+                                    if (clean.isEmpty()) null else sec.copy(movies = clean)
+                                }
+                        }
+                    }
 
                     if (fetched.isNotEmpty()) {
                         val snapshot = synchronized(lock) {
@@ -158,8 +230,10 @@ class MovieRepository(
 
         val finalList = synchronized(lock) { buildCuratedHome(collectedBySource) }
         if (finalList.isNotEmpty()) {
-            cachedHomeKey = key
-            cachedHome = CacheEntry(finalList, System.currentTimeMillis())
+            synchronized(this@MovieRepository) {
+                cachedHomeKey = key
+                cachedHome = CacheEntry(finalList, System.currentTimeMillis())
+            }
         }
         send(finalList)
     }
@@ -213,18 +287,20 @@ class MovieRepository(
             }
             else -> {
                 val cat = if (mediaType == MediaType.SERIES) "phim-bo" else "phim-le"
-                buildList {
-                    if (SourceId.KKPHIM in enabled) add(SourceId.KKPHIM to { getCatalog(SourceId.KKPHIM, cat, page, genre = filterSlug) })
-                    if (SourceId.COBEPHIM in enabled) add(SourceId.COBEPHIM to { getCatalog(SourceId.COBEPHIM, cat, page, genre = filterSlug) })
-                    if (SourceId.K20 in enabled) add(SourceId.K20 to { getCatalog(SourceId.K20, cat, page, genre = filterSlug) })
-                    if (filterSlug == null) {
-                        if (SourceId.VSMOV in enabled && mediaType == MediaType.MOVIE) {
-                            add(SourceId.VSMOV to { getCatalog(SourceId.VSMOV, "phim-le", page) })
-                        }
-                        if (SourceId.KHOPHIM in enabled) {
-                            add(SourceId.KHOPHIM to { getCatalog(SourceId.KHOPHIM, cat, page) })
-                        }
+                val candidateCalls = LinkedHashMap<SourceId, suspend () -> PagedMovies>()
+                if (SourceId.KKPHIM in enabled) candidateCalls[SourceId.KKPHIM] = { getCatalog(SourceId.KKPHIM, cat, page, genre = filterSlug) }
+                if (SourceId.COBEPHIM in enabled) candidateCalls[SourceId.COBEPHIM] = { getCatalog(SourceId.COBEPHIM, cat, page, genre = filterSlug) }
+                if (SourceId.K20 in enabled) candidateCalls[SourceId.K20] = { getCatalog(SourceId.K20, cat, page, genre = filterSlug) }
+                if (filterSlug == null) {
+                    if (SourceId.VSMOV in enabled && mediaType == MediaType.MOVIE) {
+                        candidateCalls[SourceId.VSMOV] = { getCatalog(SourceId.VSMOV, "phim-le", page) }
                     }
+                    if (SourceId.KHOPHIM in enabled) {
+                        candidateCalls[SourceId.KHOPHIM] = { getCatalog(SourceId.KHOPHIM, cat, page) }
+                    }
+                }
+                MovieSpeedRegistry.sortMovieSources(candidateCalls.keys).mapNotNull { src ->
+                    candidateCalls[src]?.let { src to it }
                 }
             }
         }
@@ -237,7 +313,11 @@ class MovieRepository(
             calls.forEach { (src, loader) ->
                 launch {
                     val paged = withTimeoutOrNull(3_800L) {
-                        runCatching { loader() }.getOrNull()
+                        executeWithCircuitBreaker(
+                            sourceId = src,
+                            defaultValue = null,
+                            isEmptyResult = { it == null || it.items.isEmpty() }
+                        ) { loader() }
                     }
                     if (paged != null && paged.items.isNotEmpty()) {
                         val snapshot = synchronized(lock) {
@@ -281,13 +361,15 @@ class MovieRepository(
      */
     suspend fun searchUnified(query: String): Pair<List<MovieItem>, List<MovieItem>> {
         val bySource = searchAll(query, filterSource = null)
-        val movieOrder = listOf(
-            SourceId.COBEPHIM,
-            SourceId.KKPHIM,
-            SourceId.VSMOV,
-            SourceId.K20,
-            SourceId.KHOPHIM,
-            SourceId.SHOWBOX
+        val movieOrder = MovieSpeedRegistry.sortMovieSources(
+            listOf(
+                SourceId.KKPHIM,
+                SourceId.COBEPHIM,
+                SourceId.SHOWBOX,
+                SourceId.KHOPHIM,
+                SourceId.VSMOV,
+                SourceId.K20
+            )
         )
         val movieLists = movieOrder.mapNotNull { bySource[it]?.takeIf { list -> list.isNotEmpty() } }
         val mergedMovies = interleaveMoviesDeduplicated(movieLists, maxTotal = 40)
@@ -296,15 +378,20 @@ class MovieRepository(
     }
 
     suspend fun getCatalogTabs(sourceId: SourceId): List<CatalogTab> {
-        synchronized(this) {
-            val cached = tabsCache[sourceId]
-            if (cached != null && !isExpired(cached.timestampMs)) return cached.value
+        val rawTabs = synchronized(this) {
+            tabsCache[sourceId]?.takeIf { !isExpired(it.timestampMs) }?.value
+        } ?: provider(sourceId).getCatalogTabs().also { fetched ->
+            synchronized(this) {
+                tabsCache[sourceId] = CacheEntry(fetched, System.currentTimeMillis())
+            }
         }
-        val tabs = provider(sourceId).getCatalogTabs()
-        synchronized(this) {
-            tabsCache[sourceId] = CacheEntry(tabs, System.currentTimeMillis())
+        return if (hideAdult()) {
+            rawTabs
+                .filterNot { AdultContentFilter.isAdultGenreToken(it.id) || AdultContentFilter.isAdultGenreToken(it.title) }
+                .map { tab -> tab.copy(genres = filterAdultGenres(tab.genres)) }
+        } else {
+            rawTabs
         }
-        return tabs
     }
 
     suspend fun getCatalog(
@@ -314,7 +401,16 @@ class MovieRepository(
         genre: String? = null,
         bypassCache: Boolean = false
     ): PagedMovies {
-        val key = "${sourceId.name}|$catalogId|$page|${genre.orEmpty()}"
+        val adultHidden = hideAdult()
+        if (adultHidden && (
+                AdultContentFilter.isAdultGenreToken(catalogId) ||
+                    (!genre.isNullOrBlank() && AdultContentFilter.isAdultGenreToken(genre))
+                )
+        ) {
+            return PagedMovies(emptyList(), page, false)
+        }
+
+        val key = "${sourceId.name}|$catalogId|$page|${genre.orEmpty()}|$adultHidden"
         val ttl = if (sourceId == SourceId.SPORT_TV) SPORT_CACHE_TTL_MS else CACHE_TTL_MS
         if (!bypassCache) {
             synchronized(this) {
@@ -322,7 +418,8 @@ class MovieRepository(
                 if (cached != null && !isExpired(cached.timestampMs, ttl)) return cached.value
             }
         }
-        val paged = provider(sourceId).getCatalog(catalogId, page, genre)
+        val rawPaged = provider(sourceId).getCatalog(catalogId, page, genre)
+        val paged = rawPaged.copy(items = filterAdultMovies(rawPaged.items))
         synchronized(this) {
             if (catalogCache.size >= MAX_CATALOG_CACHE) {
                 catalogCache.entries.firstOrNull()?.let { catalogCache.remove(it.key) }
@@ -333,13 +430,15 @@ class MovieRepository(
     }
 
     suspend fun getGenres(sourceId: SourceId): List<GenreItem> {
-        return provider(sourceId).getGenres()
+        return filterAdultGenres(provider(sourceId).getGenres())
     }
 
     suspend fun searchAll(
         query: String,
         filterSource: SourceId? = null
     ): Map<SourceId, List<MovieItem>> = coroutineScope {
+        val adultHidden = hideAdult()
+        val blockedAdultQuery = adultHidden && AdultContentFilter.isExplicitAdultSearchQuery(query)
         val targets = if (filterSource != null) {
             listOf(filterSource)
         } else {
@@ -356,18 +455,34 @@ class MovieRepository(
 
         targets.map { source ->
             async {
-                source to runCatching {
-                    provider(source).search(query, 1).take(MAX_SEARCH_PER_SOURCE)
-                }.getOrDefault(emptyList())
+                if (blockedAdultQuery && source != SourceId.SPORT_TV) {
+                    source to emptyList()
+                } else {
+                    source to executeWithCircuitBreaker(
+                        sourceId = source,
+                        defaultValue = emptyList(),
+                        isEmptyResult = { false } // Empty search query match is not a source outage
+                    ) {
+                        filterAdultMovies(provider(source).search(query, 1)).take(MAX_SEARCH_PER_SOURCE)
+                    }
+                }
             }
         }.awaitAll().toMap()
     }
 
     suspend fun getMovieDetail(movie: MovieItem): MovieDetail = coroutineScope {
         val key = movie.uniqueKey
+        if (hideAdult() && AdultContentFilter.isAdultMovie(movie)) {
+            throw IllegalStateException("Nội dung 18+ đã được ẩn bởi Chế độ Gia đình (có thể thay đổi trong Cài đặt).")
+        }
         synchronized(this@MovieRepository) {
             val cached = detailCache[key]
-            if (cached != null && !isExpired(cached.timestampMs)) return@coroutineScope cached.value
+            if (cached != null && !isExpired(cached.timestampMs)) {
+                if (hideAdult() && AdultContentFilter.isAdultDetail(cached.value)) {
+                    throw IllegalStateException("Nội dung 18+ đã được ẩn bởi Chế độ Gia đình (có thể thay đổi trong Cài đặt).")
+                }
+                return@coroutineScope cached.value
+            }
         }
 
         val rawDetail = when {
@@ -382,52 +497,38 @@ class MovieRepository(
                 val vs = vsMovProvider.getMovieDetail(slug, movie.mediaType)
                 vs.copy(item = vs.item.copy(source = SourceId.K20, id = movie.id))
             }
-            movie.source == SourceId.K20 && k20Provider.isNguonCMode() -> {
-                val cleanSlug = k20Provider.stripLegacyPrefix(movie.id)
-                val ncDeferred = async { k20Provider.getMovieDetail(cleanSlug, movie.mediaType) }
-                val kkDeferred = async {
-                    withTimeoutOrNull(2_500L) {
-                        runCatching { kkPhimProvider.getMovieDetail(cleanSlug, movie.mediaType) }.getOrNull()
+            movie.source == SourceId.SHOWBOX -> {
+                val sbDetail = showBoxProvider.getMovieDetail(movie.id, movie.mediaType)
+                if (sbDetail.item.mediaType == MediaType.MOVIE) {
+                    val viServers = findMatchingVietnameseMovieServers(sbDetail)
+                    if (viServers.isNotEmpty()) {
+                        sbDetail.copy(servers = sbDetail.servers + viServers)
+                    } else {
+                        sbDetail
                     }
+                } else {
+                    sbDetail
                 }
-                val vsDeferred = async {
-                    withTimeoutOrNull(2_500L) {
-                        runCatching { vsMovProvider.getMovieDetail(cleanSlug, movie.mediaType) }.getOrNull()
-                    }
-                }
-                val nc = ncDeferred.await()
-                val kk = kkDeferred.await()?.takeIf { isSameMovieForCrossUpgrade(nc, it) }
-                val vs = vsDeferred.await()?.takeIf { isSameMovieForCrossUpgrade(nc, it) }
-
-                val directServers = buildList {
-                    kk?.servers?.forEach { srv ->
-                        val prefix = if (srv.serverName.contains("KKPhim", true)) srv.serverName else "KKPhim HLS • ${srv.serverName}"
-                        add(srv.copy(serverName = prefix))
-                    }
-                    vs?.servers?.forEach { srv ->
-                        val prefix = if (srv.serverName.contains("VSMOV", true)) srv.serverName else "VSMOV HLS • ${srv.serverName}"
-                        add(srv.copy(serverName = prefix))
-                    }
-                }
-                val enrichedImdb = nc.imdbId
-                    .ifBlank { kk?.imdbId.orEmpty() }
-                    .ifBlank { vs?.imdbId.orEmpty() }
-                val enrichedTmdb = nc.tmdbId
-                    .ifBlank { kk?.tmdbId.orEmpty() }
-                    .ifBlank { vs?.tmdbId.orEmpty() }
-
-                nc.copy(
-                    item = nc.item.copy(id = movie.id),
-                    servers = directServers + nc.servers,
-                    imdbId = enrichedImdb,
-                    tmdbId = enrichedTmdb
-                )
             }
-            else -> provider(movie.source).getMovieDetail(movie.id, movie.mediaType)
+            else -> {
+                val lookupId = if (movie.source == SourceId.K20 && k20Provider.isNguonCMode()) {
+                    k20Provider.stripLegacyPrefix(movie.id)
+                } else {
+                    movie.id
+                }
+                val baseDetail = provider(movie.source).getMovieDetail(lookupId, movie.mediaType).let {
+                    if (it.item.id != movie.id) it.copy(item = it.item.copy(id = movie.id)) else it
+                }
+                if (movie.source != SourceId.SPORT_TV) {
+                    enrichWithFastPartnerDirectServers(baseDetail, slugHint = lookupId)
+                } else {
+                    baseDetail
+                }
+            }
         }
 
-        // Attach explicit ShowBox 4K & ShowBox 1080P servers on KKPhim/VSMOV/CoBePhim/NguonC movies with IMDb ID
-        val detail = if (movie.source != SourceId.SHOWBOX &&
+        // Attach explicit International 4K/1080P multi-engine servers on KKPhim/VSMOV/CoBePhim/NguonC movies with IMDb ID
+        val withShowBox = if (movie.source != SourceId.SHOWBOX &&
             movie.source != SourceId.SPORT_TV &&
             SourceId.SHOWBOX in storage.settings.value.enabledSources &&
             rawDetail.imdbId.startsWith("tt")
@@ -436,6 +537,19 @@ class MovieRepository(
             rawDetail.copy(servers = rawDetail.servers + showBoxServers)
         } else {
             rawDetail
+        }
+
+        // Rank all candidate servers by Note 8 live CDN speed score + native Direct HLS priority!
+        val detail = if (movie.source != SourceId.SPORT_TV && withShowBox.servers.size > 1) {
+            withShowBox.copy(
+                servers = MovieSpeedRegistry.sortEpisodeServers(withShowBox.servers, movie.source)
+            )
+        } else {
+            withShowBox
+        }
+
+        if (AdultContentFilter.isAdultDetail(detail) && hideAdult()) {
+            throw IllegalStateException("Nội dung 18+ đã được ẩn bởi Chế độ Gia đình (có thể thay đổi trong Cài đặt).")
         }
 
         synchronized(this@MovieRepository) {
@@ -447,9 +561,225 @@ class MovieRepository(
         detail
     }
 
+    /**
+     * Cross-searches fast Direct HLS partner sources (KKPhim, CoBePhim, and VSMOV backup) by slug
+     * AND title/originTitle + ±1 year so slow VSMOV / embed-only NguonC movies automatically get
+     * fast 8+ Mbps Direct HLS servers promoted to position #1!
+     */
+    private suspend fun enrichWithFastPartnerDirectServers(
+        primary: MovieDetail,
+        slugHint: String
+    ): MovieDetail = coroutineScope {
+        val enabled = storage.settings.value.enabledSources
+        val primarySrc = primary.item.source
+        val looksLikeSlug = slugHint.isNotBlank() &&
+            !slugHint.startsWith("tt") &&
+            !slugHint.all(Char::isDigit) &&
+            !slugHint.contains(' ')
+
+        val searchQuery = primary.item.originTitle.trim()
+            .takeIf { it.length >= 2 }
+            ?: primary.item.title.trim()
+
+        suspend fun lookupPartner(partnerId: SourceId, partnerProvider: MovieSourceProvider): MovieDetail? {
+            if (partnerId == primarySrc || partnerId !in enabled || !circuitBreaker.canAttempt(partnerId)) {
+                return null
+            }
+            return withTimeoutOrNull(2_200L) {
+                if (looksLikeSlug) {
+                    val bySlug = runCatching {
+                        partnerProvider.getMovieDetail(slugHint, primary.item.mediaType)
+                    }.getOrNull()
+                    if (bySlug != null && isSameMovieForCrossUpgrade(primary, bySlug)) {
+                        return@withTimeoutOrNull bySlug
+                    }
+                }
+                if (searchQuery.length < 2) return@withTimeoutOrNull null
+                val hit = runCatching {
+                    partnerProvider.search(searchQuery, 1)
+                        .firstOrNull { cand -> matchesPartnerMovieItem(primary.item, cand) }
+                }.getOrNull() ?: runCatching {
+                    val altTitle = primary.item.title.trim()
+                    if (altTitle.length >= 2 && !altTitle.equals(searchQuery, ignoreCase = true)) {
+                        partnerProvider.search(altTitle, 1)
+                            .firstOrNull { cand -> matchesPartnerMovieItem(primary.item, cand) }
+                    } else null
+                }.getOrNull() ?: return@withTimeoutOrNull null
+
+                runCatching {
+                    partnerProvider.getMovieDetail(hit.id, primary.item.mediaType)
+                }.getOrNull()?.takeIf { isSameMovieForCrossUpgrade(primary, it) }
+            }
+        }
+
+        val kkDeferred = async { lookupPartner(SourceId.KKPHIM, kkPhimProvider) }
+        val cbDeferred = async { lookupPartner(SourceId.COBEPHIM, coBePhimProvider) }
+        val vsDeferred = async {
+            // Only query VSMOV as fallback when opening embed-only NguonC or an empty source
+            if (primarySrc == SourceId.K20 || primary.servers.isEmpty()) {
+                lookupPartner(SourceId.VSMOV, vsMovProvider)
+            } else {
+                null
+            }
+        }
+
+        val kk = kkDeferred.await()
+        val cb = cbDeferred.await()
+        val vs = vsDeferred.await()
+
+        val taggedPrimaryServers = primary.servers.map { srv ->
+            tagServerWithSourceLabel(srv, primarySrc)
+        }
+        val partnerServers = buildList {
+            kk?.servers?.forEach { srv ->
+                add(tagServerWithSourceLabel(srv, SourceId.KKPHIM))
+            }
+            cb?.servers?.forEach { srv ->
+                add(tagCoBePartnerServer(srv, cb.item.id))
+            }
+            vs?.servers?.forEach { srv ->
+                add(tagServerWithSourceLabel(srv, SourceId.VSMOV))
+            }
+        }
+
+        val enrichedImdb = primary.imdbId
+            .ifBlank { kk?.imdbId.orEmpty() }
+            .ifBlank { cb?.imdbId.orEmpty() }
+            .ifBlank { vs?.imdbId.orEmpty() }
+        val enrichedTmdb = primary.tmdbId
+            .ifBlank { kk?.tmdbId.orEmpty() }
+            .ifBlank { cb?.tmdbId.orEmpty() }
+            .ifBlank { vs?.tmdbId.orEmpty() }
+
+        primary.copy(
+            servers = taggedPrimaryServers + partnerServers,
+            imdbId = enrichedImdb,
+            tmdbId = enrichedTmdb
+        )
+    }
+
+    private fun tagServerWithSourceLabel(srv: EpisodeServer, src: SourceId): EpisodeServer {
+        val tag = when (src) {
+            SourceId.KKPHIM -> "KKPhim"
+            SourceId.COBEPHIM -> "CoBePhim"
+            SourceId.VSMOV -> "VSMOV"
+            SourceId.KHOPHIM -> "KhoPhim"
+            SourceId.K20 -> "NguonC"
+            else -> return srv
+        }
+        val prefixedName = if (srv.serverName.contains(tag, ignoreCase = true)) {
+            srv.serverName
+        } else {
+            "$tag HLS • ${srv.serverName}"
+        }
+        return srv.copy(
+            serverName = prefixedName,
+            episodes = srv.episodes.map { ep -> ep.copy(serverName = prefixedName) }
+        )
+    }
+
+    private fun tagCoBePartnerServer(srv: EpisodeServer, coBeMovieSlug: String): EpisodeServer {
+        val prefixedName = if (srv.serverName.contains("CoBePhim", ignoreCase = true)) {
+            srv.serverName
+        } else {
+            "CoBePhim HLS • ${srv.serverName}"
+        }
+        return srv.copy(
+            serverName = prefixedName,
+            episodes = srv.episodes.map { ep ->
+                ep.copy(
+                    serverName = prefixedName,
+                    k20VideoId = "cobephim:$coBeMovieSlug"
+                )
+            }
+        )
+    }
+
+    private fun matchesPartnerMovieItem(target: MovieItem, cand: MovieItem): Boolean {
+        if (target.mediaType != cand.mediaType && target.mediaType != MediaType.TV && cand.mediaType != MediaType.TV) {
+            return false
+        }
+        val y1 = target.year.take(4).toIntOrNull()
+        val y2 = cand.year.take(4).toIntOrNull()
+        if (y1 != null && y2 != null && abs(y1 - y2) > 1) return false
+
+        val tTitle = normalizeCompareText(target.title)
+        val tOrigin = normalizeCompareText(target.originTitle)
+        val cTitle = normalizeCompareText(cand.title)
+        val cOrigin = normalizeCompareText(cand.originTitle)
+
+        fun exactOrClose(a: String, b: String): Boolean =
+            a.length >= 2 && b.length >= 2 && (a == b || (a.length >= 6 && b.length >= 6 && (a.contains(b) || b.contains(a))))
+
+        return exactOrClose(tTitle, cTitle) ||
+            exactOrClose(tOrigin, cOrigin) ||
+            exactOrClose(tTitle, cOrigin) ||
+            exactOrClose(tOrigin, cTitle)
+    }
+
+    private suspend fun findMatchingVietnameseMovieServers(
+        sbDetail: MovieDetail
+    ): List<EpisodeServer> = coroutineScope {
+        val query = sbDetail.item.title.trim()
+        if (query.length < 2) return@coroutineScope emptyList()
+        val enabled = storage.settings.value.enabledSources
+        val targetNorm = normalizeCompareText(query)
+        val targetYear = sbDetail.item.year.take(4).toIntOrNull()
+
+        fun matchesExactMovie(cand: MovieItem): Boolean {
+            if (cand.mediaType == MediaType.SERIES) return false
+            val cy = cand.year.take(4).toIntOrNull()
+            if (targetYear != null && cy != null && abs(targetYear - cy) > 1) return false
+            val cOrigin = normalizeCompareText(cand.originTitle)
+            val cTitle = normalizeCompareText(cand.title)
+            return (cOrigin.isNotBlank() && cOrigin == targetNorm) ||
+                (cTitle.isNotBlank() && cTitle == targetNorm)
+        }
+
+        val kkDeferred = async {
+            if (SourceId.KKPHIM !in enabled) return@async null
+            withTimeoutOrNull(2_800L) {
+                runCatching {
+                    val hit = kkPhimProvider.search(query, 1).firstOrNull(::matchesExactMovie)
+                        ?: return@runCatching null
+                    kkPhimProvider.getMovieDetail(hit.id, MediaType.MOVIE)
+                }.getOrNull()
+            }
+        }
+        val cbDeferred = async {
+            if (SourceId.COBEPHIM !in enabled) return@async null
+            withTimeoutOrNull(2_800L) {
+                runCatching {
+                    val hit = coBePhimProvider.search(query, 1).firstOrNull(::matchesExactMovie)
+                        ?: return@runCatching null
+                    coBePhimProvider.getMovieDetail(hit.id, MediaType.MOVIE)
+                }.getOrNull()
+            }
+        }
+        val vsDeferred = async {
+            if (SourceId.VSMOV !in enabled) return@async null
+            withTimeoutOrNull(2_800L) {
+                runCatching {
+                    val hit = vsMovProvider.search(query, 1).firstOrNull(::matchesExactMovie)
+                        ?: return@runCatching null
+                    vsMovProvider.getMovieDetail(hit.id, MediaType.MOVIE)
+                }.getOrNull()
+            }
+        }
+
+        val kk = kkDeferred.await()
+        val cb = cbDeferred.await()
+        val vs = vsDeferred.await()
+        buildList {
+            kk?.servers?.forEach { srv -> add(tagServerWithSourceLabel(srv, SourceId.KKPHIM)) }
+            cb?.servers?.forEach { srv -> add(tagCoBePartnerServer(srv, cb.item.id)) }
+            vs?.servers?.forEach { srv -> add(tagServerWithSourceLabel(srv, SourceId.VSMOV)) }
+        }
+    }
+
     suspend fun resolveStreams(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
-        // Direct routing when user picks ShowBox 4K or ShowBox 1080P server on ANY source
-        if (episode.slug == ShowBoxProvider.TIER_4K || episode.slug == ShowBoxProvider.TIER_1080P) {
+        // 1. Direct routing when user picks any International 4K/1080P/NoTorrent/MovieBox/4KHDHub server on ANY source
+        if (ShowBoxProvider.isAddonTierSlug(episode.slug)) {
             val stremioType = if (episode.k20VideoId.contains(":")) "series" else "movie"
             val videoId = episode.k20VideoId.ifBlank { detail.imdbId.ifBlank { detail.item.id } }
             return showBoxProvider.resolveForTier(
@@ -458,6 +788,20 @@ class MovieRepository(
                 preferredTier = episode.slug,
                 allowK20Fallback = detail.item.source == SourceId.SHOWBOX
             )
+        }
+        // 2. Cross-bridged CoBePhim server on any source
+        if (episode.coBeEpisodeId > 0L || episode.k20VideoId.startsWith("cobephim:")) {
+            return coBePhimProvider.resolveStream(episode, detail)
+        }
+        // 3. Cross-bridged KKPhim or VSMOV server on another source
+        if (episode.serverName.contains("KKPhim", ignoreCase = true) && detail.item.source != SourceId.KKPHIM) {
+            return kkPhimProvider.resolveStream(episode, detail)
+        }
+        if ((episode.serverName.contains("VSMOV", ignoreCase = true) ||
+                episode.embedUrl.contains("streamvsmov", ignoreCase = true)) &&
+            detail.item.source != SourceId.VSMOV
+        ) {
+            return vsMovProvider.resolveStream(episode, detail)
         }
         return provider(detail.item.source).resolveStream(episode, detail)
     }
@@ -511,43 +855,52 @@ class MovieRepository(
             )
         )
 
-        // 2. Mới cập nhật (unified across KKPhim, VSMOV, NguonC, KhoPhim — 1 crisp shelf instead of 4!)
+        // 2. Mới cập nhật (ordered dynamically by Note 8 CDN speed score so fastest sources win deduplication!)
+        val newestCandidates = listOf(
+            SourceId.KKPHIM to (kk.firstOrNull { it.id == "kk_newest" }?.movies ?: kk.firstOrNull()?.movies),
+            SourceId.KHOPHIM to (kho.firstOrNull { it.id == "kp_newest" }?.movies ?: kho.firstOrNull()?.movies),
+            SourceId.VSMOV to (vs.firstOrNull { it.id == "vs_newest" }?.movies ?: vs.firstOrNull()?.movies),
+            SourceId.K20 to (k20.firstOrNull { it.id == "nc_newest" }?.movies ?: k20.firstOrNull()?.movies)
+        ).sortedByDescending { (src, _) -> MovieSpeedRegistry.effectiveScoreOf(src) }
+            .mapNotNull { it.second }
+
         addShelf(
             id = "curated_newest",
             title = "Mới cập nhật",
             source = SourceId.KKPHIM,
             catalogId = "phim-moi-cap-nhat",
-            pools = listOfNotNull(
-                kk.firstOrNull { it.id == "kk_newest" }?.movies ?: kk.firstOrNull()?.movies,
-                vs.firstOrNull { it.id == "vs_newest" }?.movies ?: vs.firstOrNull()?.movies,
-                k20.firstOrNull { it.id == "nc_newest" }?.movies ?: k20.firstOrNull()?.movies,
-                kho.firstOrNull { it.id == "kp_newest" }?.movies ?: kho.firstOrNull()?.movies
-            )
+            pools = newestCandidates
         )
 
         // 3. Phim bộ đang hot (CoBePhim Weekly + NguonC Series)
+        val seriesCandidates = listOf(
+            SourceId.COBEPHIM to coBe.firstOrNull { it.id == "cb_weekly" }?.movies,
+            SourceId.K20 to k20.firstOrNull { it.id == "nc_series" }?.movies
+        ).sortedByDescending { (src, _) -> MovieSpeedRegistry.effectiveScoreOf(src) }
+            .mapNotNull { it.second }
+
         addShelf(
             id = "curated_series",
             title = "Phim bộ đáng xem",
             source = SourceId.K20,
             catalogId = "phim-bo",
-            pools = listOfNotNull(
-                coBe.firstOrNull { it.id == "cb_weekly" }?.movies,
-                k20.firstOrNull { it.id == "nc_series" }?.movies
-            )
+            pools = seriesCandidates
         )
 
-        // 4. Phim lẻ đặc sắc (KKPhim + KhoPhim + VSMOV movies)
+        // 4. Phim lẻ đặc sắc (ordered dynamically by Note 8 CDN speed score!)
+        val movieCandidates = listOf(
+            SourceId.KKPHIM to kk.firstOrNull { it.id == "kk_movies" }?.movies,
+            SourceId.KHOPHIM to kho.firstOrNull { it.id == "kp_movies" }?.movies,
+            SourceId.VSMOV to vs.firstOrNull { it.id == "vs_movies" }?.movies
+        ).sortedByDescending { (src, _) -> MovieSpeedRegistry.effectiveScoreOf(src) }
+            .mapNotNull { it.second }
+
         addShelf(
             id = "curated_movies",
             title = "Phim lẻ chọn lọc",
             source = SourceId.KKPHIM,
             catalogId = "phim-le",
-            pools = listOfNotNull(
-                kk.firstOrNull { it.id == "kk_movies" }?.movies,
-                kho.firstOrNull { it.id == "kp_movies" }?.movies,
-                vs.firstOrNull { it.id == "vs_movies" }?.movies
-            )
+            pools = movieCandidates
         )
 
         // 5. Chiếu rạp 4K Quốc tế (ShowBox 4K/1080p)
@@ -607,7 +960,7 @@ class MovieRepository(
 
     private fun homeCacheKey(): String {
         val s = storage.settings.value
-        return "${s.enabledSources.joinToString(",")}|${s.k20ManifestUrl}|${s.showBoxManifestUrl}|${s.khoPhimApiBaseUrl}|${s.khoPhimApiKey}|${s.khoPhimWebBaseUrl}|${s.sportTvUrl}|${s.highFlySportUrl}|${s.xoiLacUrl}|${s.gaVangUrl}|${s.xoiCheUrl}|${s.colaTvUrl}|${s.kkPhimBaseUrl}|${s.vsMovBaseUrl}|${s.coBeApiBaseUrl}|${s.coBeWebBaseUrl}"
+        return "${s.enabledSources.joinToString(",")}|adult=${s.hideAdultContent}|${s.k20ManifestUrl}|${s.showBoxManifestUrl}|${s.khoPhimApiBaseUrl}|${s.khoPhimApiKey}|${s.khoPhimWebBaseUrl}|${s.sportTvUrl}|${s.highFlySportUrl}|${s.xoiLacUrl}|${s.gaVangUrl}|${s.xoiCheUrl}|${s.colaTvUrl}|${s.colaTvApiUrl}|${s.sutBongUrl}|${s.sutBongApiUrl}|${s.kkPhimBaseUrl}|${s.vsMovBaseUrl}|${s.coBeApiBaseUrl}|${s.coBeWebBaseUrl}"
     }
 
     internal fun isSameMovieForCrossUpgrade(primary: MovieDetail, candidate: MovieDetail): Boolean {
@@ -652,6 +1005,7 @@ class MovieRepository(
         private const val SPORT_CACHE_TTL_MS = 30 * 1000L
         private const val MAX_SECTIONS_PER_SOURCE_ON_HOME = 2
         private const val MAX_MOVIES_PER_HOME_ROW = 14
+        private const val MAX_CONCURRENT_HOME_FETCHES = 3
         private const val MAX_SEARCH_PER_SOURCE = 18
         private const val MAX_CATALOG_CACHE = 20
         private const val MAX_DETAIL_CACHE = 20

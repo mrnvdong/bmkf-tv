@@ -13,6 +13,7 @@ import coil.size.Size
 private val POSTER_SIZE = Size(260, 390)
 private val THUMB_SIZE = Size(440, 248)
 private val BACKDROP_SIZE = Size(1280, 720)
+private val LOGO_SIZE = Size(128, 128)
 
 @Composable
 fun rememberPosterRequest(url: String): ImageRequest {
@@ -58,6 +59,22 @@ fun rememberBackdropRequest(url: String): ImageRequest {
             .bitmapConfig(Bitmap.Config.RGB_565)
             .allowHardware(true)
             .crossfade(260)
+            .build()
+    }
+}
+
+@Composable
+fun rememberChannelLogoRequest(url: String): ImageRequest {
+    val context = LocalContext.current
+    return remember(url) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .size(LOGO_SIZE)
+            .scale(Scale.FIT)
+            .precision(Precision.INEXACT)
+            .bitmapConfig(Bitmap.Config.ARGB_8888)
+            .allowHardware(true)
+            .crossfade(100)
             .build()
     }
 }

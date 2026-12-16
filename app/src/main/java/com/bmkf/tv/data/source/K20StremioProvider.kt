@@ -396,7 +396,8 @@ class K20StremioProvider(
             lang = lang,
             episodeCurrent = currentEp,
             mediaType = if (isSeries) MediaType.SERIES else MediaType.MOVIE,
-            description = HttpClient.stripHtml(obj["description"]?.jsonPrimitive?.contentOrNull)
+            description = HttpClient.stripHtml(obj["description"]?.jsonPrimitive?.contentOrNull),
+            isAdult = AdultContentFilter.detectFromJson(obj)
         )
     }
 
@@ -463,7 +464,8 @@ class K20StremioProvider(
                 quality = badge,
                 episodeCurrent = desc.takeIf { it.length <= 42 }.orEmpty(),
                 mediaType = typeStr?.let(::parseMediaType) ?: fallbackType,
-                description = desc
+                description = desc,
+                isAdult = AdultContentFilter.detectFromJson(obj)
             )
         }
     }

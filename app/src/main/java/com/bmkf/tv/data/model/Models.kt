@@ -1,8 +1,8 @@
 package com.bmkf.tv.data.model
 
 import androidx.compose.runtime.Immutable
-import com.bmkf.tv.BuildConfig
 import kotlinx.serialization.Serializable
+import com.bmkf.tv.BuildConfig
 
 @Immutable
 @Serializable
@@ -34,13 +34,13 @@ enum class SourceId(
         displayName = "NguonC",
         shortLabel = "NC",
         accentHex = 0xFF10B981,
-        description = "API phim.nguonc.com — 33.800+ phim Bộ/Lẻ HD & Tự ghép HLS KK/VS"
+        description = "API phim.nguonc.com — 33.800+ phim Bộ/Lẻ HD & Tự ghép HLS"
     ),
     SHOWBOX(
         displayName = "ShowBox",
         shortLabel = "SB",
         accentHex = 0xFFA855F7,
-        description = "Stremio ShowBox 4K/1080P (FebBox) + Cinemeta & Phụ đề Việt"
+        description = "Đa nguồn Quốc tế 4K/1080p (NoTorrent · MovieBox · 4KHDHub · ShowBox) + Phụ đề Việt"
     ),
     KHOPHIM(
         displayName = "KhoPhim",
@@ -52,7 +52,7 @@ enum class SourceId(
         displayName = "Sport TV",
         shortLabel = "SPORT",
         accentHex = 0xFFFF6B00,
-        description = "Nuvio Sports — Bóng đá, MMA trực tiếp, TV thể thao 24/7 & Xem lại"
+        description = "BLV tiếng Việt + 28 Kênh Thể thao Quốc tế FAST 24/7 & Highlights"
     )
 }
 
@@ -79,7 +79,8 @@ data class MovieItem(
     val episodeCurrent: String = "",
     val rating: String = "",
     val mediaType: MediaType = MediaType.MOVIE,
-    val description: String = ""
+    val description: String = "",
+    val isAdult: Boolean = false
 ) {
     val uniqueKey: String get() = "${source.name}:$id"
 }
@@ -129,16 +130,13 @@ data class EpisodeItem(
     val k20VideoId: String = "",
     val coBeEpisodeId: Long = 0L
 ) {
-    /**
-     * Finds the best matching episode index when the user switches servers (e.g. Vietsub -> Thuyết Minh or ShowBox 4K).
-     */
     fun findMatchingIndexIn(targetEpisodes: List<EpisodeItem>): Int {
         if (targetEpisodes.isEmpty()) return -1
         targetEpisodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { return it }
         if (targetEpisodes.size == 1 && isFullMovieEpisodeLabel(name) && isFullMovieEpisodeLabel(targetEpisodes[0].name)) {
             return 0
         }
-        if (slug.isNotBlank() && slug != "showbox_4k" && slug != "showbox_1080p") {
+        if (slug.isNotBlank() && !slug.startsWith("showbox_")) {
             targetEpisodes.indexOfFirst { it.slug.equals(slug, ignoreCase = true) }.takeIf { it >= 0 }?.let { return it }
         }
         if (episodeNumber > 0) {
@@ -195,6 +193,7 @@ data class StreamSource(
     val name: String,
     val url: String,
     val isHls: Boolean = true,
+    val isDash: Boolean = false,
     val isWebViewFallback: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val subtitles: List<SubtitleTrack> = emptyList(),
@@ -215,9 +214,6 @@ data class WatchHistoryEntry(
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
-    /**
-     * Resolves the matching episode index in [episodes], preserving progress even across different servers.
-     */
     fun findMatchingEpisodeIndex(episodes: List<EpisodeItem>): Int {
         if (episodes.isEmpty()) return -1
         episodes.indexOfFirst { it.id == episodeId }.takeIf { it >= 0 }?.let { return it }
@@ -272,6 +268,11 @@ enum class VideoScaleMode(val label: String) {
     }
 }
 
+const val DEFAULT_VMTTV_URL =
+    "https://raw.githubusercontent.com/vuminhthanh12/vuminhthanh12/refs/heads/main/vmttv"
+
+const val DEFAULT_EPG_URL = "https://lichphatsong.io.vn/epg.xml"
+
 val DEFAULT_SHOWBOX_MANIFEST_URL: String = BuildConfig.DEFAULT_SHOWBOX_MANIFEST_URL
 
 const val DEFAULT_SPORT_TV_URL =
@@ -279,28 +280,23 @@ const val DEFAULT_SPORT_TV_URL =
 
 val DEFAULT_HIGHFLY_SPORT_URL: String = BuildConfig.DEFAULT_HIGHFLY_SPORT_URL
 
-const val DEFAULT_XOILAC_URL = "https://xoilaczlz.co"
-
+const val DEFAULT_XOILAC_URL = "https://xoilaczdd.tv"
 const val DEFAULT_GAVANG_URL = "https://gavango.com/"
-
 const val DEFAULT_XOICHE_URL = "https://xoiche.live/"
-
-const val DEFAULT_COLATV_URL = "https://colatvwsi.cc/"
-
+const val DEFAULT_COLATV_URL = "https://colatvwsk.cc/"
+const val DEFAULT_COLATV_API_URL = "https://api.cltvlv.com"
+const val DEFAULT_SUTBONG_URL = "https://sutbongtv.tv"
+const val DEFAULT_SUTBONG_API_URL = "https://biz.vnres.co/api/live/livingRoom"
 const val DEFAULT_COBE_WEB_URL = "https://cobephim.rest"
-
 const val DEFAULT_NGUONC_API_URL = "https://phim.nguonc.com/api"
-
 const val DEFAULT_KHOPHIM_API_BASE = "https://kp.streamhub.solutions/publisher"
-
 const val DEFAULT_KHOPHIM_WEB_BASE = "https://khophim.top"
-
 val DEFAULT_KHOPHIM_API_KEY: String = BuildConfig.DEFAULT_KHOPHIM_API_KEY
 
 @Immutable
 @Serializable
 data class AppSettings(
-    val schemaVersion: Int = 10,
+    val schemaVersion: Int = 12,
     val enabledSources: Set<SourceId> = setOf(
         SourceId.KKPHIM,
         SourceId.VSMOV,
@@ -310,6 +306,11 @@ data class AppSettings(
         SourceId.KHOPHIM,
         SourceId.SPORT_TV
     ),
+    val vmttvUrl: String = DEFAULT_VMTTV_URL,
+    val epgUrl: String = DEFAULT_EPG_URL,
+    val showAllVmttvChannels: Boolean = false,
+    val autoStartLiveTv: Boolean = false,
+    val lanVoiceBridgeEnabled: Boolean = true,
     val kkPhimBaseUrl: String = "https://phimapi.com",
     val vsMovBaseUrl: String = "https://vsmov.com/api",
     val coBeApiBaseUrl: String = "https://egluy2hhb21vaw5ndw9pbmhl.darkbytes.xyz/api/v1",
@@ -325,6 +326,9 @@ data class AppSettings(
     val gaVangUrl: String = DEFAULT_GAVANG_URL,
     val xoiCheUrl: String = DEFAULT_XOICHE_URL,
     val colaTvUrl: String = DEFAULT_COLATV_URL,
+    val colaTvApiUrl: String = DEFAULT_COLATV_API_URL,
+    val sutBongUrl: String = DEFAULT_SUTBONG_URL,
+    val sutBongApiUrl: String = DEFAULT_SUTBONG_API_URL,
     val autoSyncSourceDomains: Boolean = true,
     val lastSourceSyncEpochMs: Long = 0L,
     val lastAutoSyncedUrls: Map<String, String> = emptyMap(),
@@ -333,7 +337,8 @@ data class AppSettings(
     val subtitleTextScale: Float = 1.0f,
     val defaultScaleMode: VideoScaleMode = VideoScaleMode.AUTO,
     val safeColorMode: Boolean = true,
-    val autoSwitchOnLag: Boolean = true
+    val autoSwitchOnLag: Boolean = true,
+    val hideAdultContent: Boolean = true
 )
 
 @Immutable

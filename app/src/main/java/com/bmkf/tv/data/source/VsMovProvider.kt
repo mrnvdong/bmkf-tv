@@ -241,7 +241,8 @@ class VsMovProvider(
             lang = obj["lang"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             episodeCurrent = obj["episode_current"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             rating = rating,
-            mediaType = mediaType
+            mediaType = mediaType,
+            isAdult = AdultContentFilter.detectFromJson(obj)
         )
     }
 

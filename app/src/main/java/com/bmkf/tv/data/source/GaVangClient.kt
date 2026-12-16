@@ -41,8 +41,8 @@ class GaVangClient(
     ) {
         fun toMovieItem(): MovieItem {
             val badge = when {
-                isLive -> "🐔 LIVE"
-                isFeatured || isHot -> "🔥 HOT"
+                isLive -> "LIVE"
+                isFeatured || isHot -> "HOT"
                 else -> kickoffTime.ifBlank { sportLabel(sport) }
             }
             val blvLabel = if (streamerCount > 0) "$streamerCount BLV" else ""
@@ -55,7 +55,7 @@ class GaVangClient(
             return MovieItem(
                 source = SourceId.SPORT_TV,
                 id = "$GV_ID_PREFIX$path",
-                title = if (isLive) "🔴 $title" else title,
+                title = title,
                 originTitle = meta,
                 posterUrl = logoUrl,
                 backdropUrl = logoUrl,
@@ -206,7 +206,7 @@ class GaVangClient(
             val rawName = sObj["name"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?.takeIf { it.isNotBlank() } ?: "Server ${idx + 1}"
             val kind = sObj["kind"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val prefix = if (kind == "video") "🐔 HD $rawName" else "🐔 BLV $rawName"
+            val prefix = if (kind == "video") "Gà Vàng HD • $rawName" else "Gà Vàng • BLV $rawName"
 
             val directHls = sObj["hls"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val directFlv = sObj["flv"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -421,7 +421,7 @@ class GaVangClient(
             val hlsUrl = ATTR_STREAM_URL.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
             if (hlsUrl.startsWith("http://") || hlsUrl.startsWith("https://")) {
                 hlsStreams += StreamSource(
-                    name = "🐔 BLV $blvName (HLS$suffix)",
+                    name = "Gà Vàng • BLV $blvName (HLS$suffix)",
                     url = hlsUrl,
                     isHls = true,
                     isWebViewFallback = false,
@@ -432,7 +432,7 @@ class GaVangClient(
             val flvUrl = ATTR_STREAM_URL_FLV.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
             if (flvUrl.startsWith("http://") || flvUrl.startsWith("https://")) {
                 flvStreams += StreamSource(
-                    name = "🐔 BLV $blvName (FLV$suffix)",
+                    name = "Gà Vàng • BLV $blvName (FLV$suffix)",
                     url = flvUrl,
                     isHls = false,
                     isWebViewFallback = false,
@@ -453,7 +453,7 @@ class GaVangClient(
             if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
                 val isHls = proto == "hls" || decoded.contains(".m3u8", ignoreCase = true)
                 fallback += StreamSource(
-                    name = "🐔 Gà Vàng ${if (isHls) "HLS" else "FLV"} #${idx + 1}",
+                    name = "Gà Vàng ${if (isHls) "HLS" else "FLV"} #${idx + 1}",
                     url = decoded,
                     isHls = isHls,
                     isWebViewFallback = false,
@@ -469,7 +469,7 @@ class GaVangClient(
             if (!u.contains("tvc-", ignoreCase = true) && !u.contains("ads", ignoreCase = true)) {
                 val isHls = u.contains(".m3u8", ignoreCase = true)
                 fallback += StreamSource(
-                    name = "🐔 Gà Vàng Direct #${idx + 1}",
+                    name = "Gà Vàng Direct #${idx + 1}",
                     url = u,
                     isHls = isHls,
                     isWebViewFallback = false,

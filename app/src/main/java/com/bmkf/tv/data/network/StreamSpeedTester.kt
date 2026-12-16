@@ -1,17 +1,27 @@
 package com.bmkf.tv.data.network
 
 import com.bmkf.tv.data.model.StreamSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 
 data class StreamProbeResult(
     val original: StreamSource,
@@ -38,23 +48,24 @@ data class StreamProbeResult(
                 else -> 0.0
             }
             val latencyPenalty = (latencyMs.coerceAtMost(4000L) / 25.0)
-            return stabilityBonus + (ratio.coerceAtMost(4.0) * 100.0) + (throughputMbps.coerceAtMost(20.0) * 5.0) - latencyPenalty
+            val hlsBonus = if (original.isHls || original.url.contains(".m3u8", ignoreCase = true)) 40.0 else 0.0
+            return stabilityBonus + hlsBonus + (ratio.coerceAtMost(4.0) * 100.0) + (throughputMbps.coerceAtMost(20.0) * 5.0) - latencyPenalty
         }
 
     fun toAnnotatedStream(): StreamSource {
         val badge = when {
-            !reachable -> "❌ Chậm/Lỗi"
+            !reachable -> "[Lỗi] Chậm/Lỗi"
             requiredBitrateMbps > 0.3 && throughputMbps >= requiredBitrateMbps * 1.15 ->
-                String.format(Locale.US, "🟢 %.1fMbps • %dms", throughputMbps, latencyMs)
+                String.format(Locale.US, "[Nhanh] %.1fMbps • %dms", throughputMbps, latencyMs)
             requiredBitrateMbps <= 0.3 && throughputMbps >= 3.2 ->
-                String.format(Locale.US, "🟢 %.1fMbps • %dms", throughputMbps, latencyMs)
+                String.format(Locale.US, "[Nhanh] %.1fMbps • %dms", throughputMbps, latencyMs)
             throughputMbps >= 1.5 ->
-                String.format(Locale.US, "🟡 %.1fMbps • %dms", throughputMbps, latencyMs)
+                String.format(Locale.US, "[Ổn] %.1fMbps • %dms", throughputMbps, latencyMs)
             else ->
-                String.format(Locale.US, "🔴 %.1fMbps (Lag)", throughputMbps)
+                String.format(Locale.US, "[Chậm] %.1fMbps (Lag)", throughputMbps)
         }
         val cleanBaseName = original.name
-            .replace(Regex("^[🟢🟡🔴❌]\\s*[^—]+—\\s*"), "")
+            .replace(Regex("^(?:\\[(?:Nhanh|Ổn|Chậm|Lỗi)]|[🟢🟡🔴❌])\\s*[^—]+—\\s*"), "")
             .trim()
         return original.copy(
             name = "$badge — $cleanBaseName",
@@ -68,10 +79,12 @@ data class StreamProbeResult(
  * measures real latency, parses HLS stream bitrate, downloads a 192KB media sample, and ranks
  * servers by real-time smoothness (measured Mbps vs stream bitrate) so lagging servers are skipped!
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 object StreamSpeedTester {
 
     private val BANDWIDTH_REGEX = Regex("""(?:AVERAGE-BANDWIDTH|BANDWIDTH)=(\d+)""")
-    private const val SAMPLE_BYTES = 192 * 1024
+    private const val SAMPLE_BYTES = 256 * 1024
+    private const val MAX_PLAYLIST_BYTES = 128 * 1024
     private const val MAX_PROBED_STREAMS = 10
     private const val PER_STREAM_TIMEOUT_MS = 4_200L
 
@@ -119,11 +132,11 @@ object StreamSpeedTester {
         sortedReachable + remainder + webFallbacks + unreachable
     }
 
-    private fun probeSingle(source: StreamSource): StreamProbeResult {
+    private suspend fun probeSingle(source: StreamSource): StreamProbeResult {
         return try {
             val t0 = System.nanoTime()
             val req = buildRequest(source.url, source.headers)
-            probeClient.newCall(req).execute().use { resp ->
+            useCancellable(req) { resp ->
                 if (!resp.isSuccessful) {
                     return StreamProbeResult(source, reachable = false, statusNote = "HTTP ${resp.code}")
                 }
@@ -152,8 +165,8 @@ object StreamSpeedTester {
                     )
                 }
 
-                // HLS playlist: parse bitrate & follow to media segment to measure real CDN segment speed
-                val playlistText = body.string()
+                // HLS playlist: bounded read (128 KB cap prevents OOM on misclassified binary streams)
+                val playlistText = readBoundedUtf8(body.byteStream(), MAX_PLAYLIST_BYTES)
                 if (!playlistText.contains("#EXTM3U")) {
                     return StreamProbeResult(source, reachable = false, statusNote = "Invalid M3U8")
                 }
@@ -167,24 +180,21 @@ object StreamSpeedTester {
                     val variantLine = pickVariantLine(playlistText)
                         ?: return StreamProbeResult(source, reachable = false, statusNote = "No variant")
                     val variantUrl = resolveUrl(currentBaseUrl, variantLine)
-                    probeClient.newCall(buildRequest(variantUrl, source.headers)).execute().use { vResp ->
+                    useCancellable(buildRequest(variantUrl, source.headers)) { vResp ->
                         if (!vResp.isSuccessful) {
                             return StreamProbeResult(source, reachable = false, statusNote = "Variant ${vResp.code}")
                         }
                         currentBaseUrl = vResp.request.url.toString()
-                        mediaText = vResp.body?.string().orEmpty()
+                        mediaText = vResp.body?.byteStream()?.let { readBoundedUtf8(it, MAX_PLAYLIST_BYTES) }.orEmpty()
                     }
                 }
 
-                val segmentLine = mediaText.lineSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.startsWith("#") }
-                    .lastOrNull()
+                val segmentLine = pickProbeSegmentLine(mediaText)
                     ?: return StreamProbeResult(source, reachable = false, statusNote = "No segments")
 
                 val segmentUrl = resolveUrl(currentBaseUrl, segmentLine)
                 val segStart = System.nanoTime()
-                probeClient.newCall(buildRequest(segmentUrl, source.headers)).execute().use { segResp ->
+                useCancellable(buildRequest(segmentUrl, source.headers)) { segResp ->
                     if (!segResp.isSuccessful) {
                         return StreamProbeResult(source, reachable = false, statusNote = "Seg ${segResp.code}")
                     }
@@ -205,9 +215,56 @@ object StreamSpeedTester {
                     )
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
+            if (!currentCoroutineContext().isActive) throw CancellationException()
             StreamProbeResult(source, reachable = false, statusNote = "Error")
         }
+    }
+
+    private suspend inline fun <T> useCancellable(req: Request, block: (Response) -> T): T {
+        val resp = executeCancellable(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { resp.close() }
+        }
+        return try {
+            resp.use(block)
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun executeCancellable(req: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = probeClient.newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response) { _, _, _ ->
+                            runCatching { response.close() }
+                        }
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
+
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int): String {
+        val out = ByteArray(maxBytes)
+        var total = 0
+        while (total < maxBytes) {
+            val read = stream.read(out, total, maxBytes - total)
+            if (read <= 0) break
+            total += read
+        }
+        return String(out, 0, total, Charsets.UTF_8)
     }
 
     internal fun parseLowestBandwidthMbps(m3u8: String): Double {
@@ -217,6 +274,21 @@ object StreamSpeedTester {
             .toList()
         if (values.isEmpty()) return 0.0
         return values.min() / 1_000_000.0
+    }
+
+    /**
+     * For VOD movies (#EXT-X-ENDLIST), probes the MIDDLE segment (segments[size / 2]) instead of
+     * the tiny end-credits tail segment so uncached CDN throttling (e.g. Backblaze B2 MISS) is caught!
+     * For live streams (no #EXT-X-ENDLIST), probes the latest live-edge segment.
+     */
+    internal fun pickProbeSegmentLine(mediaM3u8: String): String? {
+        val segments = mediaM3u8.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .toList()
+        if (segments.isEmpty()) return null
+        val isVod = mediaM3u8.contains("#EXT-X-ENDLIST", ignoreCase = true)
+        return if (isVod) segments[segments.size / 2] else segments.last()
     }
 
     private fun pickVariantLine(masterM3u8: String): String? {

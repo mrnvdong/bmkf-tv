@@ -44,6 +44,14 @@
             android:theme="@style/Theme.BmkfTv.Player" />
 
         <activity
+            android:name=".player.LiveTvActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.BmkfTv.Player" />
+
+        <activity
             android:name=".player.WebViewPlayerActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation"
             android:exported="false"

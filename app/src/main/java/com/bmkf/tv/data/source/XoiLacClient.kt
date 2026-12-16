@@ -39,8 +39,8 @@ class XoiLacClient(
 
         fun toMovieItem(): MovieItem {
             val badge = when {
-                isLive -> "🇻🇳 LIVE"
-                isHot -> "🔥 HOT"
+                isLive -> "LIVE"
+                isHot -> "HOT"
                 else -> kickoffTime.ifBlank { sportLabel(sport) }
             }
             val meta = listOf(league, kickoffTime, sportLabel(sport))
@@ -51,7 +51,7 @@ class XoiLacClient(
             return MovieItem(
                 source = SourceId.SPORT_TV,
                 id = "$XL_ID_PREFIX$path",
-                title = if (isLive) "🔴 $title" else title,
+                title = title,
                 originTitle = meta,
                 posterUrl = logoUrl,
                 backdropUrl = logoUrl,
@@ -131,7 +131,7 @@ class XoiLacClient(
                     val directUrl = extractUrlStream(embedHtml)
                     if (!directUrl.isNullOrBlank()) {
                         result += StreamSource(
-                            name = "🇻🇳 $label (Xôi Lạc)",
+                            name = "Xôi Lạc • $label",
                             url = directUrl,
                             isHls = directUrl.contains(".m3u8", ignoreCase = true),
                             isWebViewFallback = false,
@@ -144,7 +144,7 @@ class XoiLacClient(
                     } else if (!embedHtml.contains("error code: 5", ignoreCase = true)) {
                         // Only keep WebView backup when the embed page itself actually returned HTTP 200 HTML
                         result += StreamSource(
-                            name = "🇻🇳 $label (Web)",
+                            name = "Xôi Lạc • $label (Web)",
                             url = embedUrl,
                             isHls = false,
                             isWebViewFallback = true,

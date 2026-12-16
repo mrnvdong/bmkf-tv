@@ -1,0 +1,1200 @@
+package com.bmkf.tv.player
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Bundle
+import android.util.Log
+import android.view.KeyEvent
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.livetv.ClearKeyDashManifestParser
+import com.bmkf.tv.data.livetv.ClearKeyDrmHelper
+import com.bmkf.tv.data.livetv.LiveStreamResolver
+import com.bmkf.tv.data.livetv.MirrorRaceResult
+import com.bmkf.tv.data.livetv.ResolvedLiveStream
+import com.bmkf.tv.data.livetv.ResolvedStreamType
+import com.bmkf.tv.data.model.LiveChannel
+import com.bmkf.tv.data.model.LiveStreamMirror
+import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.ui.components.AppleTvFormatBadge
+import com.bmkf.tv.ui.components.ChannelLogoBadge
+import com.bmkf.tv.ui.theme.BmkfTvTheme
+import com.bmkf.tv.ui.theme.CinemaBackground
+import com.bmkf.tv.ui.theme.CinemaGlass
+import com.bmkf.tv.ui.theme.CinemaGlassActive
+import com.bmkf.tv.ui.theme.CinemaGlassPill
+import com.bmkf.tv.ui.theme.CinemaGlassRim
+import com.bmkf.tv.ui.theme.CinemaGlassStrong
+import com.bmkf.tv.ui.theme.CinemaGold
+import com.bmkf.tv.ui.theme.CinemaLiveRed
+import com.bmkf.tv.ui.theme.CinemaTextMuted
+import com.bmkf.tv.ui.theme.CinemaTextPrimary
+import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val BottomEpgScrim = Brush.verticalGradient(
+    listOf(
+        Color.Transparent,
+        Color(0x6E07080C),
+        Color(0xE807080C)
+    )
+)
+
+/**
+ * Fullscreen Live TV Player hosting native Media3 PlayerView (SurfaceView)
+ * beneath an Apple TV tvOS 18 Floating Glass Channel Drawer & EPG Bar.
+ *
+ * Hardened v2 Playback Pipeline:
+ * - Pre-tune `LiveStreamResolver` follows all redirects, verifies HTTP 200, sniffs `#EXTM3U`/`<MPD>`
+ *   magic bytes (eliminates `UnrecognizedInputFormatException` on extensionless URLs!), and rejects
+ *   broken SigmaDRM / Widevine-only streams in < 400ms before handing off to ExoPlayer.
+ * - Uses `HttpClient.liveTvOkHttp` (Android 9 legacy-CA TLS resilient).
+ * - Automatic multi-mirror failover across up to 6 verified mirrors per channel + `[►]` manual mirror switch!
+ */
+@OptIn(UnstableApi::class)
+class LiveTvActivity : AppCompatActivity() {
+
+    private lateinit var playerView: PlayerView
+    private var exoPlayer: ExoPlayer? = null
+    private var keyHandler: ((KeyEvent) -> Boolean)? = null
+    @Volatile
+    private var isActivityForeground: Boolean = false
+    private val stopSignal = mutableIntStateOf(0)
+    private val externalChannelId = mutableStateOf<String?>(null)
+    private val externalChannelTick = mutableIntStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        hideSystemBars()
+
+        val app = application as BmkfTvApp
+        val initialChannelId = intent.getStringExtra(EXTRA_CHANNEL_ID)
+        val openDrawerInitially = intent.getBooleanExtra(EXTRA_OPEN_DRAWER, false)
+        val safeColor = app.storage.settings.value.safeColorMode
+        val deviceSupportsDv = VideoColorGuard.deviceSupportsDolbyVision(this)
+
+        val player = buildLiveExoPlayer(blockDolbyVision = safeColor && !deviceSupportsDv)
+        exoPlayer = player
+
+        playerView = PlayerView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(AndroidColor.BLACK)
+            useController = false
+            keepScreenOn = true
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+            this.player = player
+        }
+
+        val hudComposeView = ComposeView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                BmkfTvTheme {
+                    LiveTvHudScreen(
+                        app = app,
+                        player = player,
+                        initialChannelId = initialChannelId,
+                        openDrawerInitially = openDrawerInitially,
+                        stopSignal = stopSignal.intValue,
+                        externalChannelId = externalChannelId.value,
+                        externalChannelTick = externalChannelTick.intValue,
+                        onPlayResolved = { resolved -> playResolvedStream(player, resolved) },
+                        onStopPlayback = { player.stop() },
+                        onCycleAspect = {
+                            val nextMode = if (playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            }
+                            playerView.resizeMode = nextMode
+                            if (nextMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) "Đầy màn hình 16:9" else "Tỷ lệ gốc"
+                        },
+                        onVolumeStep = { delta -> adjustSystemVolume(delta) },
+                        onExitToHome = { finish() },
+                        onRegisterKeyHandler = { handler -> keyHandler = handler }
+                    )
+                }
+            }
+        }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(AndroidColor.BLACK)
+            addView(playerView)
+            addView(hudComposeView)
+        }
+        setContentView(root)
+    }
+
+    private fun buildLiveExoPlayer(blockDolbyVision: Boolean): ExoPlayer {
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 1_800,
+                /* maxBufferMs = */ 14_000,
+                /* bufferForPlaybackMs = */ 700,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_400
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(
+                VideoColorGuard.createCodecSelector(
+                    preferSoftwareVideo = false,
+                    deviceSupportsDv = !blockDolbyVision
+                )
+            )
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        return ExoPlayer.Builder(this, renderersFactory)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .build().apply {
+                playWhenReady = true
+            }
+    }
+
+    private fun playResolvedStream(player: ExoPlayer, resolved: ResolvedLiveStream) {
+        if (!isActivityForeground) return
+        val headers = HashMap<String, String>(4)
+        headers["User-Agent"] = resolved.userAgent
+        if (resolved.referrer.isNotBlank()) {
+            headers["Referer"] = resolved.referrer
+        }
+
+        val dataSourceFactory = OkHttpDataSource.Factory(HttpClient.liveTvOkHttp)
+            .setUserAgent(resolved.userAgent)
+            .setDefaultRequestProperties(headers)
+
+        val mediaItemBuilder = MediaItem.Builder()
+            .setUri(Uri.parse(resolved.finalUrl))
+
+        when (resolved.streamType) {
+            ResolvedStreamType.HLS -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            ResolvedStreamType.DASH -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+            ResolvedStreamType.PROGRESSIVE -> Unit
+        }
+        val mediaItem = mediaItemBuilder.build()
+
+        val drmManager = ClearKeyDrmHelper.buildDrmSessionManager(resolved.mirror.clearKey)
+
+        val mediaSource = when (resolved.streamType) {
+            ResolvedStreamType.DASH -> {
+                val factory = DashMediaSource.Factory(dataSourceFactory)
+                val ckSpec = resolved.mirror.clearKey
+                if (ckSpec != null && ckSpec.isValid) {
+                    factory.setManifestParser(ClearKeyDashManifestParser(ckSpec))
+                }
+                if (drmManager != null) {
+                    factory.setDrmSessionManagerProvider { drmManager }
+                }
+                factory.createMediaSource(mediaItem)
+            }
+            ResolvedStreamType.HLS -> {
+                val factory = HlsMediaSource.Factory(dataSourceFactory)
+                    .setAllowChunklessPreparation(true)
+                if (drmManager != null) {
+                    factory.setDrmSessionManagerProvider { drmManager }
+                }
+                factory.createMediaSource(mediaItem)
+            }
+            ResolvedStreamType.PROGRESSIVE -> {
+                val factory = DefaultMediaSourceFactory(dataSourceFactory)
+                if (drmManager != null) {
+                    factory.setDrmSessionManagerProvider { drmManager }
+                }
+                factory.createMediaSource(mediaItem)
+            }
+        }
+
+        Log.i(TAG, "Playing ${resolved.streamType} [${resolved.mirror.sourceLabel}] -> ${resolved.finalUrl}")
+        player.stop()
+        player.setMediaSource(mediaSource)
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    private fun adjustSystemVolume(delta: Int) {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        when {
+            delta > 0 -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            delta < 0 -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            else -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handled = keyHandler?.invoke(event) ?: false
+        return if (handled) true else super.dispatchKeyEvent(event)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val chId = intent.getStringExtra(EXTRA_CHANNEL_ID)
+        if (!chId.isNullOrBlank()) {
+            externalChannelId.value = chId
+            externalChannelTick.intValue++
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        isActivityForeground = true
+        exoPlayer?.let { p ->
+            if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
+                p.playWhenReady = true
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+    }
+
+    override fun onStop() {
+        isActivityForeground = false
+        stopSignal.intValue++
+        exoPlayer?.playWhenReady = false
+        exoPlayer?.pause()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        playerView.player = null
+        exoPlayer?.release()
+        exoPlayer = null
+    }
+
+    private fun hideSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    companion object {
+        private const val TAG = "BmkLiveTv"
+        private const val EXTRA_CHANNEL_ID = "extra_channel_id"
+        private const val EXTRA_OPEN_DRAWER = "extra_open_drawer"
+
+        fun createIntent(
+            context: Context,
+            channelId: String? = null,
+            openDrawer: Boolean = false
+        ): Intent = Intent(context, LiveTvActivity::class.java).apply {
+            if (!channelId.isNullOrBlank()) putExtra(EXTRA_CHANNEL_ID, channelId)
+            putExtra(EXTRA_OPEN_DRAWER, openDrawer)
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun LiveTvHudScreen(
+    app: BmkfTvApp,
+    player: ExoPlayer,
+    initialChannelId: String?,
+    openDrawerInitially: Boolean,
+    stopSignal: Int,
+    externalChannelId: String?,
+    externalChannelTick: Int,
+    onPlayResolved: (ResolvedLiveStream) -> Unit,
+    onStopPlayback: () -> Unit,
+    onCycleAspect: () -> String,
+    onVolumeStep: (Int) -> Unit,
+    onExitToHome: () -> Unit,
+    onRegisterKeyHandler: ((KeyEvent) -> Boolean) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val allChannels by app.liveTvRepository.allChannels.collectAsState()
+    val epgMap by app.liveTvRepository.epgByChannel.collectAsState()
+    val settings by app.storage.settings.collectAsState()
+    val favoriteIds by app.storage.favoriteChannelIds.collectAsState()
+
+    val visibleChannels = remember(allChannels, settings.showAllVmttvChannels) {
+        app.liveTvRepository.visibleChannels(settings.showAllVmttvChannels)
+    }
+    val groups = remember(visibleChannels, favoriteIds) {
+        app.liveTvRepository.groupedChannels(settings.showAllVmttvChannels, favoriteIds)
+    }
+
+    var currentChannel by remember { mutableStateOf<LiveChannel?>(null) }
+    var activeMirrors by remember { mutableStateOf<List<LiveStreamMirror>>(emptyList()) }
+    var activeMirrorIdx by remember { mutableIntStateOf(0) }
+    var activeResolvedType by remember { mutableStateOf<ResolvedStreamType?>(null) }
+    var tuningJob by remember { mutableStateOf<Job?>(null) }
+
+    var selectedGroupIndex by remember { mutableIntStateOf(0) }
+    var drawerVisible by remember { mutableStateOf(openDrawerInitially) }
+    var epgVisible by remember { mutableStateOf(true) }
+    var isBuffering by remember { mutableStateOf(true) }
+    var bufferingStatus by remember { mutableStateOf("Đang tải kênh...") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var toastMessage by remember { mutableStateOf<String?>(null) }
+    var digitBuffer by remember { mutableStateOf("") }
+    var hudInteractionTick by remember { mutableIntStateOf(0) }
+    var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val drawerFocusRequester = remember { FocusRequester() }
+    val channelListState = rememberLazyListState()
+
+    fun tuneFromMirrorIndex(channel: LiveChannel, mirrors: List<LiveStreamMirror>, startIndex: Int) {
+        tuningJob?.cancel()
+        tuningJob = scope.launch {
+            isBuffering = true
+            errorText = null
+            activeMirrorIdx = startIndex
+            bufferingStatus = if (mirrors.size > 1) {
+                "Đang kết nối ${channel.name} (nguồn ${startIndex + 1}/${mirrors.size})..."
+            } else {
+                "Đang kết nối ${channel.name}..."
+            }
+            val result = LiveStreamResolver.resolveMirrors(
+                mirrors = mirrors,
+                startIndex = startIndex,
+                onMirrorFailed = { idx, mirror, reason ->
+                    app.liveTvRepository.markMirrorFailed(channel.id, mirror.url)
+                    if (idx == startIndex && mirrors.size > startIndex + 1) {
+                        bufferingStatus = "Nguồn ${idx + 1} lỗi ($reason) · Đang dò song song ${mirrors.size - idx - 1} gương..."
+                    }
+                }
+            )
+            when (result) {
+                is MirrorRaceResult.Found -> {
+                    activeMirrorIdx = result.mirrorIndex
+                    activeResolvedType = result.stream.streamType
+                    if (result.mirrorIndex != startIndex) {
+                        toastMessage = "Đã tự chuyển sang nguồn ${result.mirrorIndex + 1}/${mirrors.size} (${result.stream.mirror.sourceLabel})"
+                    }
+                    onPlayResolved(result.stream)
+                }
+                is MirrorRaceResult.AllFailed -> {
+                    onStopPlayback()
+                    isBuffering = false
+                    errorText = "Kênh ${channel.name} tạm gián đoạn (${result.lastReason}). Bấm ▲/▼ đổi kênh hoặc OK thử lại."
+                    epgVisible = true
+                }
+            }
+        }
+    }
+
+    fun selectAndPlay(channel: LiveChannel) {
+        currentChannel = channel
+        val ordered = app.liveTvRepository.orderedMirrorsFor(channel)
+        activeMirrors = ordered
+        activeMirrorIdx = 0
+        activeResolvedType = null
+        app.storage.saveLastChannelId(channel.id)
+        epgVisible = true
+        hudInteractionTick++
+        tuneFromMirrorIndex(channel, ordered, startIndex = 0)
+    }
+
+    fun switchToNextMirrorManually() {
+        val ch = currentChannel ?: return
+        val mirrors = activeMirrors
+        if (mirrors.size <= 1) {
+            toastMessage = "Kênh này chỉ có 1 nguồn · Đang tải lại..."
+            tuneFromMirrorIndex(ch, mirrors, 0)
+            return
+        }
+        val nextIdx = (activeMirrorIdx + 1) % mirrors.size
+        toastMessage = "Chuyển nguồn ${nextIdx + 1}/${mirrors.size} (${mirrors[nextIdx].sourceLabel})"
+        tuneFromMirrorIndex(ch, mirrors, nextIdx)
+    }
+
+    fun zapRelative(delta: Int) {
+        if (visibleChannels.isEmpty()) return
+        val curIdx = visibleChannels.indexOfFirst { it.id == currentChannel?.id }.takeIf { it >= 0 } ?: 0
+        val nextIdx = (curIdx + delta + visibleChannels.size) % visibleChannels.size
+        selectAndPlay(visibleChannels[nextIdx])
+    }
+
+    LaunchedEffect(stopSignal) {
+        if (stopSignal > 0) {
+            tuningJob?.cancel()
+            tuningJob = null
+        }
+    }
+
+    LaunchedEffect(externalChannelTick) {
+        if (externalChannelTick > 0 && !externalChannelId.isNullOrBlank()) {
+            app.liveTvRepository.findById(externalChannelId)?.let { ch ->
+                drawerVisible = false
+                selectAndPlay(ch)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        app.liveTvRepository.loadInitialIfNeeded()
+    }
+
+    LaunchedEffect(allChannels.isNotEmpty()) {
+        if (allChannels.isNotEmpty() && currentChannel == null) {
+            val target = app.liveTvRepository.findById(initialChannelId)
+                ?: app.liveTvRepository.defaultStartChannel()
+            if (target != null) {
+                val gIdx = groups.indexOfFirst { g -> g.channels.any { it.id == target.id } }
+                if (gIdx >= 0) selectedGroupIndex = gIdx
+                selectAndPlay(target)
+            }
+        }
+    }
+
+    // Listen to ExoPlayer runtime playback errors & auto-failover to next mirror cleanly!
+    LaunchedEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    isBuffering = false
+                    errorText = null
+                    val ch = currentChannel
+                    val activeMirror = activeMirrors.getOrNull(activeMirrorIdx)
+                    if (ch != null && activeMirror != null) {
+                        app.liveTvRepository.markMirrorHealthy(ch.id, activeMirror.url)
+                    }
+                } else if (playbackState == Player.STATE_BUFFERING) {
+                    isBuffering = true
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val ch = currentChannel ?: return
+                val failedMirror = activeMirrors.getOrNull(activeMirrorIdx)
+                if (failedMirror != null) {
+                    app.liveTvRepository.markMirrorFailed(ch.id, failedMirror.url)
+                }
+                val nextIdx = activeMirrorIdx + 1
+                if (nextIdx < activeMirrors.size) {
+                    toastMessage = "Nguồn ${activeMirrorIdx + 1} gián đoạn · Tự chuyển nguồn ${nextIdx + 1}/${activeMirrors.size}"
+                    tuneFromMirrorIndex(ch, activeMirrors, nextIdx)
+                } else {
+                    isBuffering = false
+                    errorText = "Không phát được ${ch.name} (${error.errorCodeName}). Bấm ▲/▼ đổi kênh hoặc OK thử lại."
+                    epgVisible = true
+                }
+            }
+        }
+        player.addListener(listener)
+        try {
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            player.removeListener(listener)
+        }
+    }
+
+    // 8-second continuous buffering stall watchdog: auto-hop to next mirror if a Live TV CDN freezes mid-stream
+    LaunchedEffect(isBuffering, activeMirrorIdx, currentChannel?.id, errorText) {
+        val ch = currentChannel
+        if (isBuffering && ch != null && errorText == null && activeMirrors.size > 1) {
+            delay(8_000L)
+            if (isBuffering && tuningJob?.isActive != true && errorText == null) {
+                val stalledMirror = activeMirrors.getOrNull(activeMirrorIdx)
+                if (stalledMirror != null) {
+                    app.liveTvRepository.markMirrorFailed(ch.id, stalledMirror.url)
+                }
+                val nextIdx = (activeMirrorIdx + 1) % activeMirrors.size
+                toastMessage = "Nguồn ${activeMirrorIdx + 1} nghẽn sóng · Tự chuyển nguồn ${nextIdx + 1}/${activeMirrors.size} (${activeMirrors[nextIdx].sourceLabel})"
+                tuneFromMirrorIndex(ch, activeMirrors, nextIdx)
+            }
+        }
+    }
+
+    LaunchedEffect(hudInteractionTick, drawerVisible, errorText) {
+        if (epgVisible && !drawerVisible && errorText == null) {
+            delay(4_500L)
+            epgVisible = false
+        }
+    }
+
+    LaunchedEffect(toastMessage) {
+        if (toastMessage != null) {
+            delay(2_800L)
+            toastMessage = null
+        }
+    }
+
+    LaunchedEffect(digitBuffer) {
+        if (digitBuffer.isNotEmpty()) {
+            delay(1_100L)
+            val num = digitBuffer.toIntOrNull()
+            digitBuffer = ""
+            if (num != null && num > 0) {
+                val match = visibleChannels.firstOrNull { it.number == num }
+                if (match != null) {
+                    selectAndPlay(match)
+                } else {
+                    toastMessage = "Không có kênh số $num"
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowTick = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(drawerVisible, selectedGroupIndex) {
+        if (drawerVisible) {
+            delay(60L)
+            val curChannels = groups.getOrNull(selectedGroupIndex)?.channels.orEmpty()
+            val activeIdx = curChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
+            runCatching { channelListState.scrollToItem((activeIdx - 2).coerceAtLeast(0)) }
+            runCatching { drawerFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(drawerVisible, currentChannel, visibleChannels, activeMirrors, activeMirrorIdx) {
+        onRegisterKeyHandler { event ->
+            if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
+            val code = event.keyCode
+
+            if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && !drawerVisible) {
+                val digit = code - KeyEvent.KEYCODE_0
+                if (digitBuffer.length < 3) digitBuffer += digit.toString()
+                return@onRegisterKeyHandler true
+            }
+
+            when (code) {
+                KeyEvent.KEYCODE_BACK -> {
+                    if (drawerVisible) {
+                        drawerVisible = false
+                        true
+                    } else {
+                        onExitToHome()
+                        true
+                    }
+                }
+                KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    zapRelative(+1); true
+                }
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    zapRelative(-1); true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (!drawerVisible) { zapRelative(-1); true } else false
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (!drawerVisible) { zapRelative(+1); true } else false
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (!drawerVisible) {
+                        drawerVisible = true
+                        epgVisible = true
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (!drawerVisible) {
+                        // Quick manual mirror switch when watching TV!
+                        switchToNextMirrorManually()
+                        epgVisible = true
+                        hudInteractionTick++
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (!drawerVisible) {
+                        if (errorText != null && currentChannel != null) {
+                            selectAndPlay(currentChannel!!)
+                        } else {
+                            drawerVisible = true
+                            epgVisible = true
+                        }
+                        true
+                    } else false
+                }
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BOOKMARK -> {
+                    currentChannel?.let { ch ->
+                        val added = app.storage.toggleFavoriteChannel(ch.id)
+                        toastMessage = if (added) "Đã thêm ${ch.name} vào Yêu thích ★" else "Đã bỏ ${ch.name} khỏi Yêu thích"
+                    }
+                    true
+                }
+                KeyEvent.KEYCODE_INFO -> {
+                    val modeLabel = onCycleAspect()
+                    toastMessage = "Khung hình: $modeLabel"
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    val activeGroup = groups.getOrNull(selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0)))
+    val activeNowNext = remember(currentChannel, epgMap, nowTick) {
+        currentChannel?.let { app.liveTvRepository.nowNextFor(it, nowTick) }
+    }
+    val clockText = remember(nowTick) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowTick))
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (isBuffering) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(22.dp))
+                    .padding(horizontal = 24.dp, vertical = 16.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = bufferingStatus,
+                        color = CinemaTextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        if (errorText != null && !drawerVisible) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaLiveRed.copy(alpha = 0.48f), RoundedCornerShape(22.dp))
+                    .padding(horizontal = 26.dp, vertical = 18.dp)
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = CinemaLiveRed,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = errorText.orEmpty(),
+                        color = CinemaTextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 24.dp, end = 36.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (digitBuffer.isNotEmpty()) {
+                val preview = visibleChannels.firstOrNull { it.number == digitBuffer.toIntOrNull() }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(CinemaGlassStrong)
+                        .border(0.75.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = digitBuffer.padStart(2, '0'),
+                        color = Color.White,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (preview != null) {
+                        Text(
+                            text = preview.name,
+                            color = CinemaTextSecondary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            if (toastMessage != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(CinemaGlassStrong)
+                        .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(50))
+                        .padding(horizontal = 18.dp, vertical = 9.dp)
+                ) {
+                    Text(
+                        text = toastMessage.orEmpty(),
+                        color = CinemaTextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        // Authentic tvOS 18 Floating Live Broadcast Transport Card
+        AnimatedVisibility(
+            visible = epgVisible && currentChannel != null,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+        ) {
+            val ch = currentChannel ?: return@AnimatedVisibility
+            val isFav = ch.id in favoriteIds
+            val startPadding = if (drawerVisible) 360.dp else 44.dp
+            val mirrorCount = activeMirrors.size.coerceAtLeast(1)
+            val mirrorLabel = activeMirrors.getOrNull(activeMirrorIdx)?.sourceLabel ?: "chính thức"
+            val protoTag = when (activeResolvedType) {
+                ResolvedStreamType.HLS -> "HLS"
+                ResolvedStreamType.DASH -> if (activeMirrors.getOrNull(activeMirrorIdx)?.clearKey != null) "DRM" else "DASH"
+                ResolvedStreamType.PROGRESSIVE -> "HD"
+                null -> ch.qualityBadge.ifBlank { "HD" }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BottomEpgScrim)
+                    .padding(start = startPadding, end = 44.dp, top = 28.dp, bottom = 26.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(CinemaGlassStrong)
+                        .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(24.dp))
+                        .padding(horizontal = 22.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    ChannelLogoBadge(
+                        channel = ch,
+                        transparentContainer = true,
+                        modifier = Modifier.size(width = 64.dp, height = 44.dp)
+                    )
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AppleTvFormatBadge(text = "LIVE", isLive = true)
+                            Text(
+                                text = "${ch.number.toString().padStart(2, '0')} · ${ch.name}",
+                                color = Color.White,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.2).sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            AppleTvFormatBadge(text = protoTag)
+                            Text(
+                                text = if (drawerVisible) {
+                                    "Nguồn ${activeMirrorIdx + 1}/$mirrorCount"
+                                } else {
+                                    "Nguồn ${activeMirrorIdx + 1}/$mirrorCount · $mirrorLabel"
+                                },
+                                color = CinemaTextMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            if (isFav) {
+                                Icon(Icons.Rounded.Star, "Yêu thích", tint = CinemaGold, modifier = Modifier.size(15.dp))
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+
+                        val nowProg = activeNowNext?.now
+                        val nextProg = activeNowNext?.next
+                        if (nowProg != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = nowProg.title,
+                                    color = CinemaTextPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Text(
+                                    text = nowProg.formatTimeRange(),
+                                    color = CinemaTextMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Spacer(Modifier.height(7.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.76f)
+                                    .height(3.5.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.20f))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(nowProg.progressFraction(nowTick).coerceIn(0.05f, 1f))
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.White)
+                                )
+                            }
+                            if (nextProg != null) {
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    text = "Tiếp theo ${nextProg.formatStartTime()}  ·  ${nextProg.title}",
+                                    color = CinemaTextSecondary.copy(alpha = 0.85f),
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "${ch.curatedGroup}  ·  Phát sóng trực tiếp 24/7",
+                                color = CinemaTextSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+
+                    if (!drawerVisible) {
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = clockText,
+                                color = Color.White.copy(alpha = 0.90f),
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(Modifier.height(5.dp))
+                            Text(
+                                text = "◀ Danh sách kênh  ·  ▶ Đổi nguồn  ·  ▲▼ Chuyển",
+                                color = CinemaTextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Authentic tvOS Floating Frosted-Glass Channel Guide
+        AnimatedVisibility(
+            visible = drawerVisible,
+            enter = fadeIn() + slideInHorizontally { -it },
+            exit = fadeOut() + slideOutHorizontally { -it },
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 24.dp, top = 22.dp, bottom = 22.dp)
+                .width(322.dp)
+                .fillMaxHeight()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(26.dp))
+                    .padding(vertical = 18.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Kênh Truyền hình",
+                        color = CinemaTextPrimary,
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.2).sp
+                    )
+                    Text(
+                        text = "${visibleChannels.size} kênh",
+                        color = CinemaTextMuted,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                        .clip(RoundedCornerShape(50)),
+                    contentPadding = PaddingValues(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    itemsIndexed(groups) { idx, group ->
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val selected = idx == selectedGroupIndex
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    when {
+                                        focused -> Color.White
+                                        selected -> CinemaGlassActive
+                                        else -> CinemaGlassPill
+                                    }
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    selectedGroupIndex = idx
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "${group.title} (${group.channels.size})",
+                                color = if (focused) CinemaBackground else CinemaTextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                val listChannels = activeGroup?.channels.orEmpty()
+                LazyColumn(
+                    state = channelListState,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    itemsIndexed(listChannels, key = { _, item -> item.id }) { idx, ch ->
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val isPlaying = ch.id == currentChannel?.id
+                        val isFav = ch.id in favoriteIds
+                        val nowProg = remember(ch.tvgId, epgMap, nowTick) {
+                            app.liveTvRepository.nowNextFor(ch, nowTick).now
+                        }
+                        val isInitialTarget = isPlaying || (currentChannel == null && idx == 0)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (isInitialTarget) Modifier.focusRequester(drawerFocusRequester) else Modifier)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    when {
+                                        focused -> Color.White
+                                        isPlaying -> CinemaGlassActive
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    selectAndPlay(ch)
+                                    drawerVisible = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = ch.number.toString().padStart(2, '0'),
+                                color = if (focused) CinemaBackground.copy(alpha = 0.65f) else CinemaTextMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(24.dp)
+                            )
+
+                            ChannelLogoBadge(
+                                channel = ch,
+                                transparentContainer = true,
+                                modifier = Modifier.size(width = 44.dp, height = 30.dp)
+                            )
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = ch.name,
+                                    color = if (focused) CinemaBackground else CinemaTextPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = nowProg?.title ?: ch.curatedGroup,
+                                    color = if (focused) CinemaBackground.copy(alpha = 0.68f) else CinemaTextMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (isFav) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Star,
+                                    contentDescription = null,
+                                    tint = if (focused) Color(0xFFB45309) else CinemaGold,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            } else if (isPlaying) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Đang phát",
+                                    tint = if (focused) CinemaBackground else Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "OK Chọn kênh  ·  MENU Yêu thích  ·  BACK Đóng",
+                        color = CinemaTextMuted,
+                        fontSize = 10.5.sp
+                    )
+                    Icon(
+                        imageVector = if (currentChannel?.id in favoriteIds) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = null,
+                        tint = CinemaTextMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
+        }
+    }
+}

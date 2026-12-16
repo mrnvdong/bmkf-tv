@@ -40,13 +40,12 @@ class XoiCheClient(
     ) {
         fun toMovieItem(): MovieItem {
             val badge = when {
-                isLive -> "🍵 LIVE"
-                isHot -> "🔥 HOT"
+                isLive -> "LIVE"
+                isHot -> "HOT"
                 else -> kickoffTime.ifBlank { sportName.ifBlank { "Bóng đá" } }
             }
             val displayTitle = when {
-                isLive && scoreText.isNotBlank() -> "🔴 $title ($scoreText)"
-                isLive -> "🔴 $title"
+                isLive && scoreText.isNotBlank() -> "$title ($scoreText)"
                 else -> title
             }
             val blvText = blvNames.take(2).joinToString(", ")
@@ -243,24 +242,24 @@ class XoiCheClient(
                 val primaryUrl = cs["stream_url"]?.jsonPrimitive?.contentOrNull
                     ?: comm?.get("stream_url")?.jsonPrimitive?.contentOrNull
                     ?: ""
-                addIfHttpStream(primaryUrl, "🍵 $blvName (HLS)", baseHeaders, hlsList, flvList)
+                addIfHttpStream(primaryUrl, "Xôi Chè • $blvName (HLS)", baseHeaders, hlsList, flvList)
 
                 val backupUrl = cs["backup_stream_url"]?.jsonPrimitive?.contentOrNull
                     ?: comm?.get("backup_stream_url")?.jsonPrimitive?.contentOrNull
                     ?: ""
-                addIfHttpStream(backupUrl, "🍵 $blvName (Dự phòng)", baseHeaders, hlsList, flvList)
+                addIfHttpStream(backupUrl, "Xôi Chè • $blvName (Dự phòng)", baseHeaders, hlsList, flvList)
 
                 val flvUrl = cs["flv_stream_url"]?.jsonPrimitive?.contentOrNull
                     ?: comm?.get("flv_stream_url")?.jsonPrimitive?.contentOrNull
                     ?: ""
-                addIfHttpStream(flvUrl, "🍵 $blvName (FLV)", baseHeaders, hlsList, flvList)
+                addIfHttpStream(flvUrl, "Xôi Chè • $blvName (FLV)", baseHeaders, hlsList, flvList)
             }
 
             // Also include top-level primary/backup URLs if present
             val topPrimary = obj["primary_stream_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            addIfHttpStream(topPrimary, "🍵 Xôi Chè (Chính)", baseHeaders, hlsList, flvList)
+            addIfHttpStream(topPrimary, "Xôi Chè (Chính)", baseHeaders, hlsList, flvList)
             val topBackup = obj["backup_stream_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            addIfHttpStream(topBackup, "🍵 Xôi Chè (Dự phòng)", baseHeaders, hlsList, flvList)
+            addIfHttpStream(topBackup, "Xôi Chè (Dự phòng)", baseHeaders, hlsList, flvList)
 
             ParsedMatch(
                 slug = slug,
@@ -296,7 +295,7 @@ class XoiCheClient(
         MEDIA_URL_REGEX.findAll(unescaped).forEachIndexed { idx, m ->
             val u = m.value
             if (!u.contains("tvc-", ignoreCase = true) && !u.contains("ads", ignoreCase = true)) {
-                addIfHttpStream(u, "🍵 Xôi Chè #${idx + 1}", baseHeaders, hlsList, flvList)
+                addIfHttpStream(u, "Xôi Chè #${idx + 1}", baseHeaders, hlsList, flvList)
             }
         }
         return (hlsList + flvList).distinctBy { it.url }
