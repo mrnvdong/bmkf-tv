@@ -27,7 +27,7 @@ object VmtTvParser {
     private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
     private val NON_ALNUM_REGEX = Regex("[^a-z0-9+]+")
     private val PAREN_TAG_REGEX = Regex("""\s*[\(\[][^\)\]]*[\)\]]""")
-    private val QUALITY_WORD_REGEX = Regex("""\b(?:hd|fhd|uhd|sd|4k|1080p|720p|576p|480p|backup|du\s*phong|link\s*\d+|sv\s*\d+)\b""", RegexOption.IGNORE_CASE)
+    private val QUALITY_WORD_REGEX = Regex("""\b(?:hd|fhd|uhd|sd|4k|1080p|720p|576p|480p|60fps|50fps|30fps|25fps|backup|du\s*phong|link\s*\d+|sv\s*\d+)\b""", RegexOption.IGNORE_CASE)
     private val DISGUISED_MULTICAST_OR_DEAD_PROXY_REGEX = Regex(
         """/(?:udp|rtp)/|/(?:22[4-9]|23\d)(?:\.\d{1,3}){3}:\d+|pkt_size=1316|khaitv\.giize\.com|toiyeuvietnam\.dpdns\.org""",
         RegexOption.IGNORE_CASE

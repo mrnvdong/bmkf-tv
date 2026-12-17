@@ -48,8 +48,8 @@ class LiveTvRepository(
     private val storage: LocalStorage
 ) {
     private val appContext = context.applicationContext
-    private val mergedCacheFile = File(appContext.cacheDir, "merged_live_channels_v6.json")
-    private val legacyMergedCacheFile = File(appContext.cacheDir, "merged_live_channels_v5.json")
+    private val mergedCacheFile = File(appContext.cacheDir, "merged_live_channels_v7.json")
+    private val legacyMergedCacheFile = File(appContext.cacheDir, "merged_live_channels_v6.json")
     private val epgCacheFile = File(appContext.cacheDir, "vmttv_epg_window.json")
 
     // Instant cold-boot availability with official verified Tier-1 seed channels!
@@ -356,6 +356,15 @@ class LiveTvRepository(
         return result
     }
 
+    /**
+     * Compact 9-group TV Rail layout tuned for 10-foot D-pad navigation without vertical rail scrolling:
+     * Yêu thích · VTV · VTVcab · HTV · SCTV · Thể thao · Quốc tế · Địa phương · Radio & Khác.
+     */
+    fun railGroups(
+        showAll: Boolean = storage.settings.value.showAllVmttvChannels,
+        favoriteIds: List<String> = storage.favoriteChannelIds.value
+    ): List<LiveChannelGroup> = buildRailGroups(visibleChannels(showAll), favoriteIds)
+
     fun nowNextFor(channel: LiveChannel, nowMs: Long = System.currentTimeMillis()): ChannelNowNext {
         val key = channel.tvgId.trim().lowercase()
         if (key.isEmpty()) return ChannelNowNext()
@@ -393,5 +402,94 @@ class LiveTvRepository(
         private const val PLAYLIST_TTL_MS = 30L * 60L * 1000L
         private const val EPG_TTL_MS = 2L * 60L * 60L * 1000L
         private const val EPG_PERIODIC_REFRESH_MS = 4L * 60L * 60L * 1000L
+
+        const val RAIL_FAVORITES = "★ Yêu thích"
+        const val RAIL_VTV = "VTV"
+        const val RAIL_VTVCAB = "VTVcab"
+        const val RAIL_HTV = "HTV"
+        const val RAIL_SCTV = "SCTV"
+        const val RAIL_SPORT = "Kênh Thể thao"
+        const val RAIL_INTERNATIONAL = "Quốc tế"
+        const val RAIL_LOCAL = "Địa phương"
+        const val RAIL_RADIO_OTHER = "Radio & Khác"
+
+        fun buildRailGroups(
+            visible: List<LiveChannel>,
+            favoriteIds: List<String>
+        ): List<LiveChannelGroup> {
+            if (visible.isEmpty()) return emptyList()
+            val result = ArrayList<LiveChannelGroup>(9)
+
+            val favList = favoriteIds
+                .distinct()
+                .mapNotNull { id -> visible.firstOrNull { it.id == id } }
+            if (favList.isNotEmpty()) {
+                result += LiveChannelGroup(
+                    id = "rail_favorites",
+                    title = RAIL_FAVORITES,
+                    channels = favList
+                )
+            }
+
+            val byGroup = visible.groupBy { it.curatedGroup }
+            val consumedCurated = HashSet<String>()
+
+            fun addMerged(id: String, title: String, vararg curatedNames: String) {
+                val seenIds = HashSet<String>()
+                val merged = ArrayList<LiveChannel>()
+                curatedNames.forEach { name ->
+                    consumedCurated += name
+                    byGroup[name].orEmpty().forEach { ch ->
+                        if (seenIds.add(ch.id)) merged += ch
+                    }
+                }
+                if (merged.isNotEmpty()) {
+                    result += LiveChannelGroup(id = id, title = title, channels = merged)
+                }
+            }
+
+            addMerged("rail_vtv", RAIL_VTV, VmtTvParser.GROUP_VTV)
+            addMerged("rail_vtvcab", RAIL_VTVCAB, VmtTvParser.GROUP_VTVCAB)
+            addMerged("rail_htv", RAIL_HTV, VmtTvParser.GROUP_HTV)
+            addMerged("rail_sctv", RAIL_SCTV, VmtTvParser.GROUP_SCTV)
+            addMerged(
+                "rail_sport",
+                RAIL_SPORT,
+                VmtTvParser.GROUP_TV360_SPORT,
+                VmtTvParser.GROUP_GLOBAL_SPORTS
+            )
+            addMerged(
+                "rail_intl",
+                RAIL_INTERNATIONAL,
+                VmtTvParser.GROUP_INTERNATIONAL,
+                VmtTvParser.GROUP_ASIAN,
+                VmtTvParser.GROUP_ENTERTAINMENT
+            )
+            addMerged("rail_local", RAIL_LOCAL, VmtTvParser.GROUP_LOCAL)
+
+            val radioOtherSeen = HashSet<String>()
+            val radioOther = ArrayList<LiveChannel>()
+            listOf(VmtTvParser.GROUP_RADIO, VmtTvParser.GROUP_EXTRA).forEach { name ->
+                consumedCurated += name
+                byGroup[name].orEmpty().forEach { ch ->
+                    if (radioOtherSeen.add(ch.id)) radioOther += ch
+                }
+            }
+            byGroup.forEach { (groupName, list) ->
+                if (groupName !in consumedCurated) {
+                    list.forEach { ch ->
+                        if (radioOtherSeen.add(ch.id)) radioOther += ch
+                    }
+                }
+            }
+            if (radioOther.isNotEmpty()) {
+                result += LiveChannelGroup(
+                    id = "rail_radio_other",
+                    title = RAIL_RADIO_OTHER,
+                    channels = radioOther
+                )
+            }
+            return result
+        }
     }
 }

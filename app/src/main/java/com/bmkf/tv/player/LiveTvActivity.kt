@@ -31,6 +31,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -71,9 +72,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -123,7 +126,9 @@ import com.bmkf.tv.data.voice.VietnameseIntentParser
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.ChannelLogoBadge
 import com.bmkf.tv.ui.theme.BmkfTvTheme
+import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
+import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlass
 import com.bmkf.tv.ui.theme.CinemaGlassActive
 import com.bmkf.tv.ui.theme.CinemaGlassPill
@@ -595,6 +600,7 @@ class LiveTvActivity : AppCompatActivity() {
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun LiveTvHudScreen(
     app: BmkfTvApp,
@@ -626,7 +632,7 @@ private fun LiveTvHudScreen(
         app.liveTvRepository.visibleChannels(settings.showAllVmttvChannels)
     }
     val groups = remember(visibleChannels, favoriteIds) {
-        app.liveTvRepository.groupedChannels(settings.showAllVmttvChannels, favoriteIds)
+        app.liveTvRepository.railGroups(settings.showAllVmttvChannels, favoriteIds)
     }
 
     var currentChannel by remember { mutableStateOf<LiveChannel?>(null) }
@@ -667,6 +673,7 @@ private fun LiveTvHudScreen(
     var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val drawerFocusRequester = remember { FocusRequester() }
+    val drawerGroupFocusRequester = remember { FocusRequester() }
     val channelListState = rememberLazyListState()
 
     fun refreshLiveUpscale(
@@ -1023,13 +1030,43 @@ private fun LiveTvHudScreen(
         }
     }
 
-    LaunchedEffect(drawerVisible, selectedGroupIndex) {
+    val safeGroupIndex = selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
+
+    LaunchedEffect(groups.size) {
+        if (groups.isNotEmpty() && selectedGroupIndex != safeGroupIndex) {
+            selectedGroupIndex = safeGroupIndex
+        }
+    }
+
+    LaunchedEffect(drawerVisible) {
         if (drawerVisible) {
-            delay(60L)
-            val curChannels = groups.getOrNull(selectedGroupIndex)?.channels.orEmpty()
+            val playingId = currentChannel?.id
+            if (playingId != null) {
+                val primaryMatch = groups.indexOfFirst { g ->
+                    g.id != "rail_favorites" && g.channels.any { it.id == playingId }
+                }
+                val matchIdx = if (primaryMatch >= 0) {
+                    primaryMatch
+                } else {
+                    groups.indexOfFirst { g -> g.channels.any { it.id == playingId } }
+                }
+                if (matchIdx >= 0) selectedGroupIndex = matchIdx
+            }
+            delay(75L)
+            val resolvedIdx = selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
+            val curChannels = groups.getOrNull(resolvedIdx)?.channels.orEmpty()
             val activeIdx = curChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
             runCatching { channelListState.scrollToItem((activeIdx - 2).coerceAtLeast(0)) }
+            delay(35L)
             runCatching { drawerFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(safeGroupIndex) {
+        if (drawerVisible) {
+            val curChannels = groups.getOrNull(safeGroupIndex)?.channels.orEmpty()
+            val activeIdx = curChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
+            runCatching { channelListState.scrollToItem((activeIdx - 2).coerceAtLeast(0)) }
         }
     }
 
@@ -1238,9 +1275,9 @@ private fun LiveTvHudScreen(
             }
         }
 
-        // Authentic tvOS 18 Floating Live Broadcast Transport Card
+        // Authentic tvOS 18 Floating Live Broadcast Transport Card (auto-hides when 2-col Drawer is open!)
         AnimatedVisibility(
-            visible = epgVisible && currentChannel != null,
+            visible = epgVisible && !drawerVisible && currentChannel != null,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -1402,48 +1439,49 @@ private fun LiveTvHudScreen(
             }
         }
 
-        // Authentic tvOS Floating Frosted-Glass Channel Guide
+        // Solid-Obsidian 2-Column TV Channel Guide (Same 9-Group Rail + EPG Channel List, 0 blur)
         AnimatedVisibility(
             visible = drawerVisible,
             enter = fadeIn() + slideInHorizontally { -it },
             exit = fadeOut() + slideOutHorizontally { -it },
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 24.dp, top = 22.dp, bottom = 22.dp)
-                .width(322.dp)
+                .padding(start = 20.dp, top = 18.dp, bottom = 18.dp)
+                .width(596.dp)
                 .fillMaxHeight()
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(CinemaGlassStrong)
-                    .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(26.dp))
-                    .padding(vertical = 18.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xF70B0E16))
+                    .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(22.dp))
+                    .padding(vertical = 14.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
+                        .padding(horizontal = 18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = "Kênh Truyền hình",
                         color = CinemaTextPrimary,
-                        fontSize = 16.5.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.2).sp
                     )
+                    val activeCount = activeGroup?.channels?.size ?: 0
                     Text(
-                        text = "${visibleChannels.size} kênh",
+                        text = "${activeGroup?.title ?: "Tất cả"} ($activeCount kênh)  ·  Tổng ${visibleChannels.size}",
                         color = CinemaTextMuted,
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
 
                 // Instant 0ms GPU AI Upscale, Aspect Ratio & Mirror Quick-Toggle Strip for 6-Button TV Remotes
                 LazyRow(
@@ -1634,146 +1672,243 @@ private fun LiveTvHudScreen(
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
-
-                LazyRow(
+                Spacer(Modifier.height(10.dp))
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
-                        .clip(RoundedCornerShape(50)),
-                    contentPadding = PaddingValues(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    itemsIndexed(groups) { idx, group ->
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        val selected = idx == selectedGroupIndex
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    when {
-                                        focused -> Color.White
-                                        selected -> CinemaGlassActive
-                                        else -> CinemaGlassPill
-                                    }
-                                )
-                                .clickable(interactionSource = interaction, indication = null) {
-                                    selectedGroupIndex = idx
-                                }
-                                .padding(horizontal = 13.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "${group.title} (${group.channels.size})",
-                                color = if (focused) CinemaBackground else CinemaTextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
+                        .height(1.dp)
+                        .background(CinemaBorderSubtle)
+                )
 
                 val listChannels = activeGroup?.channels.orEmpty()
-                LazyColumn(
-                    state = channelListState,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    itemsIndexed(listChannels, key = { _, item -> item.id }) { idx, ch ->
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        val isPlaying = ch.id == currentChannel?.id
-                        val isFav = ch.id in favoriteIds
-                        val nowProg = remember(ch.tvgId, epgMap, nowTick) {
-                            app.liveTvRepository.nowNextFor(ch, nowTick).now
-                        }
-                        val isInitialTarget = isPlaying || (currentChannel == null && idx == 0)
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(if (isInitialTarget) Modifier.focusRequester(drawerFocusRequester) else Modifier)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    when {
-                                        focused -> Color.White
-                                        isPlaying -> CinemaGlassActive
-                                        else -> Color.Transparent
-                                    }
-                                )
-                                .clickable(interactionSource = interaction, indication = null) {
-                                    selectAndPlay(ch)
-                                    drawerVisible = false
-                                }
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = ch.number.toString().padStart(2, '0'),
-                                color = if (focused) CinemaBackground.copy(alpha = 0.65f) else CinemaTextMuted,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(24.dp)
-                            )
-
-                            ChannelLogoBadge(
-                                channel = ch,
-                                transparentContainer = true,
-                                modifier = Modifier.size(width = 44.dp, height = 30.dp)
-                            )
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = ch.name,
-                                    color = if (focused) CinemaBackground else CinemaTextPrimary,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = nowProg?.title ?: ch.curatedGroup,
-                                    color = if (focused) CinemaBackground.copy(alpha = 0.68f) else CinemaTextMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            if (isFav) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Star,
-                                    contentDescription = null,
-                                    tint = if (focused) Color(0xFFB45309) else CinemaGold,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            } else if (isPlaying) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = "Đang phát",
-                                    tint = if (focused) CinemaBackground else Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                }
 
                 Row(
                     modifier = Modifier
+                        .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                        .padding(top = 8.dp)
+                ) {
+                    // Left Column: Fixed Non-Lazy 174dp 9-Group Rail (always composed -> zero unattached FocusRequester!)
+                    Column(
+                        modifier = Modifier
+                            .width(174.dp)
+                            .fillMaxHeight()
+                            .padding(start = 10.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        groups.forEachIndexed { idx, group ->
+                            val interaction = remember { MutableInteractionSource() }
+                            val focused by interaction.collectIsFocusedAsState()
+                            val selected = idx == safeGroupIndex
+
+                            // Structured concurrency: auto-cancels immediately if user moves Right/Up/Down!
+                            LaunchedEffect(focused, idx, safeGroupIndex) {
+                                if (focused && idx != safeGroupIndex) {
+                                    delay(160L)
+                                    selectedGroupIndex = idx
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(35.dp)
+                                    .then(if (selected) Modifier.focusRequester(drawerGroupFocusRequester) else Modifier)
+                                    .focusProperties {
+                                        if (listChannels.isNotEmpty()) {
+                                            right = drawerFocusRequester
+                                        }
+                                    }
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(
+                                        when {
+                                            focused -> Color.White
+                                            selected -> CinemaGlassActive
+                                            else -> Color.Transparent
+                                        }
+                                    )
+                                    .border(
+                                        width = if (selected && !focused) 1.dp else 0.dp,
+                                        color = if (selected && !focused) CinemaActiveRim else Color.Transparent,
+                                        shape = RoundedCornerShape(9.dp)
+                                    )
+                                    .clickable(interactionSource = interaction, indication = null) {
+                                        selectedGroupIndex = idx
+                                        scope.launch {
+                                            delay(40L)
+                                            runCatching { drawerFocusRequester.requestFocus() }
+                                        }
+                                    }
+                                    .padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = group.title,
+                                    color = when {
+                                        focused -> CinemaBackground
+                                        selected -> Color.White
+                                        else -> CinemaTextSecondary
+                                    },
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = group.channels.size.toString(),
+                                    color = when {
+                                        focused -> CinemaBackground.copy(alpha = 0.7f)
+                                        selected -> Color.White.copy(alpha = 0.85f)
+                                        else -> CinemaTextMuted
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .fillMaxHeight()
+                            .background(CinemaBorderSubtle)
+                    )
+
+                    // Right Column: Single-column EPG Channel List (focusGroup container -> always attached!)
+                    LazyColumn(
+                        state = channelListState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .focusRequester(drawerFocusRequester)
+                            .focusGroup(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        itemsIndexed(listChannels, key = { _, item -> item.id }) { _, ch ->
+                            val interaction = remember { MutableInteractionSource() }
+                            val focused by interaction.collectIsFocusedAsState()
+                            val isPlaying = ch.id == currentChannel?.id
+                            val isFav = ch.id in favoriteIds
+                            val nowProg = remember(ch.tvgId, epgMap, nowTick) {
+                                app.liveTvRepository.nowNextFor(ch, nowTick).now
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusProperties {
+                                        if (groups.isNotEmpty()) {
+                                            left = drawerGroupFocusRequester
+                                        }
+                                    }
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        when {
+                                            focused -> Color.White
+                                            isPlaying -> CinemaGlassActive
+                                            else -> Color.Transparent
+                                        }
+                                    )
+                                    .clickable(interactionSource = interaction, indication = null) {
+                                        selectAndPlay(ch)
+                                        drawerVisible = false
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                ) {
+                                    Text(
+                                        text = ch.number.toString().padStart(2, '0'),
+                                        color = if (focused) CinemaBackground.copy(alpha = 0.65f) else CinemaTextMuted,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.width(24.dp)
+                                    )
+
+                                    ChannelLogoBadge(
+                                        channel = ch,
+                                        transparentContainer = true,
+                                        modifier = Modifier.size(width = 42.dp, height = 28.dp)
+                                    )
+
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = ch.name,
+                                            color = if (focused) CinemaBackground else CinemaTextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = nowProg?.title ?: ch.curatedGroup,
+                                            color = if (focused) CinemaBackground.copy(alpha = 0.70f) else CinemaTextSecondary,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    if (isFav) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Star,
+                                            contentDescription = null,
+                                            tint = if (focused) Color(0xFFB45309) else CinemaGold,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    } else if (isPlaying) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Đang phát",
+                                            tint = if (focused) CinemaBackground else Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                if (nowProg != null) {
+                                    Spacer(Modifier.height(5.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(2.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(
+                                                if (focused) CinemaBackground.copy(alpha = 0.16f)
+                                                else Color.White.copy(alpha = 0.14f)
+                                            )
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(nowProg.progressFraction().coerceIn(0.05f, 1f))
+                                                .fillMaxHeight()
+                                                .background(if (focused) CinemaBackground else Color.White.copy(alpha = 0.72f))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "OK Chọn kênh  ·  MENU Yêu thích  ·  BACK Đóng",
+                        text = "◀ Đổi nhóm  ·  OK Chọn kênh  ·  MENU Yêu thích  ·  BACK Đóng",
                         color = CinemaTextMuted,
-                        fontSize = 10.5.sp
+                        fontSize = 11.sp
                     )
                     Icon(
                         imageVector = if (currentChannel?.id in favoriteIds) Icons.Rounded.Star else Icons.Rounded.StarBorder,
