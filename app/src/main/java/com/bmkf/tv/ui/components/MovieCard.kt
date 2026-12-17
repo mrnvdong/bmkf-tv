@@ -1,10 +1,7 @@
 package com.bmkf.tv.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
@@ -29,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -49,6 +45,7 @@ import com.bmkf.tv.ui.theme.CinemaSurfaceElevated
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import com.bmkf.tv.ui.theme.TvTypography
 
 private val CardShape = RoundedCornerShape(12.dp)
 private val ProgressRailShape = RoundedCornerShape(50)
@@ -112,10 +109,35 @@ internal fun normalizeYearLabel(raw: String): String {
     return fourDigit ?: if (clean.length == 4 && clean.all { it.isDigit() }) clean else ""
 }
 
+internal fun normalizeLanguageLabel(raw: String): String {
+    val trim = raw.trim()
+    if (trim.isBlank()) return ""
+    val hasVietOrSub = trim.contains("Viet", ignoreCase = true) ||
+        trim.contains("Sub", ignoreCase = true) ||
+        trim.contains("Phụ đề", ignoreCase = true)
+    return when {
+        trim.contains("Thuyết", ignoreCase = true) && hasVietOrSub -> "TM + Sub"
+        trim.contains("Lồng", ignoreCase = true) && hasVietOrSub -> "LT + Sub"
+        trim.contains("Thuyết", ignoreCase = true) -> "Thuyết minh"
+        trim.contains("Lồng", ignoreCase = true) -> "Lồng tiếng"
+        trim.contains("Nosub", ignoreCase = true) || trim.contains("No Sub", ignoreCase = true) -> "Gốc"
+        trim.equals("Raw", ignoreCase = true) -> "Raw"
+        trim.equals("English", ignoreCase = true) || trim.equals("ENG", ignoreCase = true) -> "English"
+        hasVietOrSub -> "Vietsub"
+        else -> trim.take(12)
+    }
+}
+
+/**
+ * Informative 3-token Vietnamese subtitle (`Tập 12 · Thuyết minh · 2026` or `2026 · Vietsub · 4K`).
+ * Never lets `4K` or `Rating` hide `Thuyết minh` / `Lồng tiếng` / `Vietsub`!
+ */
 internal fun buildCleanMovieSubtitle(movie: MovieItem): String {
     val epRaw = movie.episodeCurrent.trim()
     val isSingle = movie.mediaType == MediaType.MOVIE ||
-        epRaw.equals("Full", ignoreCase = true) ||
+        epRaw.startsWith("Full", ignoreCase = true) ||
+        epRaw.contains("(MP4)", ignoreCase = true) ||
+        epRaw.contains("(MKV)", ignoreCase = true) ||
         epRaw.equals("HD", ignoreCase = true) ||
         epRaw.equals("FHD", ignoreCase = true) ||
         epRaw.equals("SD", ignoreCase = true) ||
@@ -123,10 +145,14 @@ internal fun buildCleanMovieSubtitle(movie: MovieItem): String {
         Regex("""^hoàn\s*tất\s*\(?1\s*/\s*1\)?$""", RegexOption.IGNORE_CASE).matches(epRaw)
 
     val cleanYear = normalizeYearLabel(movie.year)
+    val cleanLang = normalizeLanguageLabel(movie.lang)
 
     return buildList {
         if (!isSingle && epRaw.isNotBlank()) {
             add(normalizeEpisodeLabel(epRaw))
+        }
+        if (cleanLang.isNotBlank()) {
+            add(cleanLang)
         }
         if (cleanYear.isNotBlank()) {
             add(cleanYear)
@@ -135,16 +161,8 @@ internal fun buildCleanMovieSubtitle(movie: MovieItem): String {
             add("4K")
         } else if (movie.rating.isNotBlank() && movie.rating != "0" && movie.rating != "0.0") {
             add("★ ${movie.rating}")
-        } else if (movie.lang.isNotBlank()) {
-            add(
-                when {
-                    movie.lang.contains("Thuyết", true) -> "Thuyết minh"
-                    movie.lang.contains("Lồng", true) -> "Lồng tiếng"
-                    else -> "Vietsub"
-                }
-            )
         }
-    }.distinct().take(2).joinToString(" · ")
+    }.distinct().take(3).joinToString(" · ")
 }
 
 private fun isSquareLogoUrl(url: String): Boolean =
@@ -157,9 +175,9 @@ private fun isSquareLogoUrl(url: String): Boolean =
 
 /**
  * 60fps Apple TV+ 16:9 Feature Card:
- * - Single `AsyncImage` node (zero portrait-flip remount thrash!).
- * - Pure Draw-phase scale (`graphicsLayer { scaleState.value }`) -> zero recomposition per frame!
- * - Clean 2-line typography strictly BELOW the 16:9 artwork tile.
+ * - Single `AsyncImage` node (zero portrait-flip remount thrash).
+ * - Conditional `tvFocusScale` + `zIndex` (zero idle RenderNodes, zero overlap clipping).
+ * - Crisp 10-foot 14.5sp title + 12.5sp 3-part subtitle strictly BELOW the 16:9 artwork tile.
  */
 @Composable
 fun WideFeatureCard(
@@ -167,15 +185,11 @@ fun WideFeatureCard(
     modifier: Modifier = Modifier,
     cardWidth: Dp? = 196.dp,
     onFocused: (() -> Unit)? = null,
+    onMenuOrLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1.0f,
-        animationSpec = tween(durationMillis = 90),
-        label = "wideCardScale"
-    )
 
     val imageUrl = movie.backdropUrl.ifBlank { movie.posterUrl }
     val request = rememberThumbRequest(imageUrl)
@@ -192,16 +206,13 @@ fun WideFeatureCard(
     Column(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier.fillMaxWidth())
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .zIndex(if (focused) 2f else 0f)
+            .tvFocusScale(focused = focused, focusedScale = 1.04f)
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
-            .clickable(
+            .tvClickableWithMenu(
                 interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
+                onClick = onClick,
+                onMenuOrLongClick = onMenuOrLongClick
             )
     ) {
         Box(
@@ -218,16 +229,24 @@ fun WideFeatureCard(
             contentAlignment = Alignment.Center
         ) {
             if (!imageLoaded) {
-                Text(
-                    text = cleanTitle,
-                    color = Color.White.copy(alpha = 0.65f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 14.dp)
-                )
+                val monogram = remember(cleanTitle) {
+                    cleanTitle.split(" ").filter { it.isNotBlank() }.take(2)
+                        .joinToString("") { it.take(1).uppercase() }.ifBlank { "TV" }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = monogram,
+                        color = Color.White.copy(alpha = 0.42f),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp
+                    )
+                }
             }
             if (imageUrl.isNotBlank()) {
                 AsyncImage(
@@ -251,13 +270,13 @@ fun WideFeatureCard(
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                         .clip(BadgeShape)
-                        .background(if (isLive) CinemaLiveRed else Color(0xCC07080C))
+                        .background(if (isLive) CinemaLiveRed else Color(0xD907080C))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = if (isLive) "LIVE" else "4K",
                         color = Color.White,
-                        fontSize = 9.5.sp,
+                        fontSize = TvTypography.BadgeLabel,
                         fontWeight = FontWeight.ExtraBold
                     )
                 }
@@ -269,7 +288,7 @@ fun WideFeatureCard(
         Text(
             text = cleanTitle,
             color = if (focused) Color.White else CinemaTextPrimary,
-            fontSize = 13.sp,
+            fontSize = TvTypography.CardTitle,
             fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -278,7 +297,7 @@ fun WideFeatureCard(
             Text(
                 text = subtitle,
                 color = if (focused) CinemaTextSecondary else CinemaTextMuted,
-                fontSize = 11.5.sp,
+                fontSize = TvTypography.CardSubtitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -292,15 +311,11 @@ fun ContinueWatchingCard(
     modifier: Modifier = Modifier,
     cardWidth: Dp? = 196.dp,
     onFocused: (() -> Unit)? = null,
+    onMenuOrLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1.0f,
-        animationSpec = tween(durationMillis = 90),
-        label = "cwCardScale"
-    )
 
     val movie = entry.movie
     val imageUrl = movie.backdropUrl.ifBlank { movie.posterUrl }
@@ -320,16 +335,13 @@ fun ContinueWatchingCard(
     Column(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier.fillMaxWidth())
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .zIndex(if (focused) 2f else 0f)
+            .tvFocusScale(focused = focused, focusedScale = 1.04f)
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
-            .clickable(
+            .tvClickableWithMenu(
                 interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
+                onClick = onClick,
+                onMenuOrLongClick = onMenuOrLongClick
             )
     ) {
         Box(
@@ -346,16 +358,24 @@ fun ContinueWatchingCard(
             contentAlignment = Alignment.Center
         ) {
             if (!imageLoaded) {
-                Text(
-                    text = cleanTitle,
-                    color = Color.White.copy(alpha = 0.65f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 14.dp)
-                )
+                val monogram = remember(cleanTitle) {
+                    cleanTitle.split(" ").filter { it.isNotBlank() }.take(2)
+                        .joinToString("") { it.take(1).uppercase() }.ifBlank { "TV" }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = monogram,
+                        color = Color.White.copy(alpha = 0.42f),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp
+                    )
+                }
             }
             if (imageUrl.isNotBlank()) {
                 AsyncImage(
@@ -393,7 +413,7 @@ fun ContinueWatchingCard(
         Text(
             text = cleanTitle,
             color = if (focused) Color.White else CinemaTextPrimary,
-            fontSize = 13.sp,
+            fontSize = TvTypography.CardTitle,
             fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -401,7 +421,7 @@ fun ContinueWatchingCard(
         Text(
             text = epSub,
             color = if (focused) CinemaTextSecondary else CinemaTextMuted,
-            fontSize = 11.5.sp,
+            fontSize = TvTypography.CardSubtitle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -414,6 +434,7 @@ fun PosterMovieCard(
     modifier: Modifier = Modifier,
     cardWidth: Dp? = 148.dp,
     onFocused: (() -> Unit)? = null,
+    onMenuOrLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     WideFeatureCard(
@@ -421,6 +442,7 @@ fun PosterMovieCard(
         modifier = modifier,
         cardWidth = cardWidth,
         onFocused = onFocused,
+        onMenuOrLongClick = onMenuOrLongClick,
         onClick = onClick
     )
 }

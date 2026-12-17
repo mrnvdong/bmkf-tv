@@ -28,6 +28,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,16 +49,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -78,6 +78,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
@@ -125,6 +127,8 @@ import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.voice.VietnameseIntentParser
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.ChannelLogoBadge
+import com.bmkf.tv.ui.components.tvClickableWithMenu
+import com.bmkf.tv.ui.components.tvFocusScale
 import com.bmkf.tv.ui.theme.BmkfTvTheme
 import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
@@ -663,6 +667,8 @@ private fun LiveTvHudScreen(
 
     var selectedGroupIndex by remember { mutableIntStateOf(0) }
     var drawerVisible by remember { mutableStateOf(openDrawerInitially) }
+    var quickOptionsVisible by remember { mutableStateOf(false) }
+    var focusedDrawerChannel by remember { mutableStateOf<LiveChannel?>(null) }
     var epgVisible by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var bufferingStatus by remember { mutableStateOf("Đang tải kênh...") }
@@ -670,10 +676,12 @@ private fun LiveTvHudScreen(
     var toastMessage by remember { mutableStateOf<String?>(null) }
     var digitBuffer by remember { mutableStateOf("") }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
-    var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var hudClockTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val drawerFocusRequester = remember { FocusRequester() }
     val drawerGroupFocusRequester = remember { FocusRequester() }
+    val quickBtnFocusRequester = remember { FocusRequester() }
+    val firstQuickChipFocusRequester = remember { FocusRequester() }
     val channelListState = rememberLazyListState()
 
     fun refreshLiveUpscale(
@@ -906,12 +914,22 @@ private fun LiveTvHudScreen(
             when (key) {
                 "HOME" -> onExitToHome()
                 "BACK" -> {
-                    if (drawerVisible) drawerVisible = false else onExitToHome()
+                    when {
+                        drawerVisible && quickOptionsVisible -> quickOptionsVisible = false
+                        drawerVisible -> drawerVisible = false
+                        else -> onExitToHome()
+                    }
                 }
-                "CH_UP", "UP" -> {
+                "CH_UP" -> {
+                    if (!drawerVisible) zapRelative(1)
+                }
+                "CH_DOWN" -> {
                     if (!drawerVisible) zapRelative(-1)
                 }
-                "CH_DOWN", "DOWN" -> {
+                "UP" -> {
+                    if (!drawerVisible) zapRelative(-1)
+                }
+                "DOWN" -> {
                     if (!drawerVisible) zapRelative(1)
                 }
                 "OK", "MENU", "LEFT" -> {
@@ -1009,11 +1027,14 @@ private fun LiveTvHudScreen(
         dialogueBoostController.setBoostMode(dialogueBoostMode, player.audioSessionId)
     }
 
+    // Non-UI countdown check: zero Compose recompositions while watching fullscreen TV!
     LaunchedEffect(sleepSnapshot.option, sleepSnapshot.deadlineEpochMs) {
         if (!sleepSnapshot.isActive) return@LaunchedEffect
         while (true) {
             val now = System.currentTimeMillis()
-            nowTick = now
+            if (epgVisible || (drawerVisible && quickOptionsVisible)) {
+                hudClockTick = now
+            }
             if (SleepTimerCoordinator.consumeIfCountdownExpired(now)) {
                 onStopPlayback()
                 onExitToHome()
@@ -1023,10 +1044,13 @@ private fun LiveTvHudScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    // Only tick clock/EPG state when HUD or Drawer is actually visible on screen
+    LaunchedEffect(epgVisible, drawerVisible) {
+        if (!epgVisible && !drawerVisible) return@LaunchedEffect
+        hudClockTick = System.currentTimeMillis()
         while (true) {
             delay(30_000L)
-            nowTick = System.currentTimeMillis()
+            hudClockTick = System.currentTimeMillis()
         }
     }
 
@@ -1039,34 +1063,60 @@ private fun LiveTvHudScreen(
     }
 
     LaunchedEffect(drawerVisible) {
-        if (drawerVisible) {
-            val playingId = currentChannel?.id
-            if (playingId != null) {
-                val primaryMatch = groups.indexOfFirst { g ->
-                    g.id != "rail_favorites" && g.channels.any { it.id == playingId }
-                }
-                val matchIdx = if (primaryMatch >= 0) {
-                    primaryMatch
-                } else {
-                    groups.indexOfFirst { g -> g.channels.any { it.id == playingId } }
-                }
-                if (matchIdx >= 0) selectedGroupIndex = matchIdx
+        if (!drawerVisible) {
+            quickOptionsVisible = false
+            focusedDrawerChannel = null
+            return@LaunchedEffect
+        }
+        val playingId = currentChannel?.id
+        if (playingId != null) {
+            val primaryMatch = groups.indexOfFirst { g ->
+                g.id != "rail_favorites" && g.channels.any { it.id == playingId }
             }
-            delay(75L)
-            val resolvedIdx = selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
-            val curChannels = groups.getOrNull(resolvedIdx)?.channels.orEmpty()
-            val activeIdx = curChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
-            runCatching { channelListState.scrollToItem((activeIdx - 2).coerceAtLeast(0)) }
-            delay(35L)
+            val matchIdx = if (primaryMatch >= 0) {
+                primaryMatch
+            } else {
+                groups.indexOfFirst { g -> g.channels.any { it.id == playingId } }
+            }
+            if (matchIdx >= 0) selectedGroupIndex = matchIdx
+        }
+        delay(75L)
+        val resolvedIdx = selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
+        val curChannels = groups.getOrNull(resolvedIdx)?.channels.orEmpty()
+        val activeIdx = curChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
+        runCatching { channelListState.scrollToItem((activeIdx - 2).coerceAtLeast(0)) }
+        delay(35L)
+        if (curChannels.isNotEmpty()) {
             runCatching { drawerFocusRequester.requestFocus() }
+        } else {
+            runCatching { drawerGroupFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(quickOptionsVisible) {
+        if (drawerVisible && quickOptionsVisible) {
+            delay(35L)
+            runCatching { firstQuickChipFocusRequester.requestFocus() }
         }
     }
 
     LaunchedEffect(safeGroupIndex) {
+        focusedDrawerChannel = null
         if (drawerVisible) {
             val curChannels = groups.getOrNull(safeGroupIndex)?.channels.orEmpty()
             val activeIdx = curChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
             runCatching { channelListState.scrollToItem((activeIdx - 2).coerceAtLeast(0)) }
+        }
+    }
+
+    fun toggleChannelFavoriteWithToast(target: LiveChannel?) {
+        target?.let { ch ->
+            val added = app.storage.toggleFavoriteChannel(ch.id)
+            toastMessage = if (added) {
+                "Đã thêm ${ch.name} vào Yêu thích ★"
+            } else {
+                "Đã bỏ ${ch.name} khỏi Yêu thích"
+            }
         }
     }
 
@@ -1083,12 +1133,23 @@ private fun LiveTvHudScreen(
 
             when (code) {
                 KeyEvent.KEYCODE_BACK -> {
-                    if (drawerVisible) {
-                        drawerVisible = false
-                        true
-                    } else {
-                        onExitToHome()
-                        true
+                    when {
+                        drawerVisible && quickOptionsVisible -> {
+                            quickOptionsVisible = false
+                            scope.launch {
+                                delay(30L)
+                                runCatching { quickBtnFocusRequester.requestFocus() }
+                            }
+                            true
+                        }
+                        drawerVisible -> {
+                            drawerVisible = false
+                            true
+                        }
+                        else -> {
+                            onExitToHome()
+                            true
+                        }
                     }
                 }
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
@@ -1131,10 +1192,8 @@ private fun LiveTvHudScreen(
                     } else false
                 }
                 KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BOOKMARK -> {
-                    currentChannel?.let { ch ->
-                        val added = app.storage.toggleFavoriteChannel(ch.id)
-                        toastMessage = if (added) "Đã thêm ${ch.name} vào Yêu thích ★" else "Đã bỏ ${ch.name} khỏi Yêu thích"
-                    }
+                    val targetCh = if (drawerVisible) (focusedDrawerChannel ?: currentChannel) else currentChannel
+                    toggleChannelFavoriteWithToast(targetCh)
                     true
                 }
                 KeyEvent.KEYCODE_INFO -> {
@@ -1155,11 +1214,11 @@ private fun LiveTvHudScreen(
     }
 
     val activeGroup = groups.getOrNull(selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0)))
-    val activeNowNext = remember(currentChannel, epgMap, nowTick) {
-        currentChannel?.let { app.liveTvRepository.nowNextFor(it, nowTick) }
+    val activeNowNext = remember(currentChannel, epgMap, hudClockTick) {
+        currentChannel?.let { app.liveTvRepository.nowNextFor(it, hudClockTick) }
     }
-    val clockText = remember(nowTick) {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowTick))
+    val clockText = remember(hudClockTick) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(hudClockTick))
     }
 
     if (isInPipMode) {
@@ -1286,7 +1345,6 @@ private fun LiveTvHudScreen(
         ) {
             val ch = currentChannel ?: return@AnimatedVisibility
             val isFav = ch.id in favoriteIds
-            val startPadding = if (drawerVisible) 360.dp else 44.dp
             val mirrorCount = activeMirrors.size.coerceAtLeast(1)
             val mirrorLabel = activeMirrors.getOrNull(activeMirrorIdx)?.sourceLabel ?: "chính thức"
             val protoTag = when (activeResolvedType) {
@@ -1295,12 +1353,15 @@ private fun LiveTvHudScreen(
                 ResolvedStreamType.PROGRESSIVE -> "HD"
                 null -> ch.qualityBadge.ifBlank { "HD" }
             }
+            val primaryQualityBadge = liveQualityBadge.ifBlank { protoTag }
+            val thirdBadge = sleepSnapshot.remainingBadge(hudClockTick)
+                ?: dialogueBoostMode.takeIf { it != DialogueBoostMode.OFF }?.shortBadge
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(BottomEpgScrim)
-                    .padding(start = startPadding, end = 44.dp, top = 28.dp, bottom = 26.dp)
+                    .padding(start = 44.dp, end = 44.dp, top = 28.dp, bottom = 26.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -1327,43 +1388,27 @@ private fun LiveTvHudScreen(
                             Text(
                                 text = "${ch.number.toString().padStart(2, '0')} · ${ch.name}",
                                 color = Color.White,
-                                fontSize = 19.sp,
+                                fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = (-0.2).sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
-                            AppleTvFormatBadge(text = protoTag)
-                            if (liveQualityBadge.isNotBlank() && !liveQualityBadge.equals(protoTag, ignoreCase = true)) {
-                                AppleTvFormatBadge(text = liveQualityBadge)
+                            AppleTvFormatBadge(text = primaryQualityBadge)
+                            if (thirdBadge != null) {
+                                AppleTvFormatBadge(text = thirdBadge)
                             }
-                            if (dialogueBoostMode != DialogueBoostMode.OFF) {
-                                AppleTvFormatBadge(text = dialogueBoostMode.shortBadge)
-                            }
-                            sleepSnapshot.remainingBadge(nowTick)?.let { sleepLabel ->
-                                AppleTvFormatBadge(text = sleepLabel)
-                            }
-                            Text(
-                                text = if (drawerVisible) {
-                                    "Nguồn ${activeMirrorIdx + 1}/$mirrorCount"
-                                } else {
-                                    "Nguồn ${activeMirrorIdx + 1}/$mirrorCount · $mirrorLabel"
-                                },
-                                color = CinemaTextMuted,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
                             if (isFav) {
-                                Icon(Icons.Rounded.Star, "Yêu thích", tint = CinemaGold, modifier = Modifier.size(15.dp))
+                                Icon(Icons.Rounded.Star, "Yêu thích", tint = CinemaGold, modifier = Modifier.size(16.dp))
                             }
                         }
 
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(5.dp))
 
                         val nowProg = activeNowNext?.now
                         val nextProg = activeNowNext?.next
+                        val sourceSummary = "$protoTag · Nguồn ${activeMirrorIdx + 1}/$mirrorCount ($mirrorLabel)"
                         if (nowProg != null) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1379,75 +1424,76 @@ private fun LiveTvHudScreen(
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
                                 Text(
-                                    text = nowProg.formatTimeRange(),
+                                    text = "${nowProg.formatTimeRange()}  ·  $sourceSummary",
                                     color = CinemaTextMuted,
-                                    fontSize = 12.sp
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Spacer(Modifier.height(7.dp))
-                            Box(
+                            val epgProgress = nowProg.progressFraction(hudClockTick).coerceIn(0.05f, 1f)
+                            Canvas(
                                 modifier = Modifier
-                                    .fillMaxWidth(0.76f)
+                                    .fillMaxWidth(0.78f)
                                     .height(3.5.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color.White.copy(alpha = 0.20f))
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(nowProg.progressFraction(nowTick).coerceIn(0.05f, 1f))
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Color.White)
+                                val r = CornerRadius(size.height / 2f, size.height / 2f)
+                                drawRoundRect(color = Color.White.copy(alpha = 0.20f), cornerRadius = r)
+                                drawRoundRect(
+                                    color = Color.White,
+                                    size = Size(width = size.width * epgProgress, height = size.height),
+                                    cornerRadius = r
                                 )
                             }
                             if (nextProg != null) {
                                 Spacer(Modifier.height(5.dp))
                                 Text(
                                     text = "Tiếp theo ${nextProg.formatStartTime()}  ·  ${nextProg.title}",
-                                    color = CinemaTextSecondary.copy(alpha = 0.85f),
-                                    fontSize = 11.5.sp,
+                                    color = CinemaTextSecondary.copy(alpha = 0.88f),
+                                    fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         } else {
                             Text(
-                                text = "${ch.curatedGroup}  ·  Phát sóng trực tiếp 24/7",
+                                text = "${ch.curatedGroup}  ·  $sourceSummary",
                                 color = CinemaTextSecondary,
-                                fontSize = 13.sp
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
 
-                    if (!drawerVisible) {
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                text = clockText,
-                                color = Color.White.copy(alpha = 0.90f),
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(Modifier.height(5.dp))
-                            Text(
-                                text = "◀ Danh sách kênh  ·  ▶ Đổi nguồn  ·  ▲▼ Chuyển",
-                                color = CinemaTextMuted,
-                                fontSize = 11.sp
-                            )
-                        }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            text = clockText,
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = "◀ Danh sách kênh  ·  ▶ Đổi nguồn  ·  ▲▼ Chuyển",
+                            color = CinemaTextMuted,
+                            fontSize = 12.sp
+                        )
                     }
                 }
             }
         }
 
-        // Solid-Obsidian 2-Column TV Channel Guide (Same 9-Group Rail + EPG Channel List, 0 blur)
+        // Solid-Obsidian 2-Column TV Channel Guide (9-Group Rail + EPG Channel List, 0 blur, deterministic D-pad)
         AnimatedVisibility(
             visible = drawerVisible,
             enter = fadeIn() + slideInHorizontally { -it },
             exit = fadeOut() + slideOutHorizontally { -it },
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 20.dp, top = 18.dp, bottom = 18.dp)
-                .width(596.dp)
+                .padding(start = 20.dp, top = 16.dp, bottom = 16.dp)
+                .width(604.dp)
                 .fillMaxHeight()
         ) {
             Column(
@@ -1456,114 +1502,128 @@ private fun LiveTvHudScreen(
                     .clip(RoundedCornerShape(22.dp))
                     .background(Color(0xF70B0E16))
                     .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(22.dp))
-                    .padding(vertical = 14.dp)
+                    .padding(vertical = 12.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp),
+                        .padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = "Kênh Truyền hình",
-                        color = CinemaTextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.2).sp
-                    )
-                    val activeCount = activeGroup?.channels?.size ?: 0
-                    Text(
-                        text = "${activeGroup?.title ?: "Tất cả"} ($activeCount kênh)  ·  Tổng ${visibleChannels.size}",
-                        color = CinemaTextMuted,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                // Instant 0ms GPU AI Upscale, Aspect Ratio & Mirror Quick-Toggle Strip for 6-Button TV Remotes
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp),
-                    contentPadding = PaddingValues(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    item(key = "quick_ai_upscale") {
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        val aiActive = upscaleMode != VideoUpscaleMode.OFF && !channelBypassGl
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    when {
-                                        focused -> Color.White
-                                        aiActive -> CinemaGlassActive
-                                        else -> CinemaGlassPill
-                                    }
-                                )
-                                .border(
-                                    width = 0.75.dp,
-                                    color = if (aiActive && !focused) Color.White.copy(alpha = 0.28f) else Color.Transparent,
-                                    shape = RoundedCornerShape(50)
-                                )
-                                .clickable(interactionSource = interaction, indication = null) {
-                                    cycleLiveUpscaleMode()
-                                }
-                                .padding(horizontal = 13.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = upscaleMode.pillLabel,
-                                color = if (focused) CinemaBackground else CinemaTextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Kênh Truyền hình",
+                            color = CinemaTextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.2).sp
+                        )
+                        val activeCount = activeGroup?.channels?.size ?: 0
+                        Text(
+                            text = "${activeGroup?.title ?: "Tất cả"} ($activeCount kênh)  ·  Tổng ${visibleChannels.size}",
+                            color = CinemaTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
-                    item(key = "quick_aspect") {
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(if (focused) Color.White else CinemaGlassPill)
-                                .clickable(interactionSource = interaction, indication = null) {
+                    val listChannelsNow = activeGroup?.channels.orEmpty()
+                    val drawerBodyTarget = if (listChannelsNow.isNotEmpty()) drawerFocusRequester else drawerGroupFocusRequester
+                    val quickBtnInteraction = remember { MutableInteractionSource() }
+                    val quickBtnFocused by quickBtnInteraction.collectIsFocusedAsState()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .focusRequester(quickBtnFocusRequester)
+                            .focusProperties {
+                                down = if (quickOptionsVisible) firstQuickChipFocusRequester else drawerBodyTarget
+                            }
+                            .tvFocusScale(focused = quickBtnFocused, focusedScale = 1.04f)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                when {
+                                    quickBtnFocused -> Color.White
+                                    quickOptionsVisible -> CinemaGlassActive
+                                    else -> CinemaGlassPill
+                                }
+                            )
+                            .border(
+                                width = 0.75.dp,
+                                color = if (quickOptionsVisible && !quickBtnFocused) CinemaActiveRim else Color.Transparent,
+                                shape = RoundedCornerShape(50)
+                            )
+                            .clickable(interactionSource = quickBtnInteraction, indication = null) {
+                                quickOptionsVisible = !quickOptionsVisible
+                            }
+                            .padding(horizontal = 13.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = if (quickBtnFocused) CinemaBackground else CinemaTextPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (quickOptionsVisible) "Ẩn tùy chọn" else "Tùy chọn phát",
+                            color = if (quickBtnFocused) CinemaBackground else CinemaTextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Expandable 2x3 Non-Lazy Quick-Control Grid (0 horizontal offscreen drift, 6-button remote friendly!)
+                AnimatedVisibility(visible = quickOptionsVisible) {
+                    val sleepLabel = sleepSnapshot.remainingBadge(hudClockTick)?.let {
+                        it.lowercase().replaceFirstChar(Char::uppercase)
+                    } ?: "Hẹn ngủ: Tắt"
+                    val aiActive = upscaleMode != VideoUpscaleMode.OFF && !channelBypassGl
+                    val boostActive = dialogueBoostMode != DialogueBoostMode.OFF
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            LiveQuickControlPill(
+                                label = upscaleMode.pillLabel,
+                                active = aiActive,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(firstQuickChipFocusRequester)
+                                    .focusProperties { up = quickBtnFocusRequester },
+                                onClick = { cycleLiveUpscaleMode() }
+                            )
+                            LiveQuickControlPill(
+                                label = aspectShortLabel,
+                                active = false,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusProperties { up = quickBtnFocusRequester },
+                                onClick = {
                                     val label = onCycleAspect()
                                     aspectShortLabel = label
                                     epgVisible = true
                                     hudInteractionTick++
                                     toastMessage = "Khung hình: $label"
                                 }
-                                .padding(horizontal = 13.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = aspectShortLabel,
-                                color = if (focused) CinemaBackground else CinemaTextSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium
                             )
-                        }
-                    }
-
-                    item(key = "quick_dialogue_boost") {
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        val boostActive = dialogueBoostMode != DialogueBoostMode.OFF
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    when {
-                                        focused -> Color.White
-                                        boostActive -> CinemaGlassActive
-                                        else -> CinemaGlassPill
-                                    }
-                                )
-                                .clickable(interactionSource = interaction, indication = null) {
+                            LiveQuickControlPill(
+                                label = dialogueBoostMode.pillLabel,
+                                active = boostActive,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusProperties { up = quickBtnFocusRequester },
+                                onClick = {
                                     val next = dialogueBoostMode.next()
                                     dialogueBoostMode = next
                                     dialogueBoostController.setBoostMode(next, player.audioSessionId)
@@ -1572,38 +1632,27 @@ private fun LiveTvHudScreen(
                                     hudInteractionTick++
                                     toastMessage = "Âm thoại DSP: ${next.label}"
                                 }
-                                .padding(horizontal = 13.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = dialogueBoostMode.pillLabel,
-                                color = if (focused) CinemaBackground else CinemaTextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
                             )
                         }
-                    }
-
-                    item(key = "quick_sleep_timer") {
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        val sleepActive = sleepSnapshot.isActive
-                        val pillText = sleepSnapshot.remainingBadge(nowTick)?.let {
-                            it.lowercase().replaceFirstChar(Char::uppercase)
-                        } ?: "Hẹn ngủ: Tắt"
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    when {
-                                        focused -> Color.White
-                                        sleepActive -> CinemaGlassActive
-                                        else -> CinemaGlassPill
-                                    }
-                                )
-                                .clickable(interactionSource = interaction, indication = null) {
+                        val row2DownTarget = if ((activeGroup?.channels?.isNotEmpty()) == true) {
+                            drawerFocusRequester
+                        } else {
+                            drawerGroupFocusRequester
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            LiveQuickControlPill(
+                                label = sleepLabel,
+                                active = sleepSnapshot.isActive,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusProperties { down = row2DownTarget },
+                                onClick = {
                                     val next = sleepSnapshot.option.next(includeEndOfEpisode = false)
                                     SleepTimerCoordinator.select(next)
-                                    nowTick = System.currentTimeMillis()
+                                    hudClockTick = System.currentTimeMillis()
                                     epgVisible = true
                                     hudInteractionTick++
                                     toastMessage = if (next == SleepTimerOption.OFF) {
@@ -1612,67 +1661,36 @@ private fun LiveTvHudScreen(
                                         "Hẹn giờ ngủ: ${next.label}"
                                     }
                                 }
-                                .padding(horizontal = 13.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = pillText,
-                                color = if (focused) CinemaBackground else CinemaTextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
                             )
-                        }
-                    }
-
-                    item(key = "quick_pip") {
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(if (focused) Color.White else CinemaGlassPill)
-                                .clickable(interactionSource = interaction, indication = null) {
+                            LiveQuickControlPill(
+                                label = "Nguồn ${activeMirrorIdx + 1}/${activeMirrors.size.coerceAtLeast(1)}",
+                                active = activeMirrors.size > 1,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusProperties { down = row2DownTarget },
+                                onClick = {
+                                    switchToNextMirrorManually()
+                                    epgVisible = true
+                                    hudInteractionTick++
+                                }
+                            )
+                            LiveQuickControlPill(
+                                label = "PiP · Thu nhỏ",
+                                active = false,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusProperties { down = row2DownTarget },
+                                onClick = {
                                     if (!onEnterPip()) {
                                         toastMessage = "Thiết bị này không bật chế độ PiP trên ROM TV"
                                     }
                                 }
-                                .padding(horizontal = 13.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "PiP · Thu nhỏ",
-                                color = if (focused) CinemaBackground else CinemaTextSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium
                             )
-                        }
-                    }
-
-                    if (activeMirrors.size > 1) {
-                        item(key = "quick_mirror") {
-                            val interaction = remember { MutableInteractionSource() }
-                            val focused by interaction.collectIsFocusedAsState()
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (focused) Color.White else CinemaGlassPill)
-                                    .clickable(interactionSource = interaction, indication = null) {
-                                        switchToNextMirrorManually()
-                                        epgVisible = true
-                                        hudInteractionTick++
-                                    }
-                                    .padding(horizontal = 13.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = "Nguồn ${activeMirrorIdx + 1}/${activeMirrors.size}",
-                                    color = if (focused) CinemaBackground else CinemaTextSecondary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium
-                                )
-                            }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1681,17 +1699,18 @@ private fun LiveTvHudScreen(
                 )
 
                 val listChannels = activeGroup?.channels.orEmpty()
+                val topDrawerTarget = if (quickOptionsVisible) firstQuickChipFocusRequester else quickBtnFocusRequester
 
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(top = 8.dp)
+                        .padding(top = 6.dp)
                 ) {
-                    // Left Column: Fixed Non-Lazy 174dp 9-Group Rail (always composed -> zero unattached FocusRequester!)
+                    // Left Column: Fixed Non-Lazy 176dp 9-Group Rail (always composed -> zero unattached FocusRequester!)
                     Column(
                         modifier = Modifier
-                            .width(174.dp)
+                            .width(176.dp)
                             .fillMaxHeight()
                             .padding(start = 10.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -1701,10 +1720,9 @@ private fun LiveTvHudScreen(
                             val focused by interaction.collectIsFocusedAsState()
                             val selected = idx == safeGroupIndex
 
-                            // Structured concurrency: auto-cancels immediately if user moves Right/Up/Down!
                             LaunchedEffect(focused, idx, safeGroupIndex) {
                                 if (focused && idx != safeGroupIndex) {
-                                    delay(160L)
+                                    delay(150L)
                                     selectedGroupIndex = idx
                                 }
                             }
@@ -1715,6 +1733,9 @@ private fun LiveTvHudScreen(
                                     .height(35.dp)
                                     .then(if (selected) Modifier.focusRequester(drawerGroupFocusRequester) else Modifier)
                                     .focusProperties {
+                                        if (idx == 0) {
+                                            up = topDrawerTarget
+                                        }
                                         if (listChannels.isNotEmpty()) {
                                             right = drawerFocusRequester
                                         }
@@ -1760,11 +1781,11 @@ private fun LiveTvHudScreen(
                                 Text(
                                     text = group.channels.size.toString(),
                                     color = when {
-                                        focused -> CinemaBackground.copy(alpha = 0.7f)
+                                        focused -> CinemaBackground.copy(alpha = 0.72f)
                                         selected -> Color.White.copy(alpha = 0.85f)
                                         else -> CinemaTextMuted
                                     },
-                                    fontSize = 11.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
@@ -1789,19 +1810,28 @@ private fun LiveTvHudScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        itemsIndexed(listChannels, key = { _, item -> item.id }) { _, ch ->
+                        itemsIndexed(listChannels, key = { _, item -> item.id }) { chIdx, ch ->
                             val interaction = remember { MutableInteractionSource() }
                             val focused by interaction.collectIsFocusedAsState()
                             val isPlaying = ch.id == currentChannel?.id
                             val isFav = ch.id in favoriteIds
-                            val nowProg = remember(ch.tvgId, epgMap, nowTick) {
-                                app.liveTvRepository.nowNextFor(ch, nowTick).now
+                            val nowProg = remember(ch.tvgId, epgMap, hudClockTick) {
+                                app.liveTvRepository.nowNextFor(ch, hudClockTick).now
+                            }
+
+                            LaunchedEffect(focused, ch.id) {
+                                if (focused) {
+                                    focusedDrawerChannel = ch
+                                }
                             }
 
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .focusProperties {
+                                        if (chIdx == 0) {
+                                            up = topDrawerTarget
+                                        }
                                         if (groups.isNotEmpty()) {
                                             left = drawerGroupFocusRequester
                                         }
@@ -1814,10 +1844,16 @@ private fun LiveTvHudScreen(
                                             else -> Color.Transparent
                                         }
                                     )
-                                    .clickable(interactionSource = interaction, indication = null) {
-                                        selectAndPlay(ch)
-                                        drawerVisible = false
-                                    }
+                                    .tvClickableWithMenu(
+                                        interactionSource = interaction,
+                                        onClick = {
+                                            selectAndPlay(ch)
+                                            drawerVisible = false
+                                        },
+                                        onMenuOrLongClick = {
+                                            toggleChannelFavoriteWithToast(ch)
+                                        }
+                                    )
                                     .padding(horizontal = 11.dp, vertical = 6.dp)
                             ) {
                                 Row(
@@ -1826,8 +1862,8 @@ private fun LiveTvHudScreen(
                                 ) {
                                     Text(
                                         text = ch.number.toString().padStart(2, '0'),
-                                        color = if (focused) CinemaBackground.copy(alpha = 0.65f) else CinemaTextMuted,
-                                        fontSize = 11.5.sp,
+                                        color = if (focused) CinemaBackground.copy(alpha = 0.68f) else CinemaTextMuted,
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.width(24.dp)
                                     )
@@ -1842,15 +1878,15 @@ private fun LiveTvHudScreen(
                                         Text(
                                             text = ch.name,
                                             color = if (focused) CinemaBackground else CinemaTextPrimary,
-                                            fontSize = 14.sp,
+                                            fontSize = 14.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
                                             text = nowProg?.title ?: ch.curatedGroup,
-                                            color = if (focused) CinemaBackground.copy(alpha = 0.70f) else CinemaTextSecondary,
-                                            fontSize = 11.5.sp,
+                                            color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextSecondary,
+                                            fontSize = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1861,7 +1897,7 @@ private fun LiveTvHudScreen(
                                             imageVector = Icons.Rounded.Star,
                                             contentDescription = null,
                                             tint = if (focused) Color(0xFFB45309) else CinemaGold,
-                                            modifier = Modifier.size(14.dp)
+                                            modifier = Modifier.size(15.dp)
                                         )
                                     } else if (isPlaying) {
                                         Icon(
@@ -1874,22 +1910,16 @@ private fun LiveTvHudScreen(
                                 }
                                 if (nowProg != null) {
                                     Spacer(Modifier.height(5.dp))
-                                    Box(
+                                    val frac = nowProg.progressFraction(hudClockTick).coerceIn(0.05f, 1f)
+                                    val trackCol = if (focused) CinemaBackground.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.14f)
+                                    val barCol = if (focused) CinemaBackground else Color.White.copy(alpha = 0.72f)
+                                    Canvas(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(2.dp)
-                                            .clip(RoundedCornerShape(50))
-                                            .background(
-                                                if (focused) CinemaBackground.copy(alpha = 0.16f)
-                                                else Color.White.copy(alpha = 0.14f)
-                                            )
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(nowProg.progressFraction().coerceIn(0.05f, 1f))
-                                                .fillMaxHeight()
-                                                .background(if (focused) CinemaBackground else Color.White.copy(alpha = 0.72f))
-                                        )
+                                        drawRect(color = trackCol)
+                                        drawRect(color = barCol, size = Size(width = size.width * frac, height = size.height))
                                     }
                                 }
                             }
@@ -1901,23 +1931,69 @@ private fun LiveTvHudScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 2.dp),
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "◀ Đổi nhóm  ·  OK Chọn kênh  ·  MENU Yêu thích  ·  BACK Đóng",
+                        text = "◀ Đổi nhóm  ·  OK Xem kênh  ·  Giữ OK / MENU Yêu thích  ·  BACK Đóng",
                         color = CinemaTextMuted,
-                        fontSize = 11.sp
+                        fontSize = 12.sp
                     )
+                    val targetStarred = (focusedDrawerChannel ?: currentChannel)?.id in favoriteIds
                     Icon(
-                        imageVector = if (currentChannel?.id in favoriteIds) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        imageVector = if (targetStarred) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                         contentDescription = null,
-                        tint = CinemaTextMuted,
-                        modifier = Modifier.size(13.dp)
+                        tint = if (targetStarred) CinemaGold else CinemaTextMuted,
+                        modifier = Modifier.size(14.dp)
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LiveQuickControlPill(
+    label: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .height(34.dp)
+            .tvFocusScale(focused = focused, focusedScale = 1.03f)
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                when {
+                    focused -> Color.White
+                    active -> CinemaGlassActive
+                    else -> CinemaGlassPill
+                }
+            )
+            .border(
+                width = 0.75.dp,
+                color = if (active && !focused) Color.White.copy(alpha = 0.28f) else Color.Transparent,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 8.dp)
+    ) {
+        Text(
+            text = label,
+            color = when {
+                focused -> CinemaBackground
+                active -> CinemaTextPrimary
+                else -> CinemaTextSecondary
+            },
+            fontSize = 12.sp,
+            fontWeight = if (focused || active) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

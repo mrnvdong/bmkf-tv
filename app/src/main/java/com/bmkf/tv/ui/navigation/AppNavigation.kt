@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -82,10 +85,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+// Unified 1-to-5 Tab Order matching BMK TV Home (`Trang chủ · Truyền hình · Phim · Thể thao · Thư viện`)!
 enum class TvNavTab(val label: String) {
     HOME("Trang chủ"),
-    MOVIES("Phim"),
     LIVE_TV("Truyền hình"),
+    MOVIES("Phim"),
     SPORT_TV("Thể thao"),
     LIBRARY("Thư viện"),
     SETTINGS("Cài đặt")
@@ -125,6 +129,8 @@ fun BmkfTvRoot(
     var activeKickoffBanner by remember { mutableStateOf<SportReminderEntry?>(null) }
 
     var voiceState by remember { mutableStateOf(VoiceUiState(lanBridgeUrl = preferredRemoteUrl)) }
+    // Isolated float state for 20fps RMS callbacks -> ZERO root-shell recompositions while speaking!
+    var voiceRmsLevel by remember { mutableFloatStateOf(0f) }
     var autoExecuteJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(preferredRemoteUrl) {
@@ -410,10 +416,11 @@ fun BmkfTvRoot(
                     statusHint = "Nói “Mở VTV3”, “Tìm phim…”, “Xem bóng đá”, “Mở Thư viện”"
                 )
             },
-            onRmsChanged = { level -> voiceState = voiceState.copy(audioLevel = level) },
+            onRmsChanged = { level -> voiceRmsLevel = level },
             onPartial = { partial -> voiceState = voiceState.copy(partialText = partial) },
             onResult = { finalTranscript -> handleRecognizedTranscript(finalTranscript, voiceRecognizerRef) },
             onError = { errMsg ->
+                voiceRmsLevel = 0f
                 voiceState = voiceState.copy(isListening = false, errorText = errMsg, audioLevel = 0f)
             }
         ).also { voiceRecognizerRef = it }
@@ -750,7 +757,12 @@ fun BmkfTvRoot(
             }
 
             else -> {
-                Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .focusRequester(contentFocusRequester)
+                        .focusGroup()
+                ) {
                     when (currentTab) {
                         TvNavTab.HOME -> HomeScreen(
                             app = app,
@@ -994,6 +1006,7 @@ fun BmkfTvRoot(
         Box(modifier = Modifier.fillMaxSize().zIndex(20f)) {
             VoiceCommandOverlay(
                 state = voiceState,
+                audioLevelProvider = { voiceRmsLevel },
                 onRetryListen = { openVoiceOverlay() },
                 onExecuteMatchedNow = {
                     voiceState.matchedIntent?.let { executeIntent(it, voiceRecognizer) }

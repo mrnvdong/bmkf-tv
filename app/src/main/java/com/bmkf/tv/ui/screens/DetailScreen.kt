@@ -1,7 +1,5 @@
 package com.bmkf.tv.ui.screens
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,8 +10,6 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,7 +23,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -49,7 +44,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,18 +61,23 @@ import com.bmkf.tv.ui.components.HorizontalPillRowFade
 import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.TvFilterChip
 import com.bmkf.tv.ui.components.normalizeEpisodeLabel
+import com.bmkf.tv.ui.components.normalizeLanguageLabel
 import com.bmkf.tv.ui.components.normalizeYearLabel
 import com.bmkf.tv.ui.components.prettifyCardTitle
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
+import com.bmkf.tv.ui.components.tvFocusScale
 import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
+import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlassActive
 import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGold
+import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import com.bmkf.tv.ui.theme.TvTypography
 import kotlinx.coroutines.delay
 
 private fun cleanUserFacingServerName(raw: String): String {
@@ -93,10 +92,22 @@ private fun cleanUserFacingServerName(raw: String): String {
     return s.ifBlank { "Mặc định" }
 }
 
-private const val EPISODE_CHUNK_SIZE = 40
+private fun formatCompactEpisodeGridLabel(raw: String, fallbackNum: Int): String {
+    val clean = raw.trim()
+    val pureNum = Regex("""^(?:Tập|Tap|Ep\.?|Episode)?\s*0*(\d{1,4})$""", RegexOption.IGNORE_CASE)
+        .find(clean)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    return if (pureNum != null) {
+        "Tập ${pureNum.toString().padStart(2, '0')}"
+    } else {
+        normalizeEpisodeLabel(clean).ifBlank { "Tập ${fallbackNum.toString().padStart(2, '0')}" }
+    }
+}
+
+private const val EPISODE_GRID_COLS = 8
+private const val EPISODE_CHUNK_SIZE = 48
 private val EpisodeTileShape = RoundedCornerShape(10.dp)
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DetailScreen(
     movie: MovieItem,
@@ -107,6 +118,7 @@ fun DetailScreen(
 ) {
     val favorites by repository.storage.favorites.collectAsState()
     val history by repository.storage.history.collectAsState()
+    val settings by repository.storage.settings.collectAsState()
     val speedSnap by MovieSpeedRegistry.snapshot.collectAsState()
 
     val isFav = remember(favorites, movie) { favorites.any { it.uniqueKey == movie.uniqueKey } }
@@ -184,32 +196,42 @@ fun DetailScreen(
                     episodes.subList(chunkStart, (chunkStart + EPISODE_CHUNK_SIZE).coerceAtMost(episodes.size))
                 }
 
-                val backdropArt = d.item.backdropUrl.ifBlank { movie.backdropUrl }.ifBlank { d.item.posterUrl.ifBlank { movie.posterUrl } }
+                val backdropArt = d.item.backdropUrl
+                    .ifBlank { movie.backdropUrl }
+                    .ifBlank { d.item.posterUrl.ifBlank { movie.posterUrl } }
+
                 AppleTvHeroBackdrop(
                     imageUrl = backdropArt,
                     fallbackTint = Color(0xFF1A1F33),
-                    dimmed = isScrolledDown
+                    dimmed = isScrolledDown,
+                    stageHeight = 330.dp
                 )
 
                 CompositionLocalProvider(LocalBringIntoViewSpec provides verticalSpec) {
                     LazyColumn(
                         state = detailListState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 42.dp, bottom = 36.dp),
+                        contentPadding = PaddingValues(top = 38.dp, bottom = 36.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        item(key = "detail_hero_stage") {
+                        item(key = "detail_hero_stage", contentType = "hero") {
                             Column(
                                 modifier = Modifier
-                                    .fillMaxWidth(0.72f)
+                                    .fillMaxWidth(0.65f)
                                     .padding(start = 40.dp, end = 24.dp)
                             ) {
-                                if (d.genres.isNotEmpty()) {
+                                val eyebrow = remember(d.genres, d.countries) {
+                                    (d.countries.take(1) + d.genres.take(3))
+                                        .filter { it.isNotBlank() }
+                                        .distinct()
+                                        .joinToString("  •  ")
+                                }
+                                if (eyebrow.isNotBlank()) {
                                     Text(
-                                        text = d.genres.take(3).joinToString("  •  "),
-                                        color = CinemaTextSecondary.copy(alpha = 0.80f),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        text = eyebrow,
+                                        color = CinemaTextSecondary.copy(alpha = 0.84f),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -219,11 +241,11 @@ fun DetailScreen(
                                 Text(
                                     text = prettifyCardTitle(d.item.title.ifBlank { movie.title }),
                                     color = Color.White,
-                                    fontSize = 30.sp,
+                                    fontSize = TvTypography.HeroTitle,
+                                    lineHeight = TvTypography.HeroTitleLineHeight,
                                     fontWeight = FontWeight.ExtraBold,
                                     letterSpacing = (-0.5).sp,
                                     maxLines = 2,
-                                    lineHeight = 35.sp,
                                     overflow = TextOverflow.Ellipsis
                                 )
 
@@ -240,6 +262,9 @@ fun DetailScreen(
 
                                 Spacer(Modifier.height(8.dp))
 
+                                val cleanLang = remember(d.item.lang, movie.lang) {
+                                    normalizeLanguageLabel(d.item.lang.ifBlank { movie.lang })
+                                }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -247,7 +272,12 @@ fun DetailScreen(
                                     AppleTvFormatBadge(
                                         text = if (d.item.quality.contains("4K", true)) "4K" else "HD"
                                     )
-                                    AppleTvFormatBadge(text = "CC")
+                                    if (cleanLang.isNotBlank()) {
+                                        AppleTvFormatBadge(text = cleanLang)
+                                    }
+                                    if (settings.aiAutoTranslateSubtitles) {
+                                        AppleTvFormatBadge(text = "AI SUB")
+                                    }
                                     if (d.item.rating.isNotBlank() && d.item.rating != "0" && d.item.rating != "0.0") {
                                         Text(
                                             text = "★ ${d.item.rating}",
@@ -261,13 +291,13 @@ fun DetailScreen(
                                             normalizeYearLabel(d.item.year).takeIf { it.isNotBlank() },
                                             d.runtime.takeIf { it.isNotBlank() },
                                             d.status.takeIf { it.isNotBlank() }?.let(::normalizeEpisodeLabel),
-                                            d.genres.take(3).joinToString(", ").takeIf { it.isNotBlank() }
+                                            if (servers.size > 1) "${servers.size} máy chủ" else null
                                         ).joinToString("  ·  ")
                                     }
                                     if (metaLine.isNotBlank()) {
                                         Text(
                                             text = metaLine,
-                                            color = CinemaTextPrimary.copy(alpha = 0.88f),
+                                            color = CinemaTextPrimary.copy(alpha = 0.90f),
                                             fontSize = 12.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
@@ -282,7 +312,7 @@ fun DetailScreen(
                                         text = d.description,
                                         color = CinemaTextSecondary,
                                         fontSize = 13.sp,
-                                        lineHeight = 18.sp,
+                                        lineHeight = 18.5.sp,
                                         maxLines = 3,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -295,16 +325,17 @@ fun DetailScreen(
                                     d.cast.filter { it.isNotBlank() && !it.contains("Đang cập nhật", true) && !it.equals("N/A", true) }
                                 }
                                 if (cleanDirectors.isNotEmpty() || cleanCast.isNotEmpty()) {
-                                    Spacer(Modifier.height(5.dp))
+                                    Spacer(Modifier.height(6.dp))
                                     val credits = buildList {
                                         if (cleanDirectors.isNotEmpty()) add("Đạo diễn: ${cleanDirectors.take(2).joinToString(", ")}")
-                                        if (cleanCast.isNotEmpty()) add("Diễn viên: ${cleanCast.take(4).joinToString(", ")}")
+                                        if (cleanCast.isNotEmpty()) add("Diễn viên: ${cleanCast.take(5).joinToString(", ")}")
                                     }.joinToString("  ·  ")
                                     Text(
                                         text = credits,
                                         color = CinemaTextMuted,
-                                        fontSize = 11.5.sp,
-                                        maxLines = 1,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.sp,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -363,24 +394,17 @@ fun DetailScreen(
                                         icon = Icons.Rounded.Search,
                                         onClick = { onSearchOtherSources(prettifyCardTitle(d.item.title.ifBlank { movie.title })) }
                                     )
-
-                                    AppleGlassButton(
-                                        text = "Đóng",
-                                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                                        onClick = onBack
-                                    )
                                 }
                             }
                         }
 
-                        // 2. Speed-Sorted Audio / Quality Server Selector (with live Note 8 Mbps badges!)
                         if (servers.size > 1) {
-                            item(key = "detail_servers") {
+                            item(key = "detail_servers", contentType = "servers") {
                                 Column {
                                     Text(
-                                        text = "Máy chủ & Chất lượng (đã xếp ưu tiên tốc độ cao nhất)",
+                                        text = "Máy chủ & Âm thanh (đã xếp ưu tiên tốc độ cao nhất)",
                                         color = CinemaTextSecondary,
-                                        fontSize = 13.5.sp,
+                                        fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 40.dp)
                                     )
@@ -431,66 +455,95 @@ fun DetailScreen(
                             }
                         }
 
-                        // 3. Episode Selector
                         if (episodes.size > 1) {
-                            if (totalChunks > 1) {
-                                item(key = "detail_ep_chunks") {
-                                    CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
-                                        LazyRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentPadding = PaddingValues(horizontal = 40.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            items(totalChunks, key = { "chunk_$it" }) { chunkIdx ->
-                                                val startNum = chunkIdx * EPISODE_CHUNK_SIZE + 1
-                                                val endNum = ((chunkIdx + 1) * EPISODE_CHUNK_SIZE).coerceAtMost(episodes.size)
-                                                TvFilterChip(
-                                                    label = "Tập $startNum – $endNum",
-                                                    selected = chunkIdx == safeChunkIdx,
-                                                    onClick = { selectedChunkIdx = chunkIdx }
-                                                )
+                            item(key = "detail_ep_header", contentType = "ep_header") {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 40.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Danh sách tập (${episodes.size} tập)",
+                                            color = CinemaTextPrimary,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        if (matchedResumeIdx >= 0) {
+                                            Text(
+                                                text = "● Đang xem dở: ${normalizeEpisodeLabel(episodes[matchedResumeIdx].name)}",
+                                                color = CinemaLiveGreen,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                    if (totalChunks > 1) {
+                                        Spacer(Modifier.height(8.dp))
+                                        CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
+                                            LazyRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentPadding = PaddingValues(horizontal = 40.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                items(totalChunks, key = { "chunk_$it" }) { chunkIdx ->
+                                                    val startNum = chunkIdx * EPISODE_CHUNK_SIZE + 1
+                                                    val endNum = ((chunkIdx + 1) * EPISODE_CHUNK_SIZE).coerceAtMost(episodes.size)
+                                                    TvFilterChip(
+                                                        label = "Tập $startNum – $endNum",
+                                                        selected = chunkIdx == safeChunkIdx,
+                                                        onClick = { selectedChunkIdx = chunkIdx }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            item(key = "detail_episodes_grid") {
-                                Column(modifier = Modifier.padding(horizontal = 40.dp)) {
-                                    Text(
-                                        text = "Danh sách tập (${episodes.size} tập)",
-                                        color = CinemaTextSecondary,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        chunkEpisodes.forEachIndexed { localIdx, ep ->
-                                            val globalIdx = chunkStart + localIdx
-                                            val isResumeTarget = globalIdx == matchedResumeIdx
-                                            EpisodePillTile(
-                                                label = normalizeEpisodeLabel(ep.name),
-                                                active = isResumeTarget,
-                                                onClick = {
-                                                    val resumeMs = if (isResumeTarget && savedProgress != null) {
-                                                        savedProgress.positionMs
-                                                    } else 0L
-                                                    onPlay(
-                                                        PlayerLaunchPayload(
-                                                            movie = d.item,
-                                                            servers = servers,
-                                                            initialServerIndex = safeServerIdx,
-                                                            initialEpisodeIndex = globalIdx,
-                                                            resumePositionMs = resumeMs,
-                                                            imdbId = d.imdbId
-                                                        )
+                            val epRows = chunkEpisodes.chunked(EPISODE_GRID_COLS)
+                            itemsIndexed(
+                                items = epRows,
+                                key = { rIdx, _ -> "ep_row_${safeServerIdx}_${safeChunkIdx}_$rIdx" },
+                                contentType = { _, _ -> "ep_grid_row_8col" }
+                            ) { rIdx, rowItems ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 40.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    rowItems.forEachIndexed { colIdx, ep ->
+                                        val globalIdx = chunkStart + rIdx * EPISODE_GRID_COLS + colIdx
+                                        val isResumeTarget = globalIdx == matchedResumeIdx
+                                        val isWatchedBeforeResume = matchedResumeIdx > 0 && globalIdx < matchedResumeIdx
+                                        EpisodeGridTile(
+                                            label = formatCompactEpisodeGridLabel(ep.name, globalIdx + 1),
+                                            active = isResumeTarget,
+                                            watched = isWatchedBeforeResume,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                val resumeMs = if (isResumeTarget && savedProgress != null) {
+                                                    savedProgress.positionMs
+                                                } else 0L
+                                                onPlay(
+                                                    PlayerLaunchPayload(
+                                                        movie = d.item,
+                                                        servers = servers,
+                                                        initialServerIndex = safeServerIdx,
+                                                        initialEpisodeIndex = globalIdx,
+                                                        resumePositionMs = resumeMs,
+                                                        imdbId = d.imdbId
                                                     )
-                                                }
-                                            )
-                                        }
+                                                )
+                                            }
+                                        )
+                                    }
+                                    val emptySlots = EPISODE_GRID_COLS - rowItems.size
+                                    repeat(emptySlots) {
+                                        Spacer(modifier = Modifier.weight(1f))
                                     }
                                 }
                             }
@@ -503,18 +556,15 @@ fun DetailScreen(
 }
 
 @Composable
-private fun EpisodePillTile(
+private fun EpisodeGridTile(
     label: String,
     active: Boolean,
+    watched: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1.0f,
-        animationSpec = tween(durationMillis = 100),
-        label = "epScale"
-    )
 
     val bg = when {
         focused -> Color.White
@@ -524,39 +574,44 @@ private fun EpisodePillTile(
     val textColor = when {
         focused -> CinemaBackground
         active -> Color.White
-        else -> CinemaTextSecondary
+        watched -> CinemaTextMuted
+        else -> CinemaTextPrimary.copy(alpha = 0.92f)
     }
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+        modifier = modifier
+            .height(38.dp)
+            .tvFocusScale(focused = focused, focusedScale = 1.045f, durationMillis = 85)
             .clip(EpisodeTileShape)
             .background(bg)
-            .then(
-                when {
-                    focused -> Modifier.border(1.5.dp, Color.White, EpisodeTileShape)
-                    active -> Modifier.border(1.25.dp, CinemaActiveRim, EpisodeTileShape)
-                    else -> Modifier
-                }
+            .border(
+                width = when {
+                    focused -> 2.dp
+                    active -> 1.25.dp
+                    else -> 0.75.dp
+                },
+                color = when {
+                    focused -> Color.White
+                    active -> CinemaActiveRim
+                    else -> CinemaBorderSubtle
+                },
+                shape = EpisodeTileShape
             )
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 15.dp, vertical = 8.dp)
+            .padding(horizontal = 6.dp)
     ) {
         Text(
-            text = label,
+            text = if (active && !focused) "● $label" else label,
             color = textColor,
-            fontSize = 12.5.sp,
+            fontSize = 13.sp,
             fontWeight = if (focused || active) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,16 +42,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.bmkf.tv.data.model.VoiceUiState
 import com.bmkf.tv.data.voice.QrCodeGenerator
-import com.bmkf.tv.ui.theme.CinemaBackground
-import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGlassStrong
 import com.bmkf.tv.ui.theme.CinemaLiveGreen
@@ -59,6 +62,7 @@ import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import com.bmkf.tv.ui.theme.CinemaVoiceBlue
+import kotlinx.coroutines.delay
 
 private val WAVE_WEIGHTS = floatArrayOf(0.45f, 0.9f, 1.0f, 0.75f, 0.5f)
 private val SiriWaveColors = listOf(
@@ -71,14 +75,14 @@ private val SiriWaveColors = listOf(
 
 /**
  * Siri-style Floating Vietnamese Voice Dock:
- * - Preserves dimmed Home context behind scrim
- * - Stacks Intent Match Card cleanly ABOVE Voice Dock (16.dp gap — zero overlap!)
- * - Runs countdown animation locally via Animatable (zero 20fps root recompositions)
- * - Includes built-in QR code for Phone-Mic HTTPS/LAN Bridge so IR-only remotes work effortlessly.
+ * - Preserves dimmed context behind scrim (`nonFocusableTap` so D-Pad focus stays inside Voice buttons).
+ * - Uses pure Draw-phase `Canvas` for `VoiceWaveBars` reading `audioLevelProvider()` -> ZERO layout thrash
+ *   and ZERO 20fps root recompositions!
  */
 @Composable
 fun VoiceCommandOverlay(
     state: VoiceUiState,
+    audioLevelProvider: () -> Float = { state.audioLevel },
     onRetryListen: () -> Unit,
     onExecuteMatchedNow: () -> Unit,
     onDismiss: () -> Unit
@@ -88,33 +92,34 @@ fun VoiceCommandOverlay(
         state.lanBridgeUrl?.let { QrCodeGenerator.generate(it, sizePx = 160) }
     }
 
-    LaunchedEffect(state.visible, state.matchedIntent != null) {
-        if (state.visible) {
-            kotlinx.coroutines.delay(50L)
-            runCatching { primaryFocusRequester.requestFocus() }
-        }
+    if (!state.visible) return
+
+    LaunchedEffect(state.matchedIntent != null) {
+        delay(50L)
+        runCatching { primaryFocusRequester.requestFocus() }
     }
 
-    AnimatedVisibility(
-        visible = state.visible,
-        enter = fadeIn(),
-        exit = fadeOut(),
-        modifier = Modifier.fillMaxSize()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xCC07080C))
+                .nonFocusableTap { onDismiss() }
                 .padding(horizontal = 40.dp, vertical = 26.dp),
             contentAlignment = Alignment.BottomCenter
         ) {
-            // Strictly stacked column so Intent Match Card NEVER overlaps Voice Dock!
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // 1. Instant Intent Match Card (stacked cleanly above dock)
                 AnimatedVisibility(
                     visible = state.matchedIntent != null,
                     enter = fadeIn() + slideInVertically { it / 3 },
@@ -126,6 +131,7 @@ fun VoiceCommandOverlay(
                             .clip(RoundedCornerShape(22.dp))
                             .background(CinemaGlassStrong)
                             .border(0.75.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(22.dp))
+                            .nonFocusableTap { }
                             .padding(horizontal = 22.dp, vertical = 16.dp)
                     ) {
                         Row(
@@ -225,18 +231,17 @@ fun VoiceCommandOverlay(
                     }
                 }
 
-                // 2. tvOS Siri Floating Frosted-Glass Pill + QR Phone-Mic Bridge
                 Row(
                     modifier = Modifier
                         .fillMaxWidth(0.92f)
                         .clip(RoundedCornerShape(26.dp))
                         .background(CinemaGlassStrong)
                         .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(26.dp))
+                        .nonFocusableTap { }
                         .padding(horizontal = 22.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                    // Left: Luminous Apple Blue / Charcoal Mic Circle
                     Box(
                         modifier = Modifier
                             .size(54.dp)
@@ -255,7 +260,6 @@ fun VoiceCommandOverlay(
                         )
                     }
 
-                    // Center: Transcript, status & quick hints
                     Column(modifier = Modifier.weight(1f)) {
                         val headline = when {
                             state.finalText.isNotBlank() -> "“${state.finalText}”"
@@ -278,7 +282,7 @@ fun VoiceCommandOverlay(
                                 modifier = Modifier.weight(1f, fill = false)
                             )
                             if (state.isListening) {
-                                VoiceWaveBars(level = state.audioLevel)
+                                VoiceWaveBars(levelProvider = audioLevelProvider)
                             }
                         }
 
@@ -331,7 +335,6 @@ fun VoiceCommandOverlay(
                         }
                     }
 
-                    // Right: Borderless QR Phone-Mic Fallback Bridge
                     if (qrBitmap != null && !state.lanBridgeUrl.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
@@ -394,7 +397,7 @@ fun VoiceCommandOverlay(
                                 Text(
                                     text = shortDisplayUrl,
                                     color = CinemaVoiceBlue,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
@@ -409,20 +412,21 @@ fun VoiceCommandOverlay(
 }
 
 @Composable
-private fun VoiceWaveBars(level: Float) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.height(20.dp)
-    ) {
+private fun VoiceWaveBars(levelProvider: () -> Float) {
+    Canvas(modifier = Modifier.size(width = 27.dp, height = 20.dp)) {
+        val level = levelProvider().coerceIn(0f, 1f)
+        val barWidthPx = 3.dp.toPx()
+        val gapPx = 3.dp.toPx()
+        val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
         WAVE_WEIGHTS.forEachIndexed { idx, w ->
-            val h = (6f + 14f * (0.25f + level * 0.75f) * w).dp
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height(h)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(SiriWaveColors.getOrElse(idx) { CinemaVoiceBlue })
+            val barHeightPx = (6f + 14f * (0.25f + level * 0.75f) * w).dp.toPx()
+            val x = idx * (barWidthPx + gapPx)
+            val y = (size.height - barHeightPx) / 2f
+            drawRoundRect(
+                color = SiriWaveColors.getOrElse(idx) { CinemaVoiceBlue },
+                topLeft = Offset(x, y),
+                size = Size(barWidthPx, barHeightPx),
+                cornerRadius = radius
             )
         }
     }

@@ -1,8 +1,6 @@
 package com.bmkf.tv.ui.components
 
 import android.view.KeyEvent
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,7 +32,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -61,13 +58,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class ParentalPinMode {
-    /** Verify existing 4-digit PIN to turn OFF `hideAdultContent`. */
     UNLOCK_ADULT,
-    /** First-time 4-digit PIN setup + immediately turn OFF `hideAdultContent`. */
     SETUP_AND_UNLOCK,
-    /** First-time 4-digit PIN setup while keeping `hideAdultContent = true`. */
     SETUP_ONLY,
-    /** Verify existing PIN -> enter new 4-digit PIN -> confirm new 4-digit PIN. */
     CHANGE_PIN
 }
 
@@ -77,7 +70,7 @@ private enum class PinWizardStep {
     CONFIRM_NEW
 }
 
-private val PinSheetShape = RoundedCornerShape(20.dp)
+private val PinSheetShape = RoundedCornerShape(22.dp)
 private val PinSlotShape = RoundedCornerShape(12.dp)
 private val PinKeyShape = RoundedCornerShape(12.dp)
 private val PinBadgeShape = RoundedCornerShape(6.dp)
@@ -92,7 +85,7 @@ fun ParentalPinDialog(
 ) {
     val scope = rememberCoroutineScope()
     val firstKeyFocusRequester = remember { FocusRequester() }
-    val backdropInteraction = remember { MutableInteractionSource() }
+    val cancelKeyFocusRequester = remember { FocusRequester() }
 
     var step by remember(mode) {
         mutableStateOf(
@@ -111,13 +104,22 @@ fun ParentalPinDialog(
     var lockoutSeconds by remember {
         mutableIntStateOf(ParentalPinManager.defaultTracker.remainingLockoutSeconds())
     }
+    val isLockedOut = lockoutSeconds > 0
+    var initialFocused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isLockedOut) {
         delay(45L)
-        runCatching { firstKeyFocusRequester.requestFocus() }
+        runCatching {
+            if (isLockedOut) {
+                cancelKeyFocusRequester.requestFocus()
+            } else if (!initialFocused) {
+                initialFocused = true
+                firstKeyFocusRequester.requestFocus()
+            }
+        }
     }
 
-    LaunchedEffect(lockoutSeconds > 0) {
+    LaunchedEffect(isLockedOut) {
         while (lockoutSeconds > 0) {
             delay(500L)
             lockoutSeconds = ParentalPinManager.defaultTracker.remainingLockoutSeconds()
@@ -221,7 +223,7 @@ fun ParentalPinDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(CinemaBackground.copy(alpha = 0.86f))
-                .clickable(interactionSource = backdropInteraction, indication = null) { onDismiss() }
+                .nonFocusableTap { onDismiss() }
                 .onPreviewKeyEvent { ev ->
                     val native = ev.nativeKeyEvent
                     if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
@@ -238,6 +240,10 @@ fun ParentalPinDialog(
                             deleteLastDigit()
                             true
                         }
+                        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                            onDismiss()
+                            true
+                        }
                         else -> false
                     }
                 },
@@ -245,14 +251,11 @@ fun ParentalPinDialog(
         ) {
             Column(
                 modifier = Modifier
-                    .width(420.dp)
+                    .width(428.dp)
                     .clip(PinSheetShape)
                     .background(CinemaGlassStrong)
                     .border(1.25.dp, CinemaActiveRim, PinSheetShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { /* Consume clicks inside sheet */ }
+                    .nonFocusableTap { }
                     .padding(horizontal = 26.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -267,7 +270,7 @@ fun ParentalPinDialog(
                     Text(
                         text = "KHÓA TRẺ EM · PIN 4 SỐ",
                         color = CinemaLiveGreen,
-                        fontSize = 10.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.5.sp
                     )
@@ -292,7 +295,6 @@ fun ParentalPinDialog(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                // 4 Masked Passcode Indicator Slots
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -300,7 +302,7 @@ fun ParentalPinDialog(
                 ) {
                     for (idx in 0 until ParentalPinManager.PIN_LENGTH) {
                         val isFilled = idx < digits.length
-                        val isActiveSlot = idx == digits.length && lockoutSeconds == 0
+                        val isActiveSlot = idx == digits.length && !isLockedOut
                         Box(
                             modifier = Modifier
                                 .size(width = 50.dp, height = 48.dp)
@@ -329,29 +331,27 @@ fun ParentalPinDialog(
                     }
                 }
 
-                // Live Error / Brute-Force Cooldown Feedback Line
                 val feedbackText = when {
-                    lockoutSeconds > 0 ->
+                    isLockedOut ->
                         "Nhập sai quá 5 lần · Tạm khóa trong ${lockoutSeconds}s"
                     errorMessage != null -> errorMessage
                     else -> "Dùng phím điều hướng hoặc phím số trên Remote để nhập"
                 }
                 val feedbackColor = when {
-                    lockoutSeconds > 0 -> CinemaGold
+                    isLockedOut -> CinemaGold
                     errorMessage != null -> CinemaLiveRed
                     else -> CinemaTextMuted
                 }
                 Text(
                     text = feedbackText.orEmpty(),
                     color = feedbackColor,
-                    fontSize = 11.5.sp,
-                    fontWeight = if (errorMessage != null || lockoutSeconds > 0) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 12.sp,
+                    fontWeight = if (errorMessage != null || isLockedOut) FontWeight.Bold else FontWeight.Medium,
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                // 3x4 tvOS Passcode Keypad Grid
                 Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -369,15 +369,18 @@ fun ParentalPinDialog(
                         ) {
                             rowKeys.forEachIndexed { cIdx, keyLabel ->
                                 val isDigit = keyLabel.length == 1 && keyLabel[0].isDigit()
-                                val keyMod = if (rIdx == 0 && cIdx == 0) {
-                                    Modifier.weight(1f).focusRequester(firstKeyFocusRequester)
-                                } else {
-                                    Modifier.weight(1f)
+                                val keyMod = when {
+                                    rIdx == 0 && cIdx == 0 ->
+                                        Modifier.weight(1f).focusRequester(firstKeyFocusRequester)
+                                    keyLabel == "Hủy" ->
+                                        Modifier.weight(1f).focusRequester(cancelKeyFocusRequester)
+                                    else ->
+                                        Modifier.weight(1f)
                                 }
                                 PinKeypadButton(
                                     label = keyLabel,
                                     isAction = !isDigit,
-                                    enabled = if (keyLabel == "Hủy") true else lockoutSeconds == 0,
+                                    enabled = if (keyLabel == "Hủy") true else !isLockedOut,
                                     modifier = keyMod,
                                     onClick = {
                                         when (keyLabel) {
@@ -406,11 +409,6 @@ private fun PinKeypadButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1.0f,
-        animationSpec = tween(durationMillis = 85),
-        label = "pinKeyScale"
-    )
 
     val bg = when {
         focused -> Color.White
@@ -419,7 +417,7 @@ private fun PinKeypadButton(
     }
     val textColor = when {
         focused -> CinemaBackground
-        !enabled -> CinemaTextMuted.copy(alpha = 0.45f)
+        !enabled -> CinemaTextMuted.copy(alpha = 0.42f)
         isAction -> CinemaTextSecondary
         else -> CinemaTextPrimary
     }
@@ -428,11 +426,7 @@ private fun PinKeypadButton(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .height(44.dp)
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.04f, durationMillis = 85)
             .clip(PinKeyShape)
             .background(bg)
             .border(

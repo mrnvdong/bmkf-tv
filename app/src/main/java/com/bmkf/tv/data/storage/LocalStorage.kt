@@ -24,6 +24,7 @@ import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.SportReminderEntry
 import com.bmkf.tv.data.model.WatchHistoryEntry
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.source.AdultContentFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -62,6 +63,9 @@ class LocalStorage(context: Context) {
 
     private val _recentChannelIds = MutableStateFlow(loadRecentChannelIds())
     val recentChannelIds: StateFlow<List<String>> = _recentChannelIds.asStateFlow()
+
+    private val _recentSearches = MutableStateFlow(loadRecentSearches())
+    val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
 
     private val _sportReminders = MutableStateFlow(loadSportReminders())
     val sportReminders: StateFlow<List<SportReminderEntry>> = _sportReminders.asStateFlow()
@@ -268,6 +272,63 @@ class LocalStorage(context: Context) {
         }
     }
 
+    fun removeSportReminder(matchKey: String) {
+        val snapshot = synchronized(stateLock) {
+            val next = _sportReminders.value.filterNot { it.matchKey == matchKey }
+            _sportReminders.value = next
+            next
+        }
+        ioScope.launch {
+            prefs.edit().putString(KEY_SPORT_REMINDERS, HttpClient.json.encodeToString(snapshot)).apply()
+        }
+    }
+
+    fun clearSportReminders() {
+        synchronized(stateLock) {
+            _sportReminders.value = emptyList()
+        }
+        ioScope.launch {
+            prefs.edit().remove(KEY_SPORT_REMINDERS).apply()
+        }
+    }
+
+    fun addRecentSearch(rawQuery: String) {
+        val clean = rawQuery.trim().replace(Regex("\\s+"), " ")
+        if (clean.length < 2) return
+        if (AdultContentFilter.isExplicitAdultSearchQuery(clean) || AdultContentFilter.isAdultText(clean)) {
+            return
+        }
+        val snapshot = synchronized(stateLock) {
+            val next = (listOf(clean) + _recentSearches.value.filterNot { it.equals(clean, ignoreCase = true) })
+                .take(MAX_RECENT_SEARCHES)
+            _recentSearches.value = next
+            next
+        }
+        ioScope.launch {
+            prefs.edit().putString(KEY_RECENT_SEARCHES, HttpClient.json.encodeToString(snapshot)).apply()
+        }
+    }
+
+    fun removeRecentSearch(query: String) {
+        val snapshot = synchronized(stateLock) {
+            val next = _recentSearches.value.filterNot { it.equals(query.trim(), ignoreCase = true) }
+            _recentSearches.value = next
+            next
+        }
+        ioScope.launch {
+            prefs.edit().putString(KEY_RECENT_SEARCHES, HttpClient.json.encodeToString(snapshot)).apply()
+        }
+    }
+
+    fun clearRecentSearches() {
+        synchronized(stateLock) {
+            _recentSearches.value = emptyList()
+        }
+        ioScope.launch {
+            prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
+        }
+    }
+
     fun clearHistory() {
         synchronized(stateLock) {
             _history.value = emptyList()
@@ -334,6 +395,13 @@ class LocalStorage(context: Context) {
             .filter { it.kickoffEpochMs <= 0L || it.kickoffEpochMs > now - 3L * 3600_000L }
     }
 
+    private fun loadRecentSearches(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_SEARCHES, null) ?: return emptyList()
+        return runCatching { HttpClient.json.decodeFromString<List<String>>(raw) }
+            .getOrDefault(emptyList())
+            .take(MAX_RECENT_SEARCHES)
+    }
+
     private fun randomHex(byteCount: Int): String {
         val bytes = ByteArray(byteCount)
         SecureRandom().nextBytes(bytes)
@@ -367,11 +435,13 @@ class LocalStorage(context: Context) {
         private const val KEY_FAV_CHANNELS = "fav_channels_v1"
         private const val KEY_LAST_CHANNEL_ID = "last_channel_id_v1"
         private const val KEY_RECENT_CHANNELS = "recent_channels_v1"
+        private const val KEY_RECENT_SEARCHES = "recent_searches_v1"
         private const val KEY_REMOTE_ROOM = "tv_remote_room_v1"
         private const val KEY_REMOTE_TOKEN = "tv_remote_token_v1"
         private const val KEY_SPORT_REMINDERS = "sport_reminders_v1"
         private const val MAX_HISTORY = 40
         private const val MAX_RECENT_CHANNELS = 8
+        private const val MAX_RECENT_SEARCHES = 8
         private const val CURRENT_SCHEMA_VERSION = 13
 
         internal fun enforceColdBootFamilyLock(settings: AppSettings): AppSettings {

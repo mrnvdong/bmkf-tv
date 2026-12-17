@@ -1,7 +1,6 @@
 package com.bmkf.tv.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,28 +24,40 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
+import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlassActive
 import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGlassRim
+import com.bmkf.tv.ui.theme.CinemaGlassStrong
+import com.bmkf.tv.ui.theme.CinemaLiveRed
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import com.bmkf.tv.ui.theme.TvRadius
+import com.bmkf.tv.ui.theme.TvTypography
+import kotlinx.coroutines.delay
 
 private val BadgeShape = RoundedCornerShape(6.dp)
 private val PillShape = RoundedCornerShape(50)
@@ -69,7 +80,7 @@ fun SourceBadge(
         Text(
             text = if (compact) source.shortLabel else source.displayName,
             color = accent,
-            fontSize = if (compact) 10.sp else 11.sp,
+            fontSize = if (compact) 10.5.sp else 11.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )
@@ -79,7 +90,7 @@ fun SourceBadge(
 /**
  * Studio Apple TV+ Capsule Action Button:
  * - Pure solid white (#FFFFFF) belongs STRICTLY to D-Pad focus.
- * - Scale read purely inside `graphicsLayer` (Draw phase only -> ZERO recomposition per animation frame!).
+ * - Uses conditional `tvFocusScale` -> zero offscreen hardware RenderNodes when idle!
  */
 @Composable
 fun TvActionButton(
@@ -92,11 +103,6 @@ fun TvActionButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1.0f,
-        animationSpec = tween(durationMillis = 100),
-        label = "tvBtnScale"
-    )
 
     val isIconOnly = label.isEmpty()
     val shape = if (isIconOnly) CircleShape else PillShape
@@ -118,11 +124,7 @@ fun TvActionButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
         modifier = modifier
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.045f)
             .clip(shape)
             .background(bg)
             .border(1.dp, borderColor, shape)
@@ -149,7 +151,7 @@ fun TvActionButton(
             Text(
                 text = label,
                 color = contentColor,
-                fontSize = 13.5.sp,
+                fontSize = TvTypography.PillLabel,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -161,9 +163,8 @@ fun TvActionButton(
 /**
  * Unmistakable 3-State Apple TV Filter Capsule:
  * 1. Focused -> Solid Crisp White (`#FFFFFF`) + Dark Obsidian Ink (`#07080C`)
- * 2. Selected (unfocused) -> Elevated Slate (`#28324A`) + `1.25dp` Luminous Rim + White Text + Crisp Dot
+ * 2. Selected (unfocused) -> Elevated Slate (`#28324A`) + `1.25dp` Luminous Rim + White Text
  * 3. Unselected (unfocused) -> Smoked Translucent Obsidian + Soft Secondary Text
- * Never confuses active tab selection with D-Pad cursor position!
  */
 @Composable
 fun TvFilterChip(
@@ -174,11 +175,6 @@ fun TvFilterChip(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1.0f,
-        animationSpec = tween(durationMillis = 100),
-        label = "chipScale"
-    )
 
     val bg = when {
         focused -> Color.White
@@ -195,11 +191,7 @@ fun TvFilterChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.045f)
             .clip(ChipShape)
             .background(bg)
             .then(
@@ -219,11 +211,250 @@ fun TvFilterChip(
         Text(
             text = label,
             color = textColor,
-            fontSize = 13.sp,
+            fontSize = TvTypography.PillLabel,
             fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@Immutable
+data class TvContextAction(
+    val id: String,
+    val label: String,
+    val subtitle: String = "",
+    val destructive: Boolean = false,
+    val badge: String = ""
+)
+
+/**
+ * Focus-trapping tvOS Quick Context Sheet (triggered by Long-Press OK / Remote MENU button).
+ */
+@Composable
+fun TvContextActionDialog(
+    title: String,
+    subtitle: String = "",
+    actions: List<TvContextAction>,
+    onSelectAction: (TvContextAction) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val firstFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        delay(40L)
+        runCatching { firstFocus.requestFocus() }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(CinemaBackground.copy(alpha = 0.80f))
+                .nonFocusableTap { onDismiss() }
+                .onPreviewKeyEvent { ev ->
+                    val nk = ev.nativeKeyEvent
+                    if (nk.action == KeyEvent.ACTION_DOWN &&
+                        (nk.keyCode == KeyEvent.KEYCODE_BACK || nk.keyCode == KeyEvent.KEYCODE_ESCAPE)
+                    ) {
+                        onDismiss()
+                        true
+                    } else false
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(460.dp)
+                    .clip(RoundedCornerShape(TvRadius.Dialog))
+                    .background(CinemaGlassStrong)
+                    .border(1.25.dp, CinemaActiveRim, RoundedCornerShape(TvRadius.Dialog))
+                    .nonFocusableTap { /* Consume inside sheet */ }
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 18.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = CinemaTextMuted,
+                        fontSize = TvTypography.CardSubtitle,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                actions.forEachIndexed { idx, action ->
+                    androidx.compose.runtime.key(action.id) {
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val rowShape = RoundedCornerShape(TvRadius.Row)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier)
+                                .tvFocusScale(focused = focused, focusedScale = 1.02f)
+                                .clip(rowShape)
+                                .background(if (focused) Color.White else CinemaSurface)
+                                .border(
+                                    width = if (focused) 1.5.dp else 1.dp,
+                                    color = if (focused) Color.White else CinemaBorderSubtle,
+                                    shape = rowShape
+                                )
+                                .clickable(
+                                    interactionSource = interaction,
+                                    indication = null,
+                                    onClick = { onSelectAction(action) }
+                                )
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = action.label,
+                                    color = when {
+                                        focused && action.destructive -> CinemaLiveRed
+                                        focused -> CinemaBackground
+                                        action.destructive -> CinemaLiveRed
+                                        else -> CinemaTextPrimary
+                                    },
+                                    fontSize = TvTypography.CardTitle,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (action.subtitle.isNotBlank()) {
+                                    Text(
+                                        text = action.subtitle,
+                                        color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (action.badge.isNotBlank()) {
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = action.badge,
+                                    color = if (focused) CinemaBackground else CinemaTextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                val cancelInteraction = remember { MutableInteractionSource() }
+                val cancelFocused by cancelInteraction.collectIsFocusedAsState()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (actions.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier)
+                        .clip(RoundedCornerShape(TvRadius.Row))
+                        .background(if (cancelFocused) Color.White else CinemaGlassPill)
+                        .border(1.dp, if (cancelFocused) Color.White else CinemaBorderSubtle, RoundedCornerShape(TvRadius.Row))
+                        .clickable(interactionSource = cancelInteraction, indication = null, onClick = onDismiss)
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Đóng",
+                        color = if (cancelFocused) CinemaBackground else CinemaTextSecondary,
+                        fontSize = TvTypography.PillLabel,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TvConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    destructive: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val cancelFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(40L)
+        runCatching { cancelFocus.requestFocus() }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(CinemaBackground.copy(alpha = 0.82f))
+                .nonFocusableTap { onDismiss() },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(440.dp)
+                    .clip(RoundedCornerShape(TvRadius.Dialog))
+                    .background(CinemaGlassStrong)
+                    .border(1.25.dp, CinemaActiveRim, RoundedCornerShape(TvRadius.Dialog))
+                    .nonFocusableTap { }
+                    .padding(horizontal = 26.dp, vertical = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Text(
+                    text = message,
+                    color = CinemaTextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.5.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TvActionButton(
+                        label = "Hủy",
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(cancelFocus),
+                        onClick = onDismiss
+                    )
+                    TvActionButton(
+                        label = confirmLabel,
+                        primary = true,
+                        accentColor = if (destructive) CinemaLiveRed else Color.White,
+                        modifier = Modifier.weight(1.1f),
+                        onClick = onConfirm
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -236,14 +467,14 @@ fun HomeSkeletonLoading() {
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaBackground)
-            .padding(top = 74.dp, start = 36.dp, end = 36.dp, bottom = 24.dp)
+            .padding(top = 64.dp, start = 36.dp, end = 36.dp, bottom = 24.dp)
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Column(
-                modifier = Modifier.padding(top = 56.dp),
+                modifier = Modifier.padding(top = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(Modifier.width(280.dp).height(28.dp).clip(RoundedCornerShape(8.dp)).background(CinemaSurface))
@@ -339,7 +570,7 @@ fun EmptyState(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(32.dp)
         ) {
-            Text(title, color = CinemaTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Text(title, color = CinemaTextPrimary, fontSize = 17.5.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
             Text(subtitle, color = CinemaTextMuted, fontSize = 13.5.sp)
         }

@@ -32,14 +32,15 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -48,12 +49,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -90,13 +94,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
@@ -150,8 +161,11 @@ import com.bmkf.tv.data.subtitle.AiSubtitleStatus
 import com.bmkf.tv.data.subtitle.SubtitleDiscoveryOutcome
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.prettifyCardTitle
+import com.bmkf.tv.ui.components.tvFocusScale
 import com.bmkf.tv.ui.theme.BmkfTvTheme
+import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
+import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlass
 import com.bmkf.tv.ui.theme.CinemaGlassActive
 import com.bmkf.tv.ui.theme.CinemaGlassPill
@@ -199,10 +213,10 @@ private data class EmbeddedTextTrackOption(
 )
 
 private val PLAYER_SUBTITLE_SCALES = listOf(
-    0.85f to "Nhỏ",
-    1.0f to "Chuẩn",
-    1.25f to "Lớn",
-    1.5f to "Rất lớn"
+    0.85f to "Nhỏ (85%)",
+    1.0f to "Chuẩn (100%)",
+    1.25f to "Lớn (125%)",
+    1.5f to "Rất lớn (150%)"
 )
 
 private fun extractEmbeddedTextTrackOptions(tracks: Tracks): List<EmbeddedTextTrackOption> {
@@ -1828,7 +1842,9 @@ private fun TvPlayerHudOverlay(
         if (!sleepSnapshot.isActive) return@LaunchedEffect
         while (true) {
             val now = System.currentTimeMillis()
-            sleepTickMs = now
+            if (showControls || activeSheet != TvosPlayerSheet.NONE) {
+                sleepTickMs = now
+            }
             if (SleepTimerCoordinator.consumeIfCountdownExpired(now)) {
                 persistProgress()
                 exoPlayer.pause()
@@ -1913,7 +1929,7 @@ private fun TvPlayerHudOverlay(
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = if (activeSheet != TvosPlayerSheet.NONE) 304.dp else 136.dp)
+                .padding(bottom = if (activeSheet != TvosPlayerSheet.NONE) 334.dp else 188.dp)
         ) {
             toastBadgeText?.let { badge ->
                 Box(
@@ -2064,94 +2080,93 @@ private fun TvPlayerHudOverlay(
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
                         .background(BottomHudScrim)
-                        .padding(start = 48.dp, end = 48.dp, top = 40.dp, bottom = 26.dp)
+                        .padding(start = 48.dp, end = 48.dp, top = 34.dp, bottom = 22.dp)
                 ) {
-                    // Upper Row: Editorial Title + Etched Format Badges (Left) & Glass Transport Controls (Right)
+                    val cleanSrv = remember(currentServer?.serverName) {
+                        cleanPlayerServerName(currentServer?.serverName.orEmpty())
+                    }
+                    val subtitleKicker = remember(cleanEpisodeLabel, displayPrimaryTitle, cleanSrv, isLiveSport) {
+                        listOfNotNull(
+                            cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) },
+                            if (isLiveSport) payload.movie.source.displayName else cleanSrv.takeIf { it.isNotBlank() && !it.equals("Mặc định", true) }
+                        ).joinToString("  ·  ")
+                    }
+                    val qualityTag = remember(superResBadge, lastVideoSize, payload.movie.quality, upscaleMode, upscaleContentType) {
+                        if (superResBadge.isNotBlank()) {
+                            superResBadge
+                        } else {
+                            VideoSuperResolutionMath.computeParams(
+                                mode = upscaleMode,
+                                sourceWidth = lastVideoSize.width,
+                                sourceHeight = lastVideoSize.height,
+                                displayWidth = 1920,
+                                displayHeight = 1080,
+                                fallbackQualityHint = payload.movie.quality,
+                                contentType = upscaleContentType
+                            ).hudResolutionBadge
+                        }
+                    }
+                    val sleepBadge = sleepSnapshot.remainingBadge(sleepTickMs)
+                    val extraBadge = dialogueBoostMode.takeIf { it != DialogueBoostMode.OFF }?.shortBadge
+                        ?: playbackSpeed.takeIf { it != 1.0f && !isPureLive }?.let { "${it}x" }
+                        ?: "SW".takeIf { preferSoftwareDecoder }
+
+                    // Tier 1: Wide Cinema Title (~660dp+) + Max 3–4 Active Format Badges
+                    if (subtitleKicker.isNotBlank()) {
+                        Text(
+                            text = subtitleKicker,
+                            color = CinemaTextSecondary.copy(alpha = 0.88f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Bottom,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = displayPrimaryTitle,
+                            color = PureWhite,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (isPureLive) {
+                            AppleTvFormatBadge(text = "LIVE", isLive = true)
+                        }
+                        AppleTvFormatBadge(text = qualityTag)
+                        if (subtitlesEnabled && !isPureLive) {
+                            AppleTvFormatBadge(text = if (aiDisplayMode != null) "AI VI" else "CC")
+                        } else if (extraBadge != null) {
+                            AppleTvFormatBadge(text = extraBadge)
+                        }
+                        if (sleepBadge != null) {
+                            AppleTvFormatBadge(text = sleepBadge)
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Pure Draw-Phase Canvas Scrubber (0 layout thrash)
+                    PlayerProgressBar(exoPlayer = exoPlayer, isLiveSport = isLiveSport, activeScrub = false)
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Tier 2: Focused Transport Stations (Left) & Unified 2-Col Sheet Triggers (Right)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 24.dp)
-                        ) {
-                            val cleanSrv = remember(currentServer?.serverName) {
-                                cleanPlayerServerName(currentServer?.serverName.orEmpty())
-                            }
-                            val subtitleKicker = remember(cleanEpisodeLabel, displayPrimaryTitle, cleanSrv, isLiveSport) {
-                                listOfNotNull(
-                                    cleanEpisodeLabel.takeIf { it.isNotBlank() && !it.equals(displayPrimaryTitle, ignoreCase = true) },
-                                    if (isLiveSport) payload.movie.source.displayName else cleanSrv.takeIf { it.isNotBlank() && !it.equals("Mặc định", true) }
-                                ).joinToString("  ·  ")
-                            }
-                            if (subtitleKicker.isNotBlank()) {
-                                Text(
-                                    text = subtitleKicker,
-                                    color = CinemaTextSecondary.copy(alpha = 0.85f),
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(3.dp))
-                            }
-
-                            val qualityTag = remember(superResBadge, lastVideoSize, payload.movie.quality, upscaleMode, upscaleContentType) {
-                                if (superResBadge.isNotBlank()) {
-                                    superResBadge
-                                } else {
-                                    VideoSuperResolutionMath.computeParams(
-                                        mode = upscaleMode,
-                                        sourceWidth = lastVideoSize.width,
-                                        sourceHeight = lastVideoSize.height,
-                                        displayWidth = 1920,
-                                        displayHeight = 1080,
-                                        fallbackQualityHint = payload.movie.quality,
-                                        contentType = upscaleContentType
-                                    ).hudResolutionBadge
-                                }
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = displayPrimaryTitle,
-                                    color = PureWhite,
-                                    fontSize = 23.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = (-0.3).sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                if (isPureLive) {
-                                    AppleTvFormatBadge(text = "LIVE", isLive = true)
-                                }
-                                AppleTvFormatBadge(text = qualityTag)
-                                if (subtitlesEnabled && !isPureLive) {
-                                    AppleTvFormatBadge(text = if (aiDisplayMode != null) "AI VI" else "CC")
-                                }
-                                if (preferSoftwareDecoder) {
-                                    AppleTvFormatBadge(text = "SW")
-                                }
-                                if (playbackSpeed != 1.0f && !isPureLive) {
-                                    AppleTvFormatBadge(text = "${playbackSpeed}x")
-                                }
-                                if (dialogueBoostMode != DialogueBoostMode.OFF) {
-                                    AppleTvFormatBadge(text = dialogueBoostMode.shortBadge)
-                                }
-                                sleepSnapshot.remainingBadge(sleepTickMs)?.let { sleepLabel ->
-                                    AppleTvFormatBadge(text = sleepLabel)
-                                }
-                            }
-                        }
-
-                        // Compact Borderless tvOS Glass Transport & Sheet Triggers
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (episodeIndex > 0) {
@@ -2188,10 +2203,6 @@ private fun TvPlayerHudOverlay(
                                     contentDescription = "Tua tới 10s",
                                     onClick = { seekBy(10_000L) }
                                 )
-                                TvosTransportPillButton(
-                                    label = "+85s",
-                                    onClick = { seekBy(85_000L) }
-                                )
                             }
                             if (episodeIndex + 1 < episodes.size) {
                                 TvosTransportIconButton(
@@ -2205,62 +2216,52 @@ private fun TvPlayerHudOverlay(
                                     }
                                 )
                             }
+                            if (!isPureLive) {
+                                TvosTransportPillButton(
+                                    label = "+85s Mở đầu",
+                                    onClick = { seekBy(85_000L) }
+                                )
+                            }
+                        }
 
-                            Spacer(Modifier.width(4.dp))
-
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             if (episodes.size > 1 || payload.servers.size > 1) {
                                 TvosTransportPillButton(
                                     icon = Icons.AutoMirrored.Filled.List,
-                                    label = if (isLiveSport) "Trận" else "Tập",
+                                    label = when {
+                                        episodes.size > 1 && isLiveSport -> "Trận (${episodes.size})"
+                                        episodes.size > 1 -> "Tập (${episodes.size})"
+                                        else -> "Máy chủ (${payload.servers.size})"
+                                    },
                                     onClick = { activeSheet = TvosPlayerSheet.EPISODES }
                                 )
                             }
                             if (!isPureLive) {
                                 TvosTransportPillButton(
                                     icon = Icons.Default.ClosedCaption,
-                                    label = "Phụ đề",
+                                    label = when {
+                                        !subtitlesEnabled -> "Phụ đề: Tắt"
+                                        aiDisplayMode != null -> "Phụ đề · AI"
+                                        else -> "Phụ đề"
+                                    },
                                     onClick = { activeSheet = TvosPlayerSheet.SUBTITLES }
                                 )
                             }
-                            if (isLiveSport) {
-                                TvosTransportPillButton(
-                                    icon = Icons.Default.Bolt,
-                                    label = upscaleMode.pillLabel,
-                                    onClick = {
-                                        val nextUpscale = upscaleMode.next()
-                                        upscaleMode = nextUpscale
-                                        applyCurrentUpscale(nextUpscale, lastVideoSize, exoPlayer)
-                                        app.storage.updateSettings { it.copy(defaultUpscaleMode = nextUpscale) }
-                                        toastBadgeText = "Nâng nét AI: ${nextUpscale.label} ($superResBadge)"
-                                    }
-                                )
-                            }
                             TvosTransportPillButton(
-                                icon = Icons.Default.Tune,
+                                icon = Icons.Default.Bolt,
                                 label = "Nguồn (${maxOf(streams.size, payload.servers.size)})",
                                 onClick = { activeSheet = TvosPlayerSheet.STREAMS }
                             )
                             TvosTransportPillButton(
-                                icon = Icons.Default.MoreHoriz,
-                                label = "Hình ảnh",
+                                icon = Icons.Default.Tune,
+                                label = "Tùy chọn",
                                 onClick = { activeSheet = TvosPlayerSheet.OPTIONS }
-                            )
-                            TvosTransportIconButton(
-                                icon = Icons.Default.PictureInPictureAlt,
-                                contentDescription = "Thu nhỏ góc màn hình (PiP)",
-                                onClick = {
-                                    if (!onEnterPip()) {
-                                        toastBadgeText = "Thiết bị này không bật chế độ PiP trên ROM TV"
-                                    }
-                                }
                             )
                         }
                     }
-
-                    Spacer(Modifier.height(14.dp))
-
-                    // Iconic Pure-White Luminous tvOS Scrubber
-                    PlayerProgressBar(exoPlayer = exoPlayer, isLiveSport = isLiveSport, activeScrub = false)
                 }
             }
         }
@@ -2435,6 +2436,11 @@ private fun TvPlayerHudOverlay(
                     if (useSw != preferSoftwareDecoder) {
                         switchDecoderMode(useSw)
                     }
+                },
+                onTriggerPip = {
+                    if (!onEnterPip()) {
+                        toastBadgeText = "Thiết bị này không bật chế độ PiP trên ROM TV"
+                    }
                 }
             )
         }
@@ -2455,7 +2461,7 @@ private fun PlayerProgressBar(
     }
 
     LaunchedEffect(exoPlayer, activeScrub) {
-        val pollMs = if (activeScrub) 400L else 800L
+        val pollMs = if (activeScrub) 350L else 800L
         while (true) {
             posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             durMs = exoPlayer.duration.coerceAtLeast(0L)
@@ -2477,50 +2483,53 @@ private fun PlayerProgressBar(
         else -> 0f
     }
     val thumbSize = if (activeScrub) 14.dp else 11.dp
+    val trackHeight = if (activeScrub) 6.5.dp else 5.dp
+    val showThumb = isLive || durMs > 0L
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        BoxWithConstraints(
+        // Pure Draw-Phase Canvas Scrubber: 0 Measure/Layout passes on playback ticks!
+        Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(thumbSize),
-            contentAlignment = Alignment.CenterStart
+                .height(thumbSize)
         ) {
-            val trackWidth = maxWidth
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(if (activeScrub) 6.5.dp else 5.dp)
-                    .clip(ProgressBarShape)
-                    .background(PureWhite.copy(alpha = 0.22f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(buffered)
-                        .clip(ProgressBarShape)
-                        .background(PureWhite.copy(alpha = 0.40f))
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(progress)
-                        .clip(ProgressBarShape)
-                        .background(PureWhite)
+            val trackH = trackHeight.toPx()
+            val trackTop = (size.height - trackH) / 2f
+            val corner = CornerRadius(trackH / 2f, trackH / 2f)
+            drawRoundRect(
+                color = PureWhite.copy(alpha = 0.22f),
+                topLeft = Offset(0f, trackTop),
+                size = Size(size.width, trackH),
+                cornerRadius = corner
+            )
+            if (buffered > 0f) {
+                drawRoundRect(
+                    color = PureWhite.copy(alpha = 0.40f),
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(size.width * buffered, trackH),
+                    cornerRadius = corner
                 )
             }
-
-            if (isLive || durMs > 0L) {
-                val thumbOffset = ((trackWidth - thumbSize) * progress).coerceAtLeast(0.dp)
-                Box(
-                    modifier = Modifier
-                        .offset(x = thumbOffset)
-                        .size(thumbSize)
-                        .clip(CircleShape)
-                        .background(PureWhite)
+            if (progress > 0f) {
+                drawRoundRect(
+                    color = PureWhite,
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(size.width * progress, trackH),
+                    cornerRadius = corner
+                )
+            }
+            if (showThumb) {
+                val radius = size.height / 2f
+                val cx = (radius + (size.width - size.height).coerceAtLeast(0f) * progress)
+                    .coerceIn(radius, (size.width - radius).coerceAtLeast(radius))
+                drawCircle(
+                    color = PureWhite,
+                    radius = radius,
+                    center = Offset(cx, size.height / 2f)
                 )
             }
         }
-        Spacer(Modifier.height(7.dp))
+        Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2537,10 +2546,10 @@ private fun PlayerProgressBar(
                     text = if (isLiveSport) {
                         "▼ Nhấn Xuống để mở Danh sách trận, Nguồn phát & Hình ảnh"
                     } else {
-                        "▼ Nhấn Xuống để mở Tập phim, Phụ đề & Tùy chọn"
+                        "▼ Nhấn Xuống để mở Tập phim, Phụ đề & Hình ảnh"
                     },
-                    color = CinemaTextMuted.copy(alpha = 0.78f),
-                    fontSize = 11.5.sp,
+                    color = CinemaTextMuted.copy(alpha = 0.82f),
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
@@ -2558,6 +2567,7 @@ private fun PlayerProgressBar(
     }
 }
 
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun TvosPlayerBottomSheet(
     activeTab: TvosPlayerSheet,
@@ -2599,19 +2609,18 @@ private fun TvosPlayerBottomSheet(
     onSelectUpscaleMode: (VideoUpscaleMode) -> Unit,
     onSelectDialogueBoostMode: (DialogueBoostMode) -> Unit,
     onSelectSleepTimer: (SleepTimerOption) -> Unit,
-    onToggleDecoder: (Boolean) -> Unit
+    onToggleDecoder: (Boolean) -> Unit,
+    onTriggerPip: () -> Unit
 ) {
-    val firstFocus = remember { FocusRequester() }
-    val episodeRowState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val activeTabFocusRequester = remember { FocusRequester() }
+    val rightPaneFocusRequester = remember { FocusRequester() }
+    val firstRightFocus = remember { FocusRequester() }
+    val episodeGridState = rememberLazyGridState()
+    val subtitleListState = rememberLazyListState()
+    val streamListState = rememberLazyListState()
+    val optionsListState = rememberLazyListState()
     val eps = payload.servers.getOrNull(serverIndex)?.episodes.orEmpty()
-
-    LaunchedEffect(activeTab, serverIndex) {
-        if (activeTab == TvosPlayerSheet.EPISODES && eps.isNotEmpty()) {
-            runCatching { episodeRowState.scrollToItem((episodeIndex - 1).coerceAtLeast(0)) }
-        }
-        delay(45L)
-        runCatching { firstFocus.requestFocus() }
-    }
 
     val availableTabs = remember(episodesCountKey(payload, serverIndex), isPureLive, isLiveSport, streams.size, payload.servers.size) {
         buildList {
@@ -2619,50 +2628,152 @@ private fun TvosPlayerBottomSheet(
                 add(TvosPlayerSheet.EPISODES to if (isLiveSport) "Trận & Kênh" else "Tập & Máy chủ")
             }
             if (!isPureLive) {
-                add(TvosPlayerSheet.SUBTITLES to "Phụ đề")
+                add(TvosPlayerSheet.SUBTITLES to "Phụ đề & AI Dịch")
             }
             add(TvosPlayerSheet.STREAMS to "Nguồn phát (${maxOf(streams.size, payload.servers.size)})")
-            add(TvosPlayerSheet.OPTIONS to "Hình ảnh & Tốc độ")
+            add(TvosPlayerSheet.OPTIONS to "Hình ảnh & Âm thanh")
+        }
+    }
+    val effectiveTab = remember(activeTab, availableTabs) {
+        if (availableTabs.any { it.first == activeTab }) activeTab
+        else availableTabs.firstOrNull()?.first ?: TvosPlayerSheet.OPTIONS
+    }
+
+    val episodeChunkSize = 48
+    var selectedEpisodeChunk by remember(serverIndex, eps.size) {
+        mutableIntStateOf((episodeIndex.coerceAtLeast(0)) / episodeChunkSize)
+    }
+    val totalEpisodeChunks = remember(eps.size) {
+        ((eps.size + episodeChunkSize - 1) / episodeChunkSize).coerceAtLeast(1)
+    }
+    val safeEpisodeChunk = selectedEpisodeChunk.coerceIn(0, totalEpisodeChunks - 1)
+
+    // Scroll active episode / subtitle into view BEFORE requesting focus so firstRightFocus is always composed!
+    LaunchedEffect(effectiveTab, serverIndex, safeEpisodeChunk) {
+        if (effectiveTab == TvosPlayerSheet.EPISODES && eps.isNotEmpty()) {
+            val chunkStart = safeEpisodeChunk * episodeChunkSize
+            val localActive = (episodeIndex - chunkStart).coerceAtLeast(0)
+            if (episodeIndex in chunkStart until (chunkStart + episodeChunkSize)) {
+                runCatching { episodeGridState.scrollToItem((localActive - 4).coerceAtLeast(0)) }
+            } else {
+                runCatching { episodeGridState.scrollToItem(0) }
+            }
+        } else if (effectiveTab == TvosPlayerSheet.SUBTITLES) {
+            val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
+            val targetSubRow = when {
+                !subtitlesEnabled -> 0
+                aiDisplayMode == AiSubDisplayMode.VI_ONLY -> 1
+                aiDisplayMode == AiSubDisplayMode.BILINGUAL -> 2
+                activeSubs.isNotEmpty() && selectedEmbeddedTextId == null ->
+                    3 + selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
+                embeddedTextTracks.isNotEmpty() -> {
+                    val embIdx = embeddedTextTracks.indexOfFirst { it.id == selectedEmbeddedTextId || it.selected }.coerceAtLeast(0)
+                    3 + activeSubs.size + embIdx
+                }
+                else -> 3
+            }
+            runCatching { subtitleListState.scrollToItem((targetSubRow - 1).coerceAtLeast(0)) }
         }
     }
 
-    Column(
+    // Request initial focus into the Right Pane ONLY once when the floating sheet opens (after scroll settles)!
+    LaunchedEffect(Unit) {
+        if (effectiveTab == TvosPlayerSheet.EPISODES && eps.isNotEmpty()) {
+            val chunkStart = safeEpisodeChunk * episodeChunkSize
+            val localActive = (episodeIndex - chunkStart).coerceAtLeast(0)
+            runCatching { episodeGridState.scrollToItem((localActive - 4).coerceAtLeast(0)) }
+        } else if (effectiveTab == TvosPlayerSheet.SUBTITLES) {
+            val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
+            val targetSubRow = when {
+                !subtitlesEnabled -> 0
+                aiDisplayMode == AiSubDisplayMode.VI_ONLY -> 1
+                aiDisplayMode == AiSubDisplayMode.BILINGUAL -> 2
+                activeSubs.isNotEmpty() && selectedEmbeddedTextId == null ->
+                    3 + selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
+                embeddedTextTracks.isNotEmpty() -> {
+                    val embIdx = embeddedTextTracks.indexOfFirst { it.id == selectedEmbeddedTextId || it.selected }.coerceAtLeast(0)
+                    3 + activeSubs.size + embIdx
+                }
+                else -> 3
+            }
+            runCatching { subtitleListState.scrollToItem((targetSubRow - 1).coerceAtLeast(0)) }
+        }
+        delay(60L)
+        val landed = runCatching { firstRightFocus.requestFocus() }.isSuccess
+        if (!landed) {
+            runCatching { activeTabFocusRequester.requestFocus() }
+        }
+    }
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(274.dp)
+            .height(296.dp)
             .clip(RoundedCornerShape(24.dp))
             .background(CinemaGlassStrong)
             .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(24.dp))
-            .padding(horizontal = 24.dp, vertical = 16.dp)
+            .padding(horizontal = 18.dp, vertical = 14.dp)
     ) {
-        // Top Segmented tvOS Tab Pill Bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        // Left Column: Fixed 196dp Non-Lazy Vertical Tab Rail (0 unattached FocusRequester risk)
+        Column(
+            modifier = Modifier
+                .width(196.dp)
+                .fillMaxHeight()
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "TÙY CHỈNH PHÁT",
+                    color = CinemaTextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
                 availableTabs.forEach { (tab, title) ->
                     val interaction = remember { MutableInteractionSource() }
                     val focused by interaction.collectIsFocusedAsState()
-                    val selected = tab == activeTab
-                    Box(
+                    val selected = tab == effectiveTab
+
+                    LaunchedEffect(focused, tab, effectiveTab) {
+                        if (focused && tab != effectiveTab) {
+                            delay(140L)
+                            onSelectTab(tab)
+                        }
+                    }
+
+                    Row(
                         modifier = Modifier
-                            .clip(PillControlShape)
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .then(if (selected) Modifier.focusRequester(activeTabFocusRequester) else Modifier)
+                            .focusProperties {
+                                right = rightPaneFocusRequester
+                            }
+                            .clip(RoundedCornerShape(10.dp))
                             .background(
                                 when {
                                     focused -> PureWhite
                                     selected -> CinemaGlassActive
-                                    else -> CinemaGlassPill
+                                    else -> PureTransparent
                                 }
+                            )
+                            .border(
+                                width = if (selected && !focused) 1.dp else 0.dp,
+                                color = if (selected && !focused) CinemaActiveRim else PureTransparent,
+                                shape = RoundedCornerShape(10.dp)
                             )
                             .clickable(interactionSource = interaction, indication = null) {
                                 onSelectTab(tab)
+                                scope.launch {
+                                    delay(35L)
+                                    val ok = runCatching { firstRightFocus.requestFocus() }.isSuccess
+                                    if (!ok) runCatching { rightPaneFocusRequester.requestFocus() }
+                                }
                             }
-                            .padding(horizontal = 15.dp, vertical = 7.dp)
+                            .padding(horizontal = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = title,
@@ -2671,460 +2782,433 @@ private fun TvosPlayerBottomSheet(
                                 selected -> PureWhite
                                 else -> CinemaTextSecondary
                             },
-                            fontSize = 13.sp,
-                            fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium
+                            fontSize = 13.5.sp,
+                            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
 
             Text(
-                text = "BACK Đóng bảng",
+                text = "◀ Đổi mục  ·  OK / ▶ Chọn\nBACK Đóng bảng",
                 color = CinemaTextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
             )
         }
 
-        Spacer(Modifier.height(16.dp))
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(CinemaBorderSubtle)
+        )
 
-        when (activeTab) {
-            TvosPlayerSheet.EPISODES -> {
-                if (payload.servers.size > 1) {
-                    LazyRow(
+        // Right Column: Deterministic Pane (4-Col Episode Grid or Vertical Value/Choice List)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .padding(start = 14.dp)
+                .focusRequester(rightPaneFocusRequester)
+                .focusGroup()
+        ) {
+            when (effectiveTab) {
+                TvosPlayerSheet.EPISODES -> {
+                    if (payload.servers.size > 1) {
+                        val curSrvName = cleanPlayerServerName(
+                            payload.servers.getOrNull(serverIndex)?.serverName.orEmpty()
+                        )
+                        TvosSheetValueRow(
+                            title = "Máy chủ đang dùng (${serverIndex + 1}/${payload.servers.size})",
+                            subtitle = "Nhấn OK hoặc ▶ để đổi máy chủ · Giữ nguyên phút đang xem",
+                            valueLabel = curSrvName,
+                            leftTarget = activeTabFocusRequester,
+                            modifier = if (eps.isEmpty()) Modifier.focusRequester(firstRightFocus) else Modifier,
+                            onCycle = {
+                                onSelectServer((serverIndex + 1) % payload.servers.size)
+                            }
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+
+                    if (totalEpisodeChunks > 1) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(bottom = 8.dp)
+                        ) {
+                            itemsIndexed((0 until totalEpisodeChunks).toList()) { cIdx, _ ->
+                                val startNum = cIdx * episodeChunkSize + 1
+                                val endNum = minOf((cIdx + 1) * episodeChunkSize, eps.size)
+                                TvosSheetOptionPill(
+                                    label = "$startNum–$endNum",
+                                    selected = cIdx == safeEpisodeChunk,
+                                    modifier = if (cIdx == 0) {
+                                        Modifier.focusProperties { left = activeTabFocusRequester }
+                                    } else Modifier,
+                                    onClick = { selectedEpisodeChunk = cIdx }
+                                )
+                            }
+                        }
+                    }
+
+                    val safeEpIdx = episodeIndex.coerceIn(0, (eps.size - 1).coerceAtLeast(0))
+                    val chunkStart = (safeEpisodeChunk * episodeChunkSize).coerceAtMost(eps.size)
+                    val chunkEnd = minOf(chunkStart + episodeChunkSize, eps.size)
+                    val visibleEps = if (chunkStart < chunkEnd) eps.subList(chunkStart, chunkEnd) else emptyList()
+                    val activeInChunk = safeEpIdx in chunkStart until chunkEnd
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(4),
+                        state = episodeGridState,
+                        modifier = Modifier.weight(1f),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 10.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        itemsIndexed(payload.servers) { idx, srv ->
-                            TvosSheetOptionPill(
-                                label = "${cleanPlayerServerName(srv.serverName)} (${srv.episodes.size})",
-                                selected = idx == serverIndex,
-                                modifier = if (eps.isEmpty() && idx == serverIndex) Modifier.focusRequester(firstFocus) else Modifier,
-                                onClick = { onSelectServer(idx) }
+                        gridItemsIndexed(visibleEps, key = { _, e -> e.id }) { localIdx, ep ->
+                            val globalIdx = chunkStart + localIdx
+                            val selected = globalIdx == safeEpIdx
+                            val attachFirst = if (activeInChunk) selected else localIdx == 0
+                            TvosSheetEpisodeCell(
+                                title = prettifyCardTitle(ep.name),
+                                selected = selected,
+                                modifier = Modifier
+                                    .then(if (attachFirst) Modifier.focusRequester(firstRightFocus) else Modifier)
+                                    .then(
+                                        if (localIdx % 4 == 0) {
+                                            Modifier.focusProperties { left = activeTabFocusRequester }
+                                        } else Modifier
+                                    ),
+                                onClick = { onSelectEpisode(globalIdx) }
                             )
                         }
                     }
                 }
 
-                val safeEpIdx = episodeIndex.coerceIn(0, (eps.size - 1).coerceAtLeast(0))
-                LazyRow(
-                    state = episodeRowState,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    itemsIndexed(eps, key = { _, e -> e.id }) { idx, ep ->
-                        val selected = idx == safeEpIdx
-                        TvosSheetCheckCard(
-                            title = prettifyCardTitle(ep.name),
-                            subtitle = if (selected) "Đang phát" else "Nhấn OK để phát",
-                            selected = selected,
-                            cardWidth = 178.dp,
-                            modifier = if (selected) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onSelectEpisode(idx) }
-                        )
+                TvosPlayerSheet.SUBTITLES -> {
+                    val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
+                    val aiProgressNote = when {
+                        aiStatus.isDiscoveringOrLoading -> "Đang tìm & nạp phụ đề gốc…"
+                        aiStatus.totalCues > 0 && aiStatus.translatedCues < aiStatus.totalCues ->
+                            "Đang dịch AI ${aiStatus.progressPercent}% (${aiStatus.translatedCues}/${aiStatus.totalCues} câu)"
+                        aiStatus.totalCues > 0 ->
+                            "Đã sẵn sàng 100% (${aiStatus.totalCues} câu)"
+                        else -> null
                     }
-                }
-            }
-
-            TvosPlayerSheet.SUBTITLES -> {
-                val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
-                val aiProgressNote = when {
-                    aiStatus.isDiscoveringOrLoading -> "Đang tìm & nạp phụ đề gốc…"
-                    aiStatus.totalCues > 0 && aiStatus.translatedCues < aiStatus.totalCues ->
-                        "Đang dịch AI ${aiStatus.progressPercent}% (${aiStatus.translatedCues}/${aiStatus.totalCues} câu)"
-                    aiStatus.totalCues > 0 ->
-                        "Đã sẵn sàng 100% (${aiStatus.totalCues} câu)"
-                    else -> null
-                }
-                val offsetLabel = if (subtitleOffsetMs == 0L) {
-                    "Chuẩn 0.0s"
-                } else {
-                    String.format(Locale.US, "%+.1fs", subtitleOffsetMs / 1000.0)
-                }
-
-                // Live Subtitle Sync Offset & Text Size Strip (0ms live update, zero video reload)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "Đồng bộ:",
-                            color = CinemaTextMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        TvosSheetOptionPill(
-                            label = "-0.5s",
-                            selected = false,
-                            onClick = { onAdjustSubtitleOffset(-500L, false) }
-                        )
-                        TvosSheetOptionPill(
-                            label = offsetLabel,
-                            selected = subtitleOffsetMs != 0L,
-                            onClick = { onAdjustSubtitleOffset(0L, true) }
-                        )
-                        TvosSheetOptionPill(
-                            label = "+0.5s",
-                            selected = false,
-                            onClick = { onAdjustSubtitleOffset(500L, false) }
-                        )
+                    val offsetLabel = if (subtitleOffsetMs == 0L) {
+                        "Chuẩn 0.0s"
+                    } else {
+                        String.format(Locale.US, "%+.1fs", subtitleOffsetMs / 1000.0)
                     }
+                    val scaleIdx = PLAYER_SUBTITLE_SCALES.indexOfFirst {
+                        kotlin.math.abs(it.first - subtitleScale) < 0.06f
+                    }.takeIf { it >= 0 } ?: 1
+                    val currentScaleLabel = PLAYER_SUBTITLE_SCALES[scaleIdx].second
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    LazyColumn(
+                        state = subtitleListState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = "Cỡ chữ:",
-                            color = CinemaTextMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        PLAYER_SUBTITLE_SCALES.forEach { (sc, scLabel) ->
-                            val isScaleSel = kotlin.math.abs(sc - subtitleScale) < 0.05f
-                            TvosSheetOptionPill(
-                                label = scLabel,
-                                selected = isScaleSel,
-                                onClick = { onSelectSubtitleScale(sc, scLabel) }
+                        item(key = "sub_off") {
+                            TvosSheetChoiceRow(
+                                title = "Tắt phụ đề",
+                                subtitle = "Ẩn phụ đề tức thì (0ms, không tải lại video)",
+                                selected = !subtitlesEnabled,
+                                leftTarget = activeTabFocusRequester,
+                                modifier = if (!subtitlesEnabled) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                onClick = { onToggleSubtitles(false, 0) }
                             )
                         }
-                    }
-                }
-
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    item(key = "sub_off") {
-                        TvosSheetCheckCard(
-                            title = "Tắt phụ đề",
-                            subtitle = "Ẩn phụ đề tức thì (không tải lại video)",
-                            selected = !subtitlesEnabled,
-                            cardWidth = 204.dp,
-                            modifier = if (!subtitlesEnabled) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onToggleSubtitles(false, 0) }
-                        )
-                    }
-                    item(key = "sub_ai_vi") {
-                        val isSel = subtitlesEnabled && aiDisplayMode == AiSubDisplayMode.VI_ONLY
-                        TvosSheetCheckCard(
-                            title = AiSubDisplayMode.VI_ONLY.label,
-                            subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.VI_ONLY.subtitle,
-                            selected = isSel,
-                            cardWidth = 232.dp,
-                            modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onSelectAiSubMode(AiSubDisplayMode.VI_ONLY) }
-                        )
-                    }
-                    item(key = "sub_ai_bilingual") {
-                        val isSel = subtitlesEnabled && aiDisplayMode == AiSubDisplayMode.BILINGUAL
-                        TvosSheetCheckCard(
-                            title = AiSubDisplayMode.BILINGUAL.label,
-                            subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.BILINGUAL.subtitle,
-                            selected = isSel,
-                            cardWidth = 232.dp,
-                            modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onSelectAiSubMode(AiSubDisplayMode.BILINGUAL) }
-                        )
-                    }
-                    if (activeSubs.isNotEmpty()) {
-                        val safeSubIdx = selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
-                        itemsIndexed(activeSubs) { idx, sub ->
-                            val isSel = subtitlesEnabled && aiDisplayMode == null && selectedEmbeddedTextId == null && idx == safeSubIdx
-                            TvosSheetCheckCard(
-                                title = sub.label,
-                                subtitle = "${sub.language.uppercase()} · Nạp tức thì",
+                        item(key = "sub_ai_vi") {
+                            val isSel = subtitlesEnabled && aiDisplayMode == AiSubDisplayMode.VI_ONLY
+                            TvosSheetChoiceRow(
+                                title = AiSubDisplayMode.VI_ONLY.label,
+                                subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.VI_ONLY.subtitle,
                                 selected = isSel,
-                                cardWidth = 204.dp,
-                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                                onClick = { onToggleSubtitles(true, idx) }
+                                leftTarget = activeTabFocusRequester,
+                                modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                onClick = { onSelectAiSubMode(AiSubDisplayMode.VI_ONLY) }
                             )
                         }
-                    }
-                    if (embeddedTextTracks.isNotEmpty()) {
-                        itemsIndexed(embeddedTextTracks, key = { _, t -> t.id }) { _, emb ->
-                            val isSel = subtitlesEnabled && aiDisplayMode == null && (selectedEmbeddedTextId == emb.id || (activeSubs.isEmpty() && emb.selected))
-                            TvosSheetCheckCard(
-                                title = emb.label,
-                                subtitle = "Phụ đề nhúng trong luồng video",
+                        item(key = "sub_ai_bilingual") {
+                            val isSel = subtitlesEnabled && aiDisplayMode == AiSubDisplayMode.BILINGUAL
+                            TvosSheetChoiceRow(
+                                title = AiSubDisplayMode.BILINGUAL.label,
+                                subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.BILINGUAL.subtitle,
                                 selected = isSel,
-                                cardWidth = 216.dp,
-                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                                onClick = { onSelectEmbeddedText(emb) }
+                                leftTarget = activeTabFocusRequester,
+                                modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                onClick = { onSelectAiSubMode(AiSubDisplayMode.BILINGUAL) }
                             )
                         }
-                    } else if (activeSubs.isEmpty()) {
-                        item(key = "sub_embedded") {
-                            val isSel = subtitlesEnabled && aiDisplayMode == null
-                            TvosSheetCheckCard(
-                                title = "Phụ đề tích hợp gốc",
-                                subtitle = "Hiển thị nguyên bản phụ đề trong luồng video",
-                                selected = isSel,
-                                cardWidth = 220.dp,
-                                modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                                onClick = { onSelectEmbeddedText(null) }
+                        if (activeSubs.isNotEmpty()) {
+                            val safeSubIdx = selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
+                            itemsIndexed(activeSubs, key = { idx, s -> "ext_${idx}_${s.url}" }) { idx, sub ->
+                                val isSel = subtitlesEnabled && aiDisplayMode == null && selectedEmbeddedTextId == null && idx == safeSubIdx
+                                TvosSheetChoiceRow(
+                                    title = sub.label,
+                                    subtitle = "${sub.language.uppercase()} · Nạp tức thì không tải lại video",
+                                    selected = isSel,
+                                    leftTarget = activeTabFocusRequester,
+                                    modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                    onClick = { onToggleSubtitles(true, idx) }
+                                )
+                            }
+                        }
+                        if (embeddedTextTracks.isNotEmpty()) {
+                            itemsIndexed(embeddedTextTracks, key = { _, t -> t.id }) { _, emb ->
+                                val isSel = subtitlesEnabled && aiDisplayMode == null && (selectedEmbeddedTextId == emb.id || (activeSubs.isEmpty() && emb.selected))
+                                TvosSheetChoiceRow(
+                                    title = emb.label,
+                                    subtitle = "Phụ đề nhúng sẵn trong luồng video",
+                                    selected = isSel,
+                                    leftTarget = activeTabFocusRequester,
+                                    modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                    onClick = { onSelectEmbeddedText(emb) }
+                                )
+                            }
+                        } else if (activeSubs.isEmpty()) {
+                            item(key = "sub_embedded") {
+                                val isSel = subtitlesEnabled && aiDisplayMode == null
+                                TvosSheetChoiceRow(
+                                    title = "Phụ đề tích hợp gốc",
+                                    subtitle = "Hiển thị nguyên bản phụ đề trong luồng video",
+                                    selected = isSel,
+                                    leftTarget = activeTabFocusRequester,
+                                    modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                    onClick = { onSelectEmbeddedText(null) }
+                                )
+                            }
+                        }
+                        item(key = "sub_scale_cycle") {
+                            TvosSheetValueRow(
+                                title = "Cỡ chữ phụ đề",
+                                subtitle = "Nhấn OK hoặc ▶ để đổi cỡ chữ trực tiếp",
+                                valueLabel = currentScaleLabel,
+                                leftTarget = activeTabFocusRequester,
+                                onCycle = {
+                                    val next = PLAYER_SUBTITLE_SCALES[(scaleIdx + 1) % PLAYER_SUBTITLE_SCALES.size]
+                                    onSelectSubtitleScale(next.first, next.second)
+                                }
                             )
+                        }
+                        item(key = "sub_sync_offset") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(SheetCardShape)
+                                    .background(CinemaSurface.copy(alpha = 0.65f))
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Đồng bộ thời gian phụ đề",
+                                        color = PureWhite,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Chỉnh sớm / trễ 0.5 giây khi phụ đề lệch khẩu hình",
+                                        color = CinemaTextMuted,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TvosSheetOptionPill(
+                                        label = "-0.5s",
+                                        selected = false,
+                                        modifier = Modifier.focusProperties { left = activeTabFocusRequester },
+                                        onClick = { onAdjustSubtitleOffset(-500L, false) }
+                                    )
+                                    TvosSheetOptionPill(
+                                        label = offsetLabel,
+                                        selected = subtitleOffsetMs != 0L,
+                                        onClick = { onAdjustSubtitleOffset(0L, true) }
+                                    )
+                                    TvosSheetOptionPill(
+                                        label = "+0.5s",
+                                        selected = false,
+                                        onClick = { onAdjustSubtitleOffset(500L, false) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-            }
 
-            TvosPlayerSheet.STREAMS -> {
-                if (payload.servers.size > 1) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 10.dp)
+                TvosPlayerSheet.STREAMS -> {
+                    val hasBenchmark = streams.size > 1 || payload.servers.size > 1
+                    LazyColumn(
+                        state = streamListState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        itemsIndexed(payload.servers) { idx, srv ->
-                            TvosSheetOptionPill(
-                                label = cleanPlayerServerName(srv.serverName),
-                                selected = idx == serverIndex,
-                                onClick = { onSelectServer(idx) }
+                        if (hasBenchmark) {
+                            item(key = "stream_benchmark") {
+                                TvosSheetChoiceRow(
+                                    title = "Đo tốc độ tự động & Chọn nguồn mượt nhất",
+                                    subtitle = "Đo băng thông song song và chuyển ngay tại phút đang xem",
+                                    selected = false,
+                                    leadingIcon = Icons.Default.Bolt,
+                                    leftTarget = activeTabFocusRequester,
+                                    modifier = Modifier.focusRequester(firstRightFocus),
+                                    onClick = onBenchmarkStreams
+                                )
+                            }
+                        }
+                        if (payload.servers.size > 1) {
+                            itemsIndexed(payload.servers, key = { idx, s -> "srv_${idx}_${s.serverName}" }) { idx, srv ->
+                                val isSel = idx == serverIndex
+                                TvosSheetChoiceRow(
+                                    title = "Máy chủ: ${cleanPlayerServerName(srv.serverName)}",
+                                    subtitle = if (isSel) {
+                                        "${srv.episodes.size} ${if (isLiveSport) "luồng" else "tập"} · Đang sử dụng"
+                                    } else {
+                                        "${srv.episodes.size} ${if (isLiveSport) "luồng" else "tập"} · Nhấn OK để chuyển & giữ nguyên phút đang xem"
+                                    },
+                                    selected = isSel,
+                                    leftTarget = activeTabFocusRequester,
+                                    onClick = { onSelectServer(idx) }
+                                )
+                            }
+                        }
+                        itemsIndexed(streams, key = { idx, s -> "str_${idx}_${s.url}" }) { idx, stream ->
+                            val isSel = idx == activeStreamIndex
+                            TvosSheetChoiceRow(
+                                title = stream.name,
+                                subtitle = when {
+                                    stream.isWebViewFallback -> "Trình phát Web dự phòng"
+                                    stream.isDash -> "Luồng MPEG-DASH · Giữ vị trí đang xem"
+                                    stream.isHls -> "Luồng HLS Native · Giữ vị trí đang xem"
+                                    else -> "Luồng trực tiếp MP4 / MKV"
+                                },
+                                selected = isSel,
+                                leftTarget = activeTabFocusRequester,
+                                modifier = if (!hasBenchmark && idx == 0) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                onClick = { onSelectStream(idx) }
                             )
                         }
                     }
                 }
 
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (streams.size > 1 || payload.servers.size > 1) {
-                        item(key = "stream_benchmark") {
-                            TvosSheetCheckCard(
-                                title = "Đo tốc độ tự động",
-                                subtitle = "Đo băng thông & nhảy sang nguồn mượt nhất (giữ nguyên phút đang xem)",
+                TvosPlayerSheet.OPTIONS -> {
+                    val speeds = remember { listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.5f, 0.75f) }
+                    val sleepOptions = remember(isPureLive) {
+                        if (isPureLive) {
+                            SleepTimerOption.entries.filterNot { it.stopAtEndOfEpisode }
+                        } else {
+                            SleepTimerOption.entries
+                        }
+                    }
+
+                    LazyColumn(
+                        state = optionsListState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        item(key = "opt_upscale") {
+                            TvosSheetValueRow(
+                                title = "Nâng nét Video AI",
+                                subtitle = "Tăng độ sắc nét phần cứng GPU cho phim & thể thao ở 60fps",
+                                valueLabel = upscaleMode.label,
+                                leftTarget = activeTabFocusRequester,
+                                modifier = Modifier.focusRequester(firstRightFocus),
+                                onCycle = { onSelectUpscaleMode(upscaleMode.next()) }
+                            )
+                        }
+                        item(key = "opt_aspect") {
+                            val scaleEntries = VideoScaleMode.entries
+                            val curScaleIdx = scaleEntries.indexOf(scaleMode).coerceAtLeast(0)
+                            TvosSheetValueRow(
+                                title = "Tỉ lệ khung hình",
+                                subtitle = "Tự động vừa màn hình 16:9 hoặc phóng đầy viền đen",
+                                valueLabel = scaleMode.label,
+                                leftTarget = activeTabFocusRequester,
+                                onCycle = {
+                                    onSelectScaleMode(scaleEntries[(curScaleIdx + 1) % scaleEntries.size])
+                                }
+                            )
+                        }
+                        item(key = "opt_dialogue_boost") {
+                            TvosSheetValueRow(
+                                title = "Tăng rõ lời thoại DSP",
+                                subtitle = "Nâng dải âm giọng nói khi nhạc nền hoặc tiếng sân vận động lớn",
+                                valueLabel = dialogueBoostMode.label,
+                                leftTarget = activeTabFocusRequester,
+                                onCycle = { onSelectDialogueBoostMode(dialogueBoostMode.next()) }
+                            )
+                        }
+                        if (audioTracks.size > 1) {
+                            item(key = "opt_audio") {
+                                val activeAudioIdx = audioTracks.indexOfFirst { it.selected }.coerceAtLeast(0)
+                                val activeAudio = audioTracks[activeAudioIdx]
+                                TvosSheetValueRow(
+                                    title = "Kênh âm thanh (${audioTracks.size} luồng)",
+                                    subtitle = "Đổi thuyết minh / âm thanh gốc trực tiếp",
+                                    valueLabel = activeAudio.label,
+                                    leftTarget = activeTabFocusRequester,
+                                    onCycle = {
+                                        onSelectAudioTrack(audioTracks[(activeAudioIdx + 1) % audioTracks.size])
+                                    }
+                                )
+                            }
+                        }
+                        item(key = "opt_sleep_timer") {
+                            val sIdx = sleepOptions.indexOf(sleepTimerOption).coerceAtLeast(0)
+                            TvosSheetValueRow(
+                                title = "Hẹn giờ ngủ TV",
+                                subtitle = "Tự động lưu tiến độ và dừng phát khi hết giờ",
+                                valueLabel = sleepTimerOption.label,
+                                leftTarget = activeTabFocusRequester,
+                                onCycle = {
+                                    onSelectSleepTimer(sleepOptions[(sIdx + 1) % sleepOptions.size])
+                                }
+                            )
+                        }
+                        if (!isPureLive) {
+                            item(key = "opt_speed") {
+                                val spIdx = speeds.indexOfFirst { kotlin.math.abs(it - playbackSpeed) < 0.03f }.coerceAtLeast(0)
+                                TvosSheetValueRow(
+                                    title = "Tốc độ phát",
+                                    subtitle = "Tăng hoặc giảm tốc độ xem phim",
+                                    valueLabel = if (playbackSpeed == 1.0f) "1.0x (Chuẩn)" else "${playbackSpeed}x",
+                                    leftTarget = activeTabFocusRequester,
+                                    onCycle = {
+                                        onSelectSpeed(speeds[(spIdx + 1) % speeds.size])
+                                    }
+                                )
+                            }
+                        }
+                        item(key = "opt_decoder") {
+                            TvosSheetValueRow(
+                                title = "Giải mã màu Video",
+                                subtitle = "Bật SW nếu gặp phim Dolby Vision bị ám tím/xanh trên TV",
+                                valueLabel = if (preferSoftwareDecoder) "Chống tím Dolby (SW)" else "Phần cứng (HW · Mượt)",
+                                leftTarget = activeTabFocusRequester,
+                                onCycle = { onToggleDecoder(!preferSoftwareDecoder) }
+                            )
+                        }
+                        item(key = "opt_pip") {
+                            TvosSheetChoiceRow(
+                                title = "Thu nhỏ góc màn hình (PiP)",
+                                subtitle = "Tiếp tục xem trong cửa sổ nhỏ khi duyệt nội dung khác",
                                 selected = false,
-                                leadingIcon = Icons.Default.Bolt,
-                                cardWidth = 252.dp,
-                                modifier = Modifier.focusRequester(firstFocus),
-                                onClick = onBenchmarkStreams
+                                leadingIcon = Icons.Default.PictureInPictureAlt,
+                                leftTarget = activeTabFocusRequester,
+                                onClick = onTriggerPip
                             )
-                        }
-                    }
-                    itemsIndexed(streams) { idx, stream ->
-                        val isSel = idx == activeStreamIndex
-                        TvosSheetCheckCard(
-                            title = stream.name,
-                            subtitle = when {
-                                stream.isWebViewFallback -> "Trình phát Web dự phòng"
-                                stream.isDash -> "Luồng MPEG-DASH · Giữ vị trí xem"
-                                stream.isHls -> "Luồng HLS Native · Giữ vị trí xem"
-                                else -> "Luồng trực tiếp MP4 / MKV"
-                            },
-                            selected = isSel,
-                            cardWidth = 228.dp,
-                            modifier = if (streams.size <= 1 && payload.servers.size <= 1 && idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
-                            onClick = { onSelectStream(idx) }
-                        )
-                    }
-                }
-            }
-
-            TvosPlayerSheet.OPTIONS -> {
-                val speeds = remember { listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(11.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    item(key = "opt_upscale") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "Nâng nét AI",
-                                color = CinemaTextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(104.dp)
-                            )
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(VideoUpscaleMode.entries) { _, upMode ->
-                                    val isSel = upMode == upscaleMode
-                                    TvosSheetOptionPill(
-                                        label = upMode.label,
-                                        selected = isSel,
-                                        modifier = if (isSel) Modifier.focusRequester(firstFocus) else Modifier,
-                                        onClick = { onSelectUpscaleMode(upMode) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "opt_aspect") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "Khung hình",
-                                color = CinemaTextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(104.dp)
-                            )
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(VideoScaleMode.entries) { _, mode ->
-                                    val isSel = mode == scaleMode
-                                    TvosSheetOptionPill(
-                                        label = mode.label,
-                                        selected = isSel,
-                                        onClick = { onSelectScaleMode(mode) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (audioTracks.size > 1) {
-                        item(key = "opt_audio") {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Text(
-                                    text = "Âm thanh",
-                                    color = CinemaTextSecondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.width(104.dp)
-                                )
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    itemsIndexed(audioTracks, key = { _, a -> a.id }) { _, opt ->
-                                        TvosSheetOptionPill(
-                                            label = opt.label,
-                                            selected = opt.selected,
-                                            onClick = { onSelectAudioTrack(opt) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "opt_dialogue_boost") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "Rõ lời thoại",
-                                color = CinemaTextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(104.dp)
-                            )
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(DialogueBoostMode.entries) { _, bMode ->
-                                    TvosSheetOptionPill(
-                                        label = bMode.label,
-                                        selected = bMode == dialogueBoostMode,
-                                        onClick = { onSelectDialogueBoostMode(bMode) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "opt_sleep_timer") {
-                        val sleepOptions = remember(isPureLive) {
-                            if (isPureLive) {
-                                SleepTimerOption.entries.filterNot { it.stopAtEndOfEpisode }
-                            } else {
-                                SleepTimerOption.entries
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "Hẹn giờ ngủ",
-                                color = CinemaTextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(104.dp)
-                            )
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(sleepOptions) { _, sOpt ->
-                                    TvosSheetOptionPill(
-                                        label = sOpt.label,
-                                        selected = sOpt == sleepTimerOption,
-                                        onClick = { onSelectSleepTimer(sOpt) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "opt_decoder") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "Giải mã màu",
-                                color = CinemaTextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(104.dp)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TvosSheetOptionPill(
-                                    label = "Phần cứng (HW · Mượt nhất)",
-                                    selected = !preferSoftwareDecoder,
-                                    onClick = { onToggleDecoder(false) }
-                                )
-                                TvosSheetOptionPill(
-                                    label = "Chống tím màu Dolby (SW)",
-                                    selected = preferSoftwareDecoder,
-                                    onClick = { onToggleDecoder(true) }
-                                )
-                            }
-                        }
-                    }
-
-                    if (!isPureLive) {
-                        item(key = "opt_speed") {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Text(
-                                    text = "Tốc độ phát",
-                                    color = CinemaTextSecondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.width(104.dp)
-                                )
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    itemsIndexed(speeds) { _, spd ->
-                                        TvosSheetOptionPill(
-                                            label = if (spd == 1.0f) "1.0x (Chuẩn)" else "${spd}x",
-                                            selected = spd == playbackSpeed,
-                                            onClick = { onSelectSpeed(spd) }
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
-            }
 
-            TvosPlayerSheet.NONE -> Unit
+                TvosPlayerSheet.NONE -> Unit
+            }
         }
     }
 }
@@ -3133,82 +3217,208 @@ private fun episodesCountKey(payload: PlayerLaunchPayload, serverIndex: Int): In
     payload.servers.getOrNull(serverIndex)?.episodes?.size ?: 0
 
 @Composable
-private fun TvosSheetCheckCard(
+private fun TvosSheetEpisodeCell(
     title: String,
-    subtitle: String? = null,
     selected: Boolean,
-    leadingIcon: ImageVector? = null,
-    cardWidth: androidx.compose.ui.unit.Dp = 210.dp,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(110),
-        label = "tvosSheetCardScale"
-    )
+    val bg = when {
+        focused -> PureWhite
+        selected -> PureWhite.copy(alpha = 0.20f)
+        else -> CinemaSurface.copy(alpha = 0.72f)
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .tvFocusScale(focused = focused, focusedScale = 1.03f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(
+                width = if (selected && !focused) 1.dp else 0.dp,
+                color = if (selected && !focused) CinemaActiveRim else PureTransparent,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = title,
+            color = if (focused) CinemaBackground else PureWhite,
+            fontSize = 13.5.sp,
+            fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (selected) {
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = "Đang phát",
+                tint = if (focused) CinemaBackground else PureWhite,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+    }
+}
+
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TvosSheetChoiceRow(
+    title: String,
+    subtitle: String? = null,
+    selected: Boolean,
+    leadingIcon: ImageVector? = null,
+    leftTarget: FocusRequester,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     val bg = when {
         focused -> PureWhite
         selected -> PureWhite.copy(alpha = 0.18f)
-        else -> CinemaSurface.copy(alpha = 0.76f)
+        else -> CinemaSurface.copy(alpha = 0.68f)
     }
 
-    Column(
+    Row(
         modifier = modifier
-            .width(cardWidth)
-            .height(92.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .fillMaxWidth()
+            .focusProperties { left = leftTarget }
+            .tvFocusScale(focused = focused, focusedScale = 1.015f)
             .clip(SheetCardShape)
             .background(bg)
+            .border(
+                width = if (selected && !focused) 1.dp else 0.dp,
+                color = if (selected && !focused) CinemaActiveRim else PureTransparent,
+                shape = RoundedCornerShape(14.dp)
+            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        verticalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = title,
-                color = if (focused) CinemaBackground else PureWhite,
-                fontSize = 14.sp,
-                fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            if (selected) {
-                Spacer(Modifier.width(6.dp))
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Đang chọn",
-                    tint = if (focused) CinemaBackground else PureWhite,
-                    modifier = Modifier.size(16.dp)
-                )
-            } else if (leadingIcon != null) {
-                Spacer(Modifier.width(6.dp))
+            if (leadingIcon != null) {
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
                     tint = if (focused) CinemaBackground else CinemaGold,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(17.dp)
                 )
             }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = if (focused) CinemaBackground else PureWhite,
+                    fontSize = 14.5.sp,
+                    fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
-        if (!subtitle.isNullOrBlank()) {
+        if (selected) {
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = "Đang chọn",
+                tint = if (focused) CinemaBackground else PureWhite,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+    }
+}
+
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TvosSheetValueRow(
+    title: String,
+    subtitle: String,
+    valueLabel: String,
+    leftTarget: FocusRequester,
+    modifier: Modifier = Modifier,
+    onCycle: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .focusProperties { left = leftTarget }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown &&
+                    ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT &&
+                    ev.nativeKeyEvent.repeatCount == 0
+                ) {
+                    onCycle()
+                    true
+                } else {
+                    false
+                }
+            }
+            .tvFocusScale(focused = focused, focusedScale = 1.015f)
+            .clip(SheetCardShape)
+            .background(if (focused) PureWhite else CinemaSurface.copy(alpha = 0.68f))
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onCycle)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
+            Text(
+                text = title,
+                color = if (focused) CinemaBackground else PureWhite,
+                fontSize = 14.5.sp,
+                fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Text(
                 text = subtitle,
                 color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
-                fontSize = 11.5.sp,
-                lineHeight = 15.5.sp,
-                maxLines = 2,
+                fontSize = 12.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(PillControlShape)
+                .background(if (focused) CinemaBackground.copy(alpha = 0.12f) else CinemaGlassActive)
+                .padding(horizontal = 12.dp, vertical = 5.dp)
+        ) {
+            Text(
+                text = "$valueLabel  ▸",
+                color = if (focused) CinemaBackground else PureWhite,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
         }
     }
@@ -3223,19 +3433,11 @@ private fun TvosSheetOptionPill(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1f,
-        animationSpec = tween(100),
-        label = "tvosOptPillScale"
-    )
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.04f)
             .clip(PillControlShape)
             .background(
                 when {
@@ -3279,11 +3481,6 @@ private fun TvosTransportIconButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.10f else 1f,
-        animationSpec = spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMediumLow),
-        label = "tvosTransportIconScale"
-    )
     val size = if (primary) 44.dp else 36.dp
     val bg = when {
         focused -> PureWhite
@@ -3293,10 +3490,7 @@ private fun TvosTransportIconButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.08f)
             .size(size)
             .clip(CircleShape)
             .background(bg)
@@ -3321,11 +3515,6 @@ private fun TvosTransportPillButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-        label = "tvosTransportPillScale"
-    )
     val bg = when {
         focused -> PureWhite
         emphasized -> PureWhite.copy(alpha = 0.24f)
@@ -3335,10 +3524,7 @@ private fun TvosTransportPillButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.05f)
             .clip(PillControlShape)
             .background(bg)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
@@ -3414,7 +3600,7 @@ private fun AiSubtitleCaptionOverlay(
             .padding(
                 start = 72.dp,
                 end = 72.dp,
-                bottom = if (elevatedForHud) 138.dp else 32.dp
+                bottom = if (elevatedForHud) 184.dp else 32.dp
             ),
         contentAlignment = Alignment.BottomCenter
     ) {

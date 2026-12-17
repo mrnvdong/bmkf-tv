@@ -42,6 +42,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.bmkf.tv.data.storage.LocalStorage
 import com.bmkf.tv.data.sync.CloudWatchSyncManager
+import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlassActive
@@ -67,6 +68,7 @@ fun CloudWatchSyncDialog(
     val isSyncing by CloudWatchSyncManager.isSyncing.collectAsState()
 
     var codeInput by remember { mutableStateOf(settings.watchSyncCode) }
+    var replaceOnFirstDigit by remember { mutableStateOf(settings.watchSyncCode.isNotBlank()) }
     var feedbackText by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
     val primaryFocus = remember { FocusRequester() }
@@ -74,6 +76,26 @@ fun CloudWatchSyncDialog(
     LaunchedEffect(Unit) {
         delay(50L)
         runCatching { primaryFocus.requestFocus() }
+    }
+
+    fun handleDigitInput(digit: String) {
+        isError = false
+        if (replaceOnFirstDigit) {
+            codeInput = digit
+            replaceOnFirstDigit = false
+        } else if (codeInput.length < 8) {
+            codeInput += digit
+        }
+    }
+
+    fun handleDeleteDigit() {
+        isError = false
+        if (replaceOnFirstDigit) {
+            codeInput = ""
+            replaceOnFirstDigit = false
+        } else if (codeInput.isNotEmpty()) {
+            codeInput = codeInput.dropLast(1)
+        }
     }
 
     fun triggerSync(targetCode: String) {
@@ -94,6 +116,7 @@ fun CloudWatchSyncDialog(
             )
             res.onSuccess { summary ->
                 codeInput = summary.code
+                replaceOnFirstDigit = true
                 isError = false
                 val msg = "Đồng bộ mã ${summary.code} thành công: ${summary.historyCount} phim xem dở · ${summary.movieFavoritesCount} phim lưu · ${summary.tvFavoritesCount} kênh TV."
                 feedbackText = msg
@@ -112,18 +135,22 @@ fun CloudWatchSyncDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.78f))
+                .background(Color.Black.copy(alpha = 0.80f))
+                .nonFocusableTap { onDismiss() }
                 .onPreviewKeyEvent { ev ->
                     val nk = ev.nativeKeyEvent
                     if (nk.action == KeyEvent.ACTION_DOWN) {
                         when (nk.keyCode) {
                             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
-                                val digit = (nk.keyCode - KeyEvent.KEYCODE_0).toString()
-                                if (codeInput.length < 8) codeInput += digit
+                                handleDigitInput((nk.keyCode - KeyEvent.KEYCODE_0).toString())
                                 true
                             }
-                            KeyEvent.KEYCODE_DEL -> {
-                                if (codeInput.isNotEmpty()) codeInput = codeInput.dropLast(1)
+                            in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> {
+                                handleDigitInput((nk.keyCode - KeyEvent.KEYCODE_NUMPAD_0).toString())
+                                true
+                            }
+                            KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_CLEAR -> {
+                                handleDeleteDigit()
                                 true
                             }
                             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
@@ -139,12 +166,13 @@ fun CloudWatchSyncDialog(
             Column(
                 modifier = Modifier
                     .width(590.dp)
-                    .clip(RoundedCornerShape(26.dp))
+                    .clip(RoundedCornerShape(24.dp))
                     .background(CinemaGlassStrong)
-                    .border(1.dp, CinemaBorderSubtle, RoundedCornerShape(26.dp))
-                    .padding(horizontal = 30.dp, vertical = 26.dp),
+                    .border(1.25.dp, CinemaActiveRim, RoundedCornerShape(24.dp))
+                    .nonFocusableTap { }
+                    .padding(horizontal = 30.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(13.dp)
             ) {
                 Text(
                     text = "Đồng bộ Đám mây Đa Thiết Bị",
@@ -153,27 +181,26 @@ fun CloudWatchSyncDialog(
                     fontWeight = FontWeight.ExtraBold
                 )
                 Text(
-                    text = "Dùng chung 1 mã 6 chữ số giữa BMK TV Home, BMKF TV (phòng khách / phòng ngủ) và màn hình xe CarHub VF5 để tiếp tục xem đúng giây đang dở.",
+                    text = "Dùng chung 1 mã 6 chữ số giữa BMKF TV, BMK TV Home (phòng khách / phòng ngủ) và màn hình xe CarHub VF5 để tiếp tục xem đúng giây đang dở.",
                     color = CinemaTextSecondary,
                     fontSize = 12.5.sp,
                     textAlign = TextAlign.Center
                 )
 
-                // Large Code Display Box
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
-                        .background(CinemaSurface)
-                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(16.dp))
-                        .padding(vertical = 13.dp, horizontal = 20.dp),
+                        .background(if (replaceOnFirstDigit && codeInput.isNotBlank()) CinemaGlassActive else CinemaSurface)
+                        .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+                        .padding(vertical = 12.dp, horizontal = 20.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "MÃ GIA ĐÌNH",
                         color = CinemaTextMuted,
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
@@ -186,21 +213,18 @@ fun CloudWatchSyncDialog(
                     Text(
                         text = if (settings.watchSyncCode.isNotBlank()) "Đang gắn: ${settings.watchSyncCode}" else "Chưa gắn mã",
                         color = if (settings.watchSyncCode.isNotBlank()) CinemaLiveGreen else CinemaTextMuted,
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
 
-                // D-Pad Numeric Keypad Row (0..9 + Xóa)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("1", "2", "3", "4", "5", "6").forEachIndexed { idx, d ->
                             WatchSyncKeyButton(
                                 label = d,
                                 modifier = if (idx == 0) Modifier.focusRequester(primaryFocus) else Modifier,
-                                onClick = {
-                                    if (codeInput.length < 8) codeInput += d
-                                }
+                                onClick = { handleDigitInput(d) }
                             )
                         }
                     }
@@ -208,17 +232,13 @@ fun CloudWatchSyncDialog(
                         listOf("7", "8", "9", "0").forEach { d ->
                             WatchSyncKeyButton(
                                 label = d,
-                                onClick = {
-                                    if (codeInput.length < 8) codeInput += d
-                                }
+                                onClick = { handleDigitInput(d) }
                             )
                         }
                         WatchSyncKeyButton(
-                            label = "⌫ Xóa",
+                            label = if (replaceOnFirstDigit && codeInput.isNotBlank()) "⌫ Đổi mã" else "⌫ Xóa",
                             width = 140.dp,
-                            onClick = {
-                                if (codeInput.isNotEmpty()) codeInput = codeInput.dropLast(1)
-                            }
+                            onClick = { handleDeleteDigit() }
                         )
                     }
                 }
@@ -253,6 +273,7 @@ fun CloudWatchSyncDialog(
                         onClick = {
                             val generated = CloudWatchSyncManager.generateSixDigitCode()
                             codeInput = generated
+                            replaceOnFirstDigit = true
                             triggerSync(generated)
                         }
                     )
@@ -263,6 +284,7 @@ fun CloudWatchSyncDialog(
                             onClick = {
                                 storage.updateSettings { it.copy(watchSyncCode = "", lastWatchSyncEpochMs = 0L) }
                                 codeInput = ""
+                                replaceOnFirstDigit = false
                                 isError = false
                                 feedbackText = "Đã ngắt liên kết mã đồng bộ trên TV này."
                                 onSyncedSummary("Đã tắt đồng bộ đám mây trên thiết bị này.")
@@ -293,10 +315,11 @@ private fun WatchSyncKeyButton(
         modifier = modifier
             .width(width)
             .height(44.dp)
+            .tvFocusScale(focused = focused, focusedScale = 1.04f, durationMillis = 85)
             .clip(RoundedCornerShape(12.dp))
             .background(if (focused) Color.White else CinemaSurface)
             .border(
-                width = 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = if (focused) Color.White else CinemaBorderSubtle,
                 shape = RoundedCornerShape(12.dp)
             )
@@ -324,6 +347,7 @@ private fun WatchSyncActionPill(
     Box(
         modifier = modifier
             .height(44.dp)
+            .tvFocusScale(focused = focused, focusedScale = 1.04f, durationMillis = 85)
             .clip(RoundedCornerShape(13.dp))
             .background(
                 when {
@@ -333,7 +357,7 @@ private fun WatchSyncActionPill(
                 }
             )
             .border(
-                width = 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = if (focused) Color.White else CinemaBorderSubtle,
                 shape = RoundedCornerShape(13.dp)
             )
@@ -343,7 +367,7 @@ private fun WatchSyncActionPill(
         Text(
             text = label,
             color = if (focused) CinemaBackground else Color.White,
-            fontSize = 13.sp,
+            fontSize = 13.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )

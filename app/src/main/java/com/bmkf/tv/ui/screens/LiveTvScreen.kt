@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,7 +53,6 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,45 +67,42 @@ import com.bmkf.tv.ui.components.EmptyState
 import com.bmkf.tv.ui.components.ErrorRetryState
 import com.bmkf.tv.ui.components.LoadingState
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
+import com.bmkf.tv.ui.components.tvClickableWithMenu
+import com.bmkf.tv.ui.components.tvFocusScale
 import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlassActive
 import com.bmkf.tv.ui.theme.CinemaGlassRim
 import com.bmkf.tv.ui.theme.CinemaGold
+import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaSurfaceFocused
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import com.bmkf.tv.ui.theme.TvTypography
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val LIVE_TV_COLUMNS = 3
+private const val LIVE_TV_GRID_COLUMNS = 3
+private const val MAX_RAIL_GROUPS = 9
 private val RailContainerShape = RoundedCornerShape(16.dp)
 private val RailItemShape = RoundedCornerShape(10.dp)
 private val ChannelTileShape = RoundedCornerShape(13.dp)
+private val ChannelNumShape = RoundedCornerShape(5.dp)
 private val ProgressTrackShape = RoundedCornerShape(50)
 private val RailPanelBg = Color(0xFF0E111A)
 private val EpgStripBg = Color(0xFF10141F)
 
-/**
- * 10-Foot TV Live Broadcast Browser (Gemini × Muse Hardened Blueprint):
- * - Non-lazy fixed 186dp Left Rail with <= 9 logical groups (9×38dp + spacing = 358dp, always fits 480dp-540dp
- *   without scrolling — every FocusRequester is guaranteed attached, zero relayout!)
- * - Structured-concurrency 180ms focus dwell (auto-cancels immediately on unfocus/Right/Up/dispose!)
- * - Scoped EPG Status Strip (reads focused channel state internally -> zero full-screen recomposition on D-pad move!)
- * - 3-column high-density horizontal EPG cards (15-18 channels visible at 3m, graphicsLayer only on focused tile, 0 blur)
- * - 3-key group switching from anywhere in the grid: BACK -> Down -> Right!
- */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun LiveTvScreen(
     app: BmkfTvApp,
     gridState: LazyGridState,
-    selectedGroupIndex: Int,
-    onSelectGroupIndex: (Int) -> Unit,
-    contentFocusRequester: FocusRequester,
+    selectedGroupIndex: Int = 0,
+    onSelectGroupIndex: (Int) -> Unit = {},
+    contentFocusRequester: FocusRequester? = null,
     onPlayChannel: (LiveChannel) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -118,32 +115,33 @@ fun LiveTvScreen(
     val favSet = remember(favoriteIds) { favoriteIds.toSet() }
 
     val groups = remember(allChannels, settings.showAllVmttvChannels, settings.hideAdultContent, favoriteIds) {
-        app.liveTvRepository.railGroups(settings.showAllVmttvChannels, favoriteIds)
+        app.liveTvRepository.railGroups(settings.showAllVmttvChannels, favoriteIds).take(MAX_RAIL_GROUPS)
     }
 
     val safeGroupIndex = selectedGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
     val activeGroup = groups.getOrNull(safeGroupIndex)
     val channels = activeGroup?.channels.orEmpty()
 
-    // Single global 60s clock for EPG progress bars (zero per-card timers!)
-    var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(60_000L)
-            nowTick = System.currentTimeMillis()
-        }
-    }
-
-    // Isolated state holder read ONLY by LiveTvEpgStatusStrip so D-pad moves never recompose Rail or Grid!
     val focusedChannelState = remember { mutableStateOf<LiveChannel?>(null) }
+    val lastChannelByGroup = remember { HashMap<String, String>() }
+    val savedScrollByGroup = remember { HashMap<String, Int>() }
     var gridHasFocus by remember { mutableStateOf(false) }
+    var isRefreshingManual by remember { mutableStateOf(false) }
+    var statusFlash by remember { mutableStateOf<String?>(null) }
 
-    val activeRailFocusRequester = contentFocusRequester
-    // Always attached to the LazyVerticalGrid focusGroup container -> never uninitialized on scroll!
+    val fallbackRailRequester = remember { FocusRequester() }
+    val activeRailFocusRequester = contentFocusRequester ?: fallbackRailRequester
     val gridContainerFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
         app.liveTvRepository.loadInitialIfNeeded()
+    }
+
+    LaunchedEffect(statusFlash) {
+        if (statusFlash != null) {
+            delay(2200L)
+            statusFlash = null
+        }
     }
 
     LaunchedEffect(groups.size) {
@@ -153,12 +151,15 @@ fun LiveTvScreen(
     }
 
     LaunchedEffect(activeGroup?.id) {
-        runCatching { gridState.scrollToItem(0) }
-        focusedChannelState.value = channels.firstOrNull()
+        val gId = activeGroup?.id ?: return@LaunchedEffect
+        val targetScrollIdx = savedScrollByGroup[gId] ?: 0
+        runCatching { gridState.scrollToItem(targetScrollIdx.coerceIn(0, (channels.size - 1).coerceAtLeast(0))) }
+        val rememberedId = lastChannelByGroup[gId]
+        focusedChannelState.value = channels.firstOrNull { it.id == rememberedId } ?: channels.firstOrNull()
     }
 
-    // Pressing BACK anywhere inside the channel grid returns focus immediately to the active Rail item!
     BackHandler(enabled = gridHasFocus && groups.isNotEmpty()) {
+        activeGroup?.id?.let { savedScrollByGroup[it] = gridState.firstVisibleItemIndex }
         runCatching { activeRailFocusRequester.requestFocus() }
     }
 
@@ -174,19 +175,18 @@ fun LiveTvScreen(
         return
     }
 
-    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 14.dp, bottomMargin = 18.dp)
+    val bringIntoViewSpec = rememberGentleBringIntoViewSpec(topMargin = 14.dp, bottomMargin = 18.dp)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaBackground)
-            .padding(start = 26.dp, end = 26.dp, top = 58.dp, bottom = 12.dp)
+            .padding(start = 26.dp, end = 26.dp, top = 56.dp, bottom = 12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Fixed Non-Lazy 186dp Left Rail (<= 9 items, always composed, fits even 480dp!)
             Column(
                 modifier = Modifier
                     .width(186.dp)
@@ -205,10 +205,10 @@ fun LiveTvScreen(
                         val focused by interaction.collectIsFocusedAsState()
                         val selected = idx == safeGroupIndex
 
-                        // Structured concurrency: cancels automatically the instant focus leaves this item!
                         LaunchedEffect(focused, idx, safeGroupIndex) {
                             if (focused && idx != safeGroupIndex) {
                                 delay(180L)
+                                activeGroup?.id?.let { savedScrollByGroup[it] = gridState.firstVisibleItemIndex }
                                 onSelectGroupIndex(idx)
                             }
                         }
@@ -216,7 +216,7 @@ fun LiveTvScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(38.dp)
+                                .height(35.dp)
                                 .then(if (selected) Modifier.focusRequester(activeRailFocusRequester) else Modifier)
                                 .focusProperties {
                                     if (channels.isNotEmpty()) {
@@ -238,6 +238,7 @@ fun LiveTvScreen(
                                 )
                                 .clickable(interactionSource = interaction, indication = null) {
                                     if (idx != safeGroupIndex) {
+                                        activeGroup?.id?.let { savedScrollByGroup[it] = gridState.firstVisibleItemIndex }
                                         onSelectGroupIndex(idx)
                                     }
                                     scope.launch {
@@ -257,7 +258,7 @@ fun LiveTvScreen(
                                     Box(
                                         modifier = Modifier
                                             .width(3.dp)
-                                            .height(15.dp)
+                                            .height(14.dp)
                                             .clip(ProgressTrackShape)
                                             .background(Color.White)
                                     )
@@ -270,7 +271,7 @@ fun LiveTvScreen(
                                         selected -> Color.White
                                         else -> CinemaTextSecondary
                                     },
-                                    fontSize = 14.5.sp,
+                                    fontSize = TvTypography.CardTitle,
                                     fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -299,7 +300,6 @@ fun LiveTvScreen(
                 )
                 Spacer(Modifier.height(5.dp))
 
-                // Quiet Refresh button anchored safely at foot of Rail (never blocks channel grid Up/Down)
                 val refreshInteraction = remember { MutableInteractionSource() }
                 val refreshFocused by refreshInteraction.collectIsFocusedAsState()
                 Row(
@@ -315,32 +315,45 @@ fun LiveTvScreen(
                         .clip(RailItemShape)
                         .background(if (refreshFocused) Color.White else Color.Transparent)
                         .clickable(interactionSource = refreshInteraction, indication = null) {
-                            scope.launch {
-                                app.liveTvRepository.refreshPlaylist(force = true)
-                                app.liveTvRepository.refreshEpg(force = true)
+                            if (!isRefreshingManual) {
+                                scope.launch {
+                                    isRefreshingManual = true
+                                    statusFlash = "Đang cập nhật danh sách kênh & lịch phát sóng…"
+                                    app.liveTvRepository.refreshPlaylist(force = true)
+                                    app.liveTvRepository.refreshEpg(force = true)
+                                    isRefreshingManual = false
+                                    statusFlash = "Đã cập nhật danh sách kênh mới nhất"
+                                }
                             }
                         }
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Làm mới kênh",
-                        tint = if (refreshFocused) CinemaBackground else CinemaTextMuted,
-                        modifier = Modifier.size(14.dp)
-                    )
+                    if (isRefreshingManual) {
+                        CircularProgressIndicator(
+                            color = if (refreshFocused) CinemaBackground else Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Làm mới kênh",
+                            tint = if (refreshFocused) CinemaBackground else CinemaTextMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                     Text(
-                        text = "Làm mới kênh",
+                        text = if (isRefreshingManual) "Đang cập nhật…" else "Làm mới kênh",
                         color = if (refreshFocused) CinemaBackground else CinemaTextMuted,
-                        fontSize = 12.sp,
-                        fontWeight = if (refreshFocused) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (refreshFocused) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1
                     )
                 }
             }
 
-            // 2. Right Broadcast Pane: Scoped EPG Status Strip + 3-Column EPG Channel Grid
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -352,23 +365,24 @@ fun LiveTvScreen(
                     fallbackChannel = channels.firstOrNull() ?: app.liveTvRepository.defaultStartChannel(),
                     groupTitle = activeGroup?.title.orEmpty(),
                     channelCount = channels.size,
-                    epgMap = epgMap,
-                    nowTick = nowTick
+                    gridHasFocus = gridHasFocus,
+                    statusFlash = statusFlash,
+                    epgMap = epgMap
                 )
 
-                Spacer(Modifier.height(9.dp))
+                Spacer(Modifier.height(8.dp))
 
                 if (channels.isEmpty()) {
                     EmptyState(
                         title = "Chưa có kênh trong nhóm này",
-                        subtitle = "Nhấn MENU khi đang xem kênh để thêm vào Yêu thích, hoặc chọn nhóm khác bên trái.",
+                        subtitle = "Nhấn giữ OK / MENU trên kênh bất kỳ để lưu Yêu thích, hoặc chọn nhóm khác bên trái",
                         fillMaxSize = true
                     )
                 } else {
-                    CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
                         LazyVerticalGrid(
                             state = gridState,
-                            columns = GridCells.Fixed(LIVE_TV_COLUMNS),
+                            columns = GridCells.Fixed(LIVE_TV_GRID_COLUMNS),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .focusRequester(gridContainerFocusRequester)
@@ -383,10 +397,10 @@ fun LiveTvScreen(
                                 key = { _, ch -> ch.id },
                                 contentType = { _, _ -> "live_tv_tile_3col" }
                             ) { idx, channel ->
-                                val nowProg = remember(channel.tvgId, epgMap, nowTick) {
-                                    app.liveTvRepository.nowNextFor(channel, nowTick).now
+                                val nowProg = remember(channel.tvgId, epgMap) {
+                                    app.liveTvRepository.nowNextFor(channel).now
                                 }
-                                val isLeftColumn = idx % LIVE_TV_COLUMNS == 0
+                                val isLeftColumn = idx % LIVE_TV_GRID_COLUMNS == 0
                                 val tileModifier = if (isLeftColumn) {
                                     Modifier.focusProperties { left = activeRailFocusRequester }
                                 } else {
@@ -398,7 +412,18 @@ fun LiveTvScreen(
                                     nowProgram = nowProg,
                                     isFavorite = channel.id in favSet,
                                     modifier = tileModifier,
-                                    onFocused = { focusedChannelState.value = channel },
+                                    onFocused = {
+                                        focusedChannelState.value = channel
+                                        activeGroup?.id?.let { lastChannelByGroup[it] = channel.id }
+                                    },
+                                    onToggleFavorite = {
+                                        val added = app.storage.toggleFavoriteChannel(channel.id)
+                                        statusFlash = if (added) {
+                                            "Đã lưu ${channel.name} vào Kênh yêu thích"
+                                        } else {
+                                            "Đã bỏ ${channel.name} khỏi Kênh yêu thích"
+                                        }
+                                    },
                                     onClick = { onPlayChannel(channel) }
                                 )
                             }
@@ -417,9 +442,18 @@ private fun LiveTvEpgStatusStrip(
     fallbackChannel: LiveChannel?,
     groupTitle: String,
     channelCount: Int,
-    epgMap: Map<String, List<EpgProgram>>,
-    nowTick: Long
+    gridHasFocus: Boolean,
+    statusFlash: String?,
+    epgMap: Map<String, List<EpgProgram>>
 ) {
+    var nowTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            nowTick = System.currentTimeMillis()
+        }
+    }
+
     val rawFocused = focusedChannelState.value
     var debouncedChannel by remember(fallbackChannel?.id) { mutableStateOf(rawFocused ?: fallbackChannel) }
     LaunchedEffect(rawFocused?.id, fallbackChannel?.id) {
@@ -438,7 +472,7 @@ private fun LiveTvEpgStatusStrip(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(44.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(EpgStripBg)
             .border(0.75.dp, CinemaGlassRim, RoundedCornerShape(12.dp))
@@ -446,7 +480,17 @@ private fun LiveTvEpgStatusStrip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp)
     ) {
-        if (channel != null) {
+        if (statusFlash != null) {
+            Text(
+                text = statusFlash,
+                color = CinemaLiveGreen,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        } else if (channel != null) {
             AppleTvFormatBadge(text = "Kênh ${channel.number.toString().padStart(2, '0')}")
             Text(
                 text = channel.name,
@@ -456,11 +500,7 @@ private fun LiveTvEpgStatusStrip(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = "·",
-                color = CinemaTextMuted,
-                fontSize = 14.sp
-            )
+            Text(text = "·", color = CinemaTextMuted, fontSize = 14.sp)
             val epgLine = when {
                 nowProgram != null && nextProgram != null ->
                     "${nowProgram.formatTimeRange()} ${nowProgram.title}  ·  Tiếp ${nextProgram.formatStartTime()}: ${nextProgram.title}"
@@ -472,7 +512,7 @@ private fun LiveTvEpgStatusStrip(
             Text(
                 text = epgLine,
                 color = CinemaTextSecondary,
-                fontSize = 13.sp,
+                fontSize = 12.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -486,10 +526,11 @@ private fun LiveTvEpgStatusStrip(
                 modifier = Modifier.weight(1f)
             )
         }
+
         Text(
-            text = "BACK Đổi nhóm  ·  OK Xem",
+            text = if (gridHasFocus) "BACK Đổi nhóm · MENU Yêu thích" else "OK / → Chọn kênh",
             color = CinemaTextMuted,
-            fontSize = 11.5.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1
         )
@@ -503,6 +544,7 @@ private fun LiveTvCompactChannelCard(
     isFavorite: Boolean,
     modifier: Modifier = Modifier,
     onFocused: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -516,18 +558,8 @@ private fun LiveTvCompactChannelCard(
         modifier = modifier
             .fillMaxWidth()
             .height(72.dp)
-            .then(
-                if (focused) {
-                    Modifier
-                        .zIndex(2f)
-                        .graphicsLayer {
-                            scaleX = 1.03f
-                            scaleY = 1.03f
-                        }
-                } else {
-                    Modifier
-                }
-            )
+            .zIndex(if (focused) 2f else 0f)
+            .tvFocusScale(focused = focused, focusedScale = 1.03f, durationMillis = 85)
             .clip(ChannelTileShape)
             .background(if (focused) CinemaSurfaceFocused else CinemaSurface)
             .border(
@@ -535,7 +567,11 @@ private fun LiveTvCompactChannelCard(
                 color = if (focused) Color.White else CinemaBorderSubtle,
                 shape = ChannelTileShape
             )
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .tvClickableWithMenu(
+                interactionSource = interaction,
+                onClick = onClick,
+                onMenuOrLongClick = onToggleFavorite
+            )
     ) {
         Row(
             modifier = Modifier
@@ -547,7 +583,7 @@ private fun LiveTvCompactChannelCard(
             ChannelLogoBadge(
                 channel = channel,
                 transparentContainer = true,
-                modifier = Modifier.size(width = 54.dp, height = 36.dp)
+                modifier = Modifier.size(width = 52.dp, height = 36.dp)
             )
 
             Column(
@@ -556,12 +592,25 @@ private fun LiveTvCompactChannelCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(ChannelNumShape)
+                            .background(if (focused) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.07f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = channel.number.toString().padStart(2, '0'),
+                            color = if (focused) Color.White else CinemaTextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                     Text(
                         text = channel.name,
                         color = Color.White,
-                        fontSize = 14.5.sp,
+                        fontSize = TvTypography.CardTitle,
                         fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -579,8 +628,8 @@ private fun LiveTvCompactChannelCard(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = nowProgram?.title ?: channel.curatedGroup,
-                    color = if (focused) CinemaTextPrimary.copy(alpha = 0.9f) else CinemaTextSecondary,
-                    fontSize = 12.sp,
+                    color = if (focused) CinemaTextPrimary.copy(alpha = 0.90f) else CinemaTextSecondary,
+                    fontSize = TvTypography.CardSubtitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -588,22 +637,43 @@ private fun LiveTvCompactChannelCard(
         }
 
         if (nowProgram != null) {
-            Box(
+            LeafEpgProgressBar(
+                program = nowProgram,
+                focused = focused,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 4.dp)
-                    .height(2.5.dp)
-                    .clip(ProgressTrackShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(nowProgram.progressFraction().coerceIn(0.05f, 1f))
-                        .fillMaxHeight()
-                        .background(if (focused) Color.White else Color.White.copy(alpha = 0.72f))
-                )
-            }
+            )
         }
+    }
+}
+
+@Composable
+private fun LeafEpgProgressBar(
+    program: EpgProgram,
+    focused: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(program.startEpochMs, program.endEpochMs) {
+        while (true) {
+            delay(60_000L)
+            tick = System.currentTimeMillis()
+        }
+    }
+    val fraction = remember(program, tick) { program.progressFraction(tick).coerceIn(0.05f, 1f) }
+    Box(
+        modifier = modifier
+            .height(2.5.dp)
+            .clip(ProgressTrackShape)
+            .background(Color.White.copy(alpha = 0.14f))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(fraction)
+                .fillMaxHeight()
+                .background(if (focused) Color.White else Color.White.copy(alpha = 0.72f))
+        )
     }
 }

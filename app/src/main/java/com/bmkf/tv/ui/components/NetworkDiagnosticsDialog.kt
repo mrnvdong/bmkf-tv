@@ -5,6 +5,7 @@ import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +18,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,6 +55,7 @@ import com.bmkf.tv.data.network.SourceCircuitState
 import com.bmkf.tv.data.network.SourceDirectorySync
 import com.bmkf.tv.data.network.SourceHealthSnapshot
 import com.bmkf.tv.data.storage.LocalStorage
+import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlassActive
@@ -60,9 +64,9 @@ import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaLiveRed
 import com.bmkf.tv.ui.theme.CinemaSurface
+import com.bmkf.tv.ui.theme.CinemaSurfaceElevated
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
-import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -90,7 +94,6 @@ object TvCacheCleaner {
             runCatching { loader.diskCache?.clear() }
             fun wipeChildren(dir: File?) {
                 dir?.listFiles()?.forEach { child ->
-                    // Preserve downloaded OTA APK staging dir if mid-install
                     if (child.name.contains("ota_updates", ignoreCase = true)) return@forEach
                     runCatching { child.deleteRecursively() }
                 }
@@ -148,7 +151,6 @@ fun NetworkDiagnosticsDialog(
                     val bytes = resp.body?.bytes()
                     totalBytes = bytes?.size?.toLong() ?: 0L
                 }
-                // Second larger Edge asset probe for realistic throughput estimate
                 val t1 = System.nanoTime()
                 val req2 = Request.Builder()
                     .url("https://car.nguyendong.cv/api/tv?action=playlist")
@@ -211,28 +213,41 @@ fun NetworkDiagnosticsDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        val listState = rememberLazyListState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.80f))
+                .background(Color.Black.copy(alpha = 0.82f))
+                .nonFocusableTap { onDismiss() }
                 .onPreviewKeyEvent { ev ->
-                    if (ev.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                        (ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK ||
-                            ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_ESCAPE)
-                    ) {
-                        onDismiss()
-                        true
-                    } else false
+                    val nk = ev.nativeKeyEvent
+                    if (nk.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                    when (nk.keyCode) {
+                        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                            onDismiss()
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            scope.launch { listState.animateScrollBy(148f) }
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            scope.launch { listState.animateScrollBy(-148f) }
+                            true
+                        }
+                        else -> false
+                    }
                 },
             contentAlignment = Alignment.Center
         ) {
             Column(
                 modifier = Modifier
-                    .width(760.dp)
+                    .width(770.dp)
                     .height(500.dp)
-                    .clip(RoundedCornerShape(26.dp))
+                    .clip(RoundedCornerShape(24.dp))
                     .background(CinemaGlassStrong)
-                    .border(1.dp, CinemaBorderSubtle, RoundedCornerShape(26.dp))
+                    .border(1.25.dp, CinemaActiveRim, RoundedCornerShape(24.dp))
+                    .nonFocusableTap { }
                     .padding(horizontal = 28.dp, vertical = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -251,7 +266,7 @@ fun NetworkDiagnosticsDialog(
                         Text(
                             text = bannerText ?: "Kết hợp đo trực tiếp từ TV & trạm Note 8 Fiber 24/7",
                             color = CinemaLiveGreen,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -284,7 +299,6 @@ fun NetworkDiagnosticsDialog(
                     }
                 }
 
-                // Summary KPI Strip
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -307,129 +321,124 @@ fun NetworkDiagnosticsDialog(
                 }
 
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    item(key = "sec_movies") {
+                    item(key = "sec_movies", contentType = "header") {
                         Text(
-                            text = "KHO PHIM ĐIỆN ẢNH & BỘ (7 NGUỒN)",
+                            text = "KHO PHIM ĐIỆN ẢNH & BỘ (7 NGUỒN) — DÙNG PHÍM LÊN/XUỐNG ĐỂ XEM ĐẦY ĐỦ",
                             color = CinemaTextMuted,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    item(key = "grid_movies") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SourceId.entries.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    pair.forEach { src ->
-                                        val snap = sourceHealth[src]
-                                        val metric = speedSnap.metrics[src]
-                                        val mbps = MovieSpeedRegistry.measuredMbpsLabel(src)
-                                        val ok = snap?.state != SourceCircuitState.OPEN && metric?.ok != false
-                                        val detail = buildString {
-                                            if (mbps != null) append(mbps)
-                                            val lat = snap?.lastLatencyMs?.takeIf { it > 0L } ?: metric?.streamTtfbMs ?: 0L
-                                            if (lat > 0L) {
-                                                if (isNotEmpty()) append(" · ")
-                                                append("${lat}ms")
-                                            }
-                                            if (isEmpty()) append("Điểm ${metric?.speedScore ?: 80}/100")
+                    SourceId.entries.chunked(2).forEachIndexed { rowIdx, pair ->
+                        item(key = "movies_row_$rowIdx", contentType = "cdn_row") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                pair.forEach { src ->
+                                    val snap = sourceHealth[src]
+                                    val metric = speedSnap.metrics[src]
+                                    val mbps = MovieSpeedRegistry.measuredMbpsLabel(src)
+                                    val ok = snap?.state != SourceCircuitState.OPEN && metric?.ok != false
+                                    val detail = buildString {
+                                        if (mbps != null) append(mbps)
+                                        val lat = snap?.lastLatencyMs?.takeIf { it > 0L } ?: metric?.streamTtfbMs ?: 0L
+                                        if (lat > 0L) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append("${lat}ms")
                                         }
-                                        DiagRowCard(
-                                            name = src.displayName,
-                                            status = if (ok) detail else "Tạm nghẽn",
-                                            color = when {
-                                                !ok -> CinemaLiveRed
-                                                snap?.state == SourceCircuitState.DEGRADED -> CinemaGold
-                                                else -> CinemaLiveGreen
-                                            },
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        if (isEmpty()) append("Điểm ${metric?.speedScore ?: 80}/100")
                                     }
-                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                    DiagRowCard(
+                                        name = src.displayName,
+                                        status = if (ok) detail else "Tạm nghẽn",
+                                        color = when {
+                                            !ok -> CinemaLiveRed
+                                            snap?.state == SourceCircuitState.DEGRADED -> CinemaGold
+                                            else -> CinemaLiveGreen
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
                             }
                         }
                     }
 
-                    item(key = "sec_sports") {
+                    item(key = "sec_sports", contentType = "header") {
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = "NHÀ ĐÀI THỂ THAO BLV TRỰC TIẾP (5 ĐÀI)",
                             color = CinemaTextMuted,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    item(key = "grid_sports") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            sportLabels.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    pair.forEach { (key, label) ->
-                                        val sm = speedSnap.sportMetrics[key]
-                                        val ok = sm?.ok != false
-                                        val detail = when {
-                                            !ok -> "Đang chuyển mirror"
-                                            (sm?.throughputMbps ?: 0.0) > 0.1 ->
-                                                String.format(Locale.US, "%.1f Mbps · %dms", sm!!.throughputMbps, sm.streamTtfbMs)
-                                            (sm?.streamTtfbMs ?: 0L) > 0L -> "${sm!!.streamTtfbMs}ms · Điểm ${sm.speedScore}"
-                                            else -> "Trực tuyến (${MovieSpeedRegistry.sportScoreOf(key)}đ)"
-                                        }
-                                        DiagRowCard(
-                                            name = label,
-                                            status = detail,
-                                            color = if (ok) CinemaLiveGreen else CinemaGold,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                    sportLabels.chunked(2).forEachIndexed { rowIdx, pair ->
+                        item(key = "sports_row_$rowIdx", contentType = "cdn_row") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                pair.forEach { (key, label) ->
+                                    val sm = speedSnap.sportMetrics[key]
+                                    val ok = sm?.ok != false
+                                    val detail = when {
+                                        !ok -> "Đang chuyển mirror"
+                                        (sm?.throughputMbps ?: 0.0) > 0.1 ->
+                                            String.format(Locale.US, "%.1f Mbps · %dms", sm!!.throughputMbps, sm.streamTtfbMs)
+                                        (sm?.streamTtfbMs ?: 0L) > 0L -> "${sm!!.streamTtfbMs}ms · Điểm ${sm.speedScore}"
+                                        else -> "Trực tuyến (${MovieSpeedRegistry.sportScoreOf(key)}đ)"
                                     }
-                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                    DiagRowCard(
+                                        name = label,
+                                        status = detail,
+                                        color = if (ok) CinemaLiveGreen else CinemaGold,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
                             }
                         }
                     }
 
-                    item(key = "sec_tv") {
+                    item(key = "sec_tv", contentType = "header") {
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = "HẠ TẦNG CDN TRUYỀN HÌNH LIVE TV",
                             color = CinemaTextMuted,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    item(key = "grid_tv") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            tvCdnLabels.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    pair.forEach { (cdnId, label) ->
-                                        val tm = speedSnap.tvCdnMetrics[cdnId]
-                                        val ok = tm?.ok != false
-                                        val detail = when {
-                                            !ok -> "Dự phòng"
-                                            (tm?.throughputMbps ?: 0.0) > 0.1 ->
-                                                String.format(Locale.US, "%.1f Mbps", tm!!.throughputMbps)
-                                            (tm?.streamTtfbMs ?: 0L) > 0L -> "${tm!!.streamTtfbMs}ms"
-                                            else -> "Sẵn sàng"
-                                        }
-                                        DiagRowCard(
-                                            name = label,
-                                            status = detail,
-                                            color = if (ok) CinemaLiveGreen else CinemaGold,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                    tvCdnLabels.chunked(2).forEachIndexed { rowIdx, pair ->
+                        item(key = "tv_row_$rowIdx", contentType = "cdn_row") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                pair.forEach { (cdnId, label) ->
+                                    val tm = speedSnap.tvCdnMetrics[cdnId]
+                                    val ok = tm?.ok != false
+                                    val detail = when {
+                                        !ok -> "Dự phòng"
+                                        (tm?.throughputMbps ?: 0.0) > 0.1 ->
+                                            String.format(Locale.US, "%.1f Mbps", tm!!.throughputMbps)
+                                        (tm?.streamTtfbMs ?: 0L) > 0L -> "${tm!!.streamTtfbMs}ms"
+                                        else -> "Sẵn sàng"
                                     }
-                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                    DiagRowCard(
+                                        name = label,
+                                        status = detail,
+                                        color = if (ok) CinemaLiveGreen else CinemaGold,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
                             }
                         }
                     }
@@ -452,7 +461,7 @@ private fun DiagStatTile(
             .border(1.dp, CinemaBorderSubtle, RoundedCornerShape(14.dp))
             .padding(horizontal = 14.dp, vertical = 9.dp)
     ) {
-        Text(text = title, color = CinemaTextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Text(text = title, color = CinemaTextMuted, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
         Text(text = value, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
     }
 }
@@ -468,15 +477,19 @@ private fun DiagRowCard(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(CinemaSurface)
-            .border(1.dp, CinemaBorderSubtle, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .border(
+                width = 1.dp,
+                color = CinemaBorderSubtle,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .padding(horizontal = 12.dp, vertical = 8.5.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = name,
             color = CinemaTextPrimary,
-            fontSize = 12.5.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -486,7 +499,7 @@ private fun DiagRowCard(
         Text(
             text = status,
             color = color,
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )
@@ -505,6 +518,7 @@ private fun DiagActionButton(
     Box(
         modifier = modifier
             .height(38.dp)
+            .tvFocusScale(focused = focused, focusedScale = 1.04f, durationMillis = 85)
             .clip(RoundedCornerShape(12.dp))
             .background(
                 when {
@@ -521,7 +535,7 @@ private fun DiagActionButton(
         Text(
             text = label,
             color = if (focused) CinemaBackground else Color.White,
-            fontSize = 12.5.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.Bold
         )
     }

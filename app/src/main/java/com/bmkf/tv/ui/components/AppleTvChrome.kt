@@ -1,7 +1,12 @@
 package com.bmkf.tv.ui.components
 
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -67,60 +73,62 @@ import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.ui.navigation.TvNavTab
 import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
-import com.bmkf.tv.ui.theme.CinemaBorderSubtle
 import com.bmkf.tv.ui.theme.CinemaGlass
 import com.bmkf.tv.ui.theme.CinemaGlassActive
 import com.bmkf.tv.ui.theme.CinemaGlassPill
 import com.bmkf.tv.ui.theme.CinemaGlassRim
+import com.bmkf.tv.ui.theme.CinemaGlassStrong
 import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaLiveRed
-import com.bmkf.tv.ui.theme.CinemaSurface
 import com.bmkf.tv.ui.theme.CinemaSurfaceElevated
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import com.bmkf.tv.ui.theme.TvTypography
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val EtchedBadgeShape = RoundedCornerShape(4.dp)
-private val ChannelCardShape = RoundedCornerShape(12.dp)
-private val ProgressRailShape = RoundedCornerShape(50)
 private val CapsuleShape = RoundedCornerShape(50)
+private val ChannelCardShape = RoundedCornerShape(13.dp)
+private val EtchedBadgeShape = RoundedCornerShape(4.dp)
+private val ProgressRailShape = RoundedCornerShape(50)
 
 private val TopNavVignette = Brush.verticalGradient(
-    0.0f to Color(0xCC07080C),
-    0.65f to Color(0x4D07080C),
+    0.0f to Color(0xB807080C),
+    0.65f to Color(0x4507080C),
     1.0f to Color.Transparent
 )
-
 private val TopScrolledFeather = Brush.verticalGradient(
     0.0f to Color(0xF007080C),
     0.60f to Color(0x8807080C),
     1.0f to Color.Transparent
 )
-
-// Single-pass top-stage scrims (confined to top 348.dp instead of full-screen 540.dp!)
 private val StageHorizontalScrim = Brush.horizontalGradient(
     0.0f to Color(0xF207080C),
-    0.46f to Color(0xB807080C),
-    0.78f to Color(0x3807080C),
+    0.46f to Color(0xBD07080C),
+    0.78f to Color(0x3607080C),
     1.0f to Color(0x1407080C)
 )
-
 private val StageVerticalScrim = Brush.verticalGradient(
-    0.0f to Color(0x3007080C),
-    0.45f to Color(0x2207080C),
-    0.82f to Color(0xE607080C),
+    0.0f to Color(0x2A07080C),
+    0.48f to Color(0x1A07080C),
+    0.82f to Color(0xE207080C),
     1.0f to CinemaBackground
+)
+private val ChannelStudioGradient = Brush.linearGradient(
+    listOf(Color(0xFF1A1E2B), Color(0xFF10131C))
+)
+private val ChannelStudioFocusedGradient = Brush.linearGradient(
+    listOf(Color(0xFF23293A), Color(0xFF151925))
 )
 
 /**
  * Authentic Apple TV+ tvOS 18 Floating Top Capsule Navigation Bar:
- * - Always visible at top of every screen so users never guess hidden drawer gestures.
- * - Search icon + 6 primary hubs (`Trang chủ · Phim · Truyền hình · Thể thao · Thư viện · Cài đặt`).
- * - Pure Draw-Phase scroll retraction (`graphicsLayer`) — zero Layout/Composition churn during scrolling!
+ * - Centered frosted-glass capsule (`Search · Trang chủ · Truyền hình · Phim · Thể thao · Thư viện · Cài đặt · Mic`).
+ * - Gates `canFocus = !shouldRetract` when scrolled down so D-Pad UP never enters an invisible focus trap,
+ *   while showing a sleek compact breadcrumb strip (`Tab hiện tại · [BACK] Mục chính · Mạng & Giờ`).
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -136,69 +144,74 @@ fun AppleTvTopNavBar(
     onOpenVoice: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val activeTabRequester = navFocusRequesters[currentTab] ?: FocusRequester.Default
+    val internalRequesters = remember { TvNavTab.entries.associateWith { FocusRequester() } }
+    val activeTabRequester = navFocusRequesters[currentTab] ?: internalRequesters.getValue(currentTab)
     var navHasFocus by remember { mutableStateOf(false) }
 
     val shouldRetract = isScrolled && !navHasFocus
-    val alphaState = animateFloatAsState(
+    val barAlpha by animateFloatAsState(
         targetValue = if (shouldRetract) 0f else 1f,
-        animationSpec = tween(150),
-        label = "navAlpha"
+        animationSpec = tween(160),
+        label = "tvosNavAlpha"
     )
-    val transYState = animateFloatAsState(
-        targetValue = if (shouldRetract) -56f else 0f,
-        animationSpec = tween(150),
-        label = "navTransY"
+    val barTranslationY by animateFloatAsState(
+        targetValue = if (shouldRetract) -52f else 0f,
+        animationSpec = tween(160),
+        label = "tvosNavTranslateY"
     )
 
     Box(modifier = modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (isScrolled) 34.dp else 56.dp)
+                .height(if (isScrolled) 40.dp else 56.dp)
                 .background(if (isScrolled) TopScrolledFeather else TopNavVignette)
         )
+
+        AnimatedVisibility(
+            visible = shouldRetract,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(100)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(horizontal = 36.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(CapsuleShape)
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGlassRim, CapsuleShape)
+                    .padding(horizontal = 13.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = currentTab.label,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "·  BACK lên mục chính",
+                    color = CinemaTextMuted,
+                    fontSize = 11.5.sp
+                )
+                TopNavNetworkIcon(networkKind = networkKind, wifiReconnecting = wifiReconnecting)
+                TopNavClock(compact = true)
+            }
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .focusProperties { canFocus = !shouldRetract }
                 .graphicsLayer {
-                    alpha = alphaState.value
-                    translationY = transYState.value
+                    alpha = barAlpha
+                    translationY = barTranslationY
                 }
                 .onFocusChanged { navHasFocus = it.hasFocus }
                 .padding(horizontal = 36.dp, vertical = 12.dp)
         ) {
-            // Left: Discreet BMKF TV Studio Wordmark
-            Row(
-                modifier = Modifier.align(Alignment.CenterStart),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Text(
-                    text = "BMKF",
-                    color = Color.White.copy(alpha = 0.92f),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.5.sp
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.White.copy(alpha = 0.14f))
-                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                ) {
-                    Text(
-                        text = "TV",
-                        color = Color.White,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.4.sp
-                    )
-                }
-            }
-
-            // Center: Floating Apple TV Frosted Capsule
             Row(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -206,43 +219,46 @@ fun AppleTvTopNavBar(
                     .clip(CapsuleShape)
                     .background(CinemaGlass)
                     .border(0.75.dp, CinemaGlassRim, CapsuleShape)
-                    .padding(horizontal = 5.dp, vertical = 3.5.dp),
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TopNavIconPill(
                     icon = Icons.Rounded.Search,
                     contentDescription = "Tìm kiếm",
+                    retracted = shouldRetract,
                     downFocusRequester = if (!shouldRetract) contentFocusRequester else null,
                     onClick = onOpenSearch
                 )
                 TvNavTab.entries.forEach { tab ->
-                    TopNavTabPill(
+                    val tabReq = navFocusRequesters[tab] ?: internalRequesters.getValue(tab)
+                    TopNavPillItem(
                         label = tab.label,
                         selected = tab == currentTab,
+                        retracted = shouldRetract,
                         downFocusRequester = if (!shouldRetract) contentFocusRequester else null,
-                        modifier = Modifier.focusRequester(navFocusRequesters.getValue(tab)),
+                        modifier = Modifier.focusRequester(tabReq),
                         onClick = { onSelectTab(tab) }
                     )
                 }
                 if (onOpenVoice != null) {
                     TopNavIconPill(
                         icon = Icons.Rounded.Mic,
-                        contentDescription = "Ra lệnh giọng nói & QR Remote",
+                        contentDescription = "Ra lệnh giọng nói",
+                        retracted = shouldRetract,
                         downFocusRequester = if (!shouldRetract) contentFocusRequester else null,
                         onClick = onOpenVoice
                     )
                 }
             }
 
-            // Right: Discreet Clock + Live Network / Wi-Fi Self-Heal indicator
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 TopNavNetworkIcon(networkKind = networkKind, wifiReconnecting = wifiReconnecting)
-                TopBarLiveClock()
+                TopNavClock()
             }
         }
     }
@@ -252,24 +268,24 @@ fun AppleTvTopNavBar(
 private fun TopNavNetworkIcon(networkKind: TvNetworkKind, wifiReconnecting: Boolean) {
     val (icon, tint, desc) = when {
         wifiReconnecting && networkKind == TvNetworkKind.OFFLINE ->
-            Triple(Icons.Rounded.Wifi, CinemaGold.copy(alpha = 0.92f), "Đang kết nối lại Wi-Fi…")
+            Triple(Icons.Rounded.Wifi, CinemaGold.copy(alpha = 0.9f), "Đang kết nối lại Wi-Fi…")
         networkKind == TvNetworkKind.ETHERNET ->
-            Triple(Icons.Rounded.SettingsEthernet, Color.White.copy(alpha = 0.72f), "Mạng dây LAN")
+            Triple(Icons.Rounded.SettingsEthernet, Color.White.copy(alpha = 0.76f), "Mạng dây LAN")
         networkKind == TvNetworkKind.WIFI || networkKind == TvNetworkKind.OTHER ->
-            Triple(Icons.Rounded.Wifi, Color.White.copy(alpha = 0.72f), "Wi-Fi đã kết nối")
+            Triple(Icons.Rounded.Wifi, Color.White.copy(alpha = 0.76f), "Wi-Fi đã kết nối")
         else ->
-            Triple(Icons.Rounded.WifiOff, CinemaLiveRed.copy(alpha = 0.90f), "Mất kết nối mạng")
+            Triple(Icons.Rounded.WifiOff, CinemaLiveRed.copy(alpha = 0.92f), "Mất kết nối mạng")
     }
     Icon(
         imageVector = icon,
         contentDescription = desc,
         tint = tint,
-        modifier = Modifier.size(14.dp)
+        modifier = Modifier.size(15.dp)
     )
 }
 
 @Composable
-private fun TopBarLiveClock() {
+private fun TopNavClock(compact: Boolean = false) {
     var clockMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -277,45 +293,38 @@ private fun TopBarLiveClock() {
             clockMillis = System.currentTimeMillis()
         }
     }
-    val text = remember(clockMillis) {
+    val clockText = remember(clockMillis) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(clockMillis))
     }
     Text(
-        text = text,
-        color = Color.White.copy(alpha = 0.78f),
-        fontSize = 13.5.sp,
+        text = clockText,
+        color = Color.White.copy(alpha = 0.82f),
+        fontSize = if (compact) 12.sp else 13.5.sp,
         fontWeight = FontWeight.SemiBold
     )
 }
 
 @Composable
-private fun TopNavTabPill(
+private fun TopNavPillItem(
     label: String,
     selected: Boolean,
-    downFocusRequester: FocusRequester?,
+    retracted: Boolean = false,
+    downFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(100),
-        label = "topPillScale"
-    )
 
     Box(
         modifier = modifier
-            .then(
-                if (downFocusRequester != null) {
-                    Modifier.focusProperties { down = downFocusRequester }
-                } else Modifier
-            )
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
+            .focusProperties {
+                canFocus = !retracted
+                if (!retracted && downFocusRequester != null) {
+                    down = downFocusRequester
+                }
             }
+            .tvFocusScale(focused = focused, focusedScale = 1.04f)
             .clip(CapsuleShape)
             .background(
                 when {
@@ -324,12 +333,10 @@ private fun TopNavTabPill(
                     else -> Color.Transparent
                 }
             )
-            .then(
-                if (selected && !focused) Modifier.border(1.dp, CinemaActiveRim, CapsuleShape)
-                else Modifier
-            )
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 6.5.dp),
+            .clickable(interactionSource = interaction, indication = null) {
+                if (!retracted) onClick()
+            }
+            .padding(horizontal = 15.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -337,11 +344,10 @@ private fun TopNavTabPill(
             color = when {
                 focused -> CinemaBackground
                 selected -> Color.White
-                else -> CinemaTextSecondary.copy(alpha = 0.84f)
+                else -> CinemaTextSecondary.copy(alpha = 0.88f)
             },
-            fontSize = 13.sp,
-            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 1
+            fontSize = TvTypography.PillLabel,
+            fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Medium
         )
     }
 }
@@ -350,39 +356,34 @@ private fun TopNavTabPill(
 private fun TopNavIconPill(
     icon: ImageVector,
     contentDescription: String,
-    downFocusRequester: FocusRequester?,
+    retracted: Boolean = false,
+    downFocusRequester: FocusRequester? = null,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.08f else 1f,
-        animationSpec = tween(100),
-        label = "navIconScale"
-    )
 
     Box(
         modifier = Modifier
-            .size(31.dp)
-            .then(
-                if (downFocusRequester != null) {
-                    Modifier.focusProperties { down = downFocusRequester }
-                } else Modifier
-            )
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
+            .size(32.dp)
+            .focusProperties {
+                canFocus = !retracted
+                if (!retracted && downFocusRequester != null) {
+                    down = downFocusRequester
+                }
             }
+            .tvFocusScale(focused = focused, focusedScale = 1.08f)
             .clip(CircleShape)
             .background(if (focused) Color.White else Color.Transparent)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null) {
+                if (!retracted) onClick()
+            },
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = if (focused) CinemaBackground else CinemaTextSecondary.copy(alpha = 0.90f),
+            tint = if (focused) CinemaBackground else CinemaTextSecondary.copy(alpha = 0.88f),
             modifier = Modifier.size(16.dp)
         )
     }
@@ -405,7 +406,7 @@ fun AppleTvFormatBadge(
             Text(
                 text = text,
                 color = Color.White,
-                fontSize = 10.sp,
+                fontSize = TvTypography.BadgeLabel,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 0.4.sp
             )
@@ -414,14 +415,14 @@ fun AppleTvFormatBadge(
         Box(
             modifier = modifier
                 .clip(EtchedBadgeShape)
-                .border(1.dp, Color.White.copy(alpha = 0.42f), EtchedBadgeShape)
-                .padding(horizontal = 5.dp, vertical = 1.dp),
+                .border(1.dp, Color.White.copy(alpha = 0.44f), EtchedBadgeShape)
+                .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = text.uppercase(),
                 color = Color.White.copy(alpha = 0.88f),
-                fontSize = 10.sp,
+                fontSize = TvTypography.BadgeLabel,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.3.sp
             )
@@ -429,17 +430,13 @@ fun AppleTvFormatBadge(
     }
 }
 
-/**
- * 60fps Top-Stage Apple TV Backdrop:
- * - When scrolled down (`dimmed == true`), completely skips drawing the backdrop texture and gradients (`0x` overdraw!).
- * - When at top (`!dimmed`), confines rendering strictly to the top `352.dp` stage fading seamlessly into `CinemaBackground`,
- *   cutting Skia OpenGL pixel fill-rate by >70% on Android 9 TV GPUs!
- */
 @Composable
 fun AppleTvHeroBackdrop(
     imageUrl: String?,
     fallbackTint: Color = Color(0xFF162033),
+    @DrawableRes fallbackDrawableRes: Int? = null,
     dimmed: Boolean = false,
+    stageHeight: Dp = 316.dp,
     modifier: Modifier = Modifier
 ) {
     if (dimmed) return
@@ -447,7 +444,7 @@ fun AppleTvHeroBackdrop(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(352.dp)
+            .height(stageHeight)
             .background(
                 Brush.verticalGradient(
                     listOf(fallbackTint, CinemaBackground)
@@ -459,6 +456,14 @@ fun AppleTvHeroBackdrop(
                 drawRect(StageVerticalScrim)
             }
     ) {
+        if (imageUrl.isNullOrBlank() && fallbackDrawableRes != null) {
+            Image(
+                painter = painterResource(id = fallbackDrawableRes),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         if (!imageUrl.isNullOrBlank()) {
             AsyncImage(
                 model = rememberBackdropRequest(imageUrl),
@@ -562,7 +567,7 @@ fun ChannelLogoBadge(
             Text(
                 text = callsign,
                 color = Color.White,
-                fontSize = if (callsign.length <= 5) 13.5.sp else 11.5.sp,
+                fontSize = if (callsign.length <= 5) 13.5.sp else 12.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 0.4.sp,
                 maxLines = 1,
@@ -591,50 +596,46 @@ fun AppleTvChannelCard(
     nowProgram: EpgProgram?,
     isFavorite: Boolean = false,
     isRecent: Boolean = false,
-    cardWidth: Dp? = 196.dp,
+    cardWidth: Dp? = 204.dp,
     onFocused: (() -> Unit)? = null,
+    onMenuOrLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(90),
-        label = "appleChannelScale"
-    )
 
     Column(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier.fillMaxWidth())
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .zIndex(if (focused) 3f else 0f)
+            .tvFocusScale(focused = focused, focusedScale = 1.05f)
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .tvClickableWithMenu(
+                interactionSource = interaction,
+                onClick = onClick,
+                onMenuOrLongClick = onMenuOrLongClick
+            )
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(ChannelCardShape)
-                .background(if (focused) CinemaSurfaceElevated else CinemaSurface)
-                .border(
-                    width = if (focused) 2.5.dp else 1.dp,
-                    color = if (focused) Color.White else CinemaBorderSubtle,
-                    shape = ChannelCardShape
+                .background(if (focused) ChannelStudioFocusedGradient else ChannelStudioGradient)
+                .then(
+                    if (focused) Modifier.border(2.5.dp, Color.White, ChannelCardShape)
+                    else Modifier
                 )
         ) {
             Text(
                 text = channel.number.toString().padStart(2, '0'),
-                color = if (focused) Color.White else CinemaTextSecondary.copy(alpha = 0.80f),
-                fontSize = 11.sp,
+                color = if (focused) Color.White.copy(alpha = 0.88f) else CinemaTextMuted.copy(alpha = 0.80f),
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .padding(horizontal = 11.dp, vertical = 9.dp)
             )
 
             if (isFavorite) {
@@ -644,18 +645,18 @@ fun AppleTvChannelCard(
                     tint = CinemaGold,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(9.dp)
-                        .size(13.dp)
+                        .padding(10.dp)
+                        .size(13.5.dp)
                 )
             } else if (isRecent) {
                 Text(
                     text = "Vừa xem",
-                    color = CinemaTextMuted,
-                    fontSize = 10.sp,
+                    color = CinemaTextMuted.copy(alpha = 0.84f),
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(horizontal = 9.dp, vertical = 8.dp)
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
                 )
             }
 
@@ -664,7 +665,7 @@ fun AppleTvChannelCard(
                 transparentContainer = true,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .size(width = 116.dp, height = 50.dp)
+                    .size(width = 114.dp, height = 56.dp)
             )
 
             if (nowProgram != null) {
@@ -672,7 +673,7 @@ fun AppleTvChannelCard(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
                         .height(3.dp)
                         .clip(ProgressRailShape)
                         .background(Color.White.copy(alpha = 0.20f))
@@ -681,6 +682,7 @@ fun AppleTvChannelCard(
                         modifier = Modifier
                             .fillMaxWidth(nowProgram.progressFraction().coerceIn(0.06f, 1f))
                             .fillMaxHeight()
+                            .clip(ProgressRailShape)
                             .background(Color.White)
                     )
                 }
@@ -691,16 +693,17 @@ fun AppleTvChannelCard(
 
         Text(
             text = channel.name,
-            color = if (focused) Color.White else CinemaTextPrimary,
-            fontSize = 13.sp,
+            color = if (focused) Color.White else CinemaTextPrimary.copy(alpha = 0.94f),
+            fontSize = TvTypography.CardTitle,
             fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        Spacer(Modifier.height(1.dp))
         Text(
             text = nowProgram?.title ?: channel.curatedGroup,
             color = if (focused) CinemaTextSecondary else CinemaTextMuted,
-            fontSize = 11.5.sp,
+            fontSize = TvTypography.CardSubtitle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -717,19 +720,10 @@ fun AppleGlassButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1f,
-        animationSpec = tween(100),
-        label = "glassBtnScale"
-    )
 
     Row(
         modifier = modifier
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .tvFocusScale(focused = focused, focusedScale = 1.045f)
             .clip(CapsuleShape)
             .background(
                 when {
@@ -763,7 +757,7 @@ fun AppleGlassButton(
         Text(
             text = text,
             color = if (focused) CinemaBackground else CinemaTextPrimary,
-            fontSize = 13.5.sp,
+            fontSize = TvTypography.PillLabel,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1
         )
@@ -784,15 +778,15 @@ fun SectionHeaderRow(
         Text(
             text = title,
             color = CinemaTextPrimary,
-            fontSize = 16.sp,
+            fontSize = TvTypography.SectionTitle,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.2).sp
         )
         if (!subtitle.isNullOrBlank()) {
             Text(
                 text = subtitle,
-                color = CinemaTextMuted,
-                fontSize = 12.sp,
+                color = CinemaTextMuted.copy(alpha = 0.86f),
+                fontSize = TvTypography.CardSubtitle,
                 fontWeight = FontWeight.Medium
             )
         }

@@ -1,11 +1,12 @@
 package com.bmkf.tv.ui.screens
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -16,36 +17,30 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import android.content.Intent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SportsSoccer
-import com.bmkf.tv.data.model.SportReminderEntry
-import com.bmkf.tv.data.source.SportMatchMerger
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -55,14 +50,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -72,47 +68,71 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.livetv.VmtTvParser
 import com.bmkf.tv.data.model.CatalogTab
 import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.EpisodeServer
 import com.bmkf.tv.data.model.LiveChannel
+import com.bmkf.tv.data.model.MovieDetail
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.PlayerLaunchPayload
 import com.bmkf.tv.data.model.SourceId
-import com.bmkf.tv.data.livetv.VmtTvParser
+import com.bmkf.tv.data.model.SportReminderEntry
 import com.bmkf.tv.data.source.FreeGlobalSportsCatalog
-import com.bmkf.tv.ui.components.AppleGlassButton
+import com.bmkf.tv.data.source.SportMatchMerger
 import com.bmkf.tv.ui.components.AppleTvChannelCard
-import com.bmkf.tv.ui.components.SectionHeaderRow
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.AppleTvHeroBackdrop
 import com.bmkf.tv.ui.components.EmptyState
 import com.bmkf.tv.ui.components.ErrorRetryState
-import com.bmkf.tv.ui.components.HorizontalPillRowFade
 import com.bmkf.tv.ui.components.LoadingState
-import com.bmkf.tv.ui.components.TvFilterChip
+import com.bmkf.tv.ui.components.TvContextAction
+import com.bmkf.tv.ui.components.TvContextActionDialog
 import com.bmkf.tv.ui.components.prettifyCardTitle
 import com.bmkf.tv.ui.components.rememberChannelLogoRequest
 import com.bmkf.tv.ui.components.rememberGentleBringIntoViewSpec
-import com.bmkf.tv.ui.components.rememberNetflixBringIntoViewSpec
 import com.bmkf.tv.ui.components.rememberThumbRequest
 import com.bmkf.tv.ui.components.stripDecorativeEmojis
+import com.bmkf.tv.ui.components.tvClickableWithMenu
+import com.bmkf.tv.ui.components.tvFocusScale
+import com.bmkf.tv.ui.theme.CinemaActiveRim
 import com.bmkf.tv.ui.theme.CinemaBackground
 import com.bmkf.tv.ui.theme.CinemaBorderSubtle
+import com.bmkf.tv.ui.theme.CinemaGlassActive
+import com.bmkf.tv.ui.theme.CinemaGlassRim
+import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaLiveRed
 import com.bmkf.tv.ui.theme.CinemaTextMuted
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
+import com.bmkf.tv.ui.theme.TvTypography
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val SPORT_GRID_COLUMNS = 4
-private val SportMatchCardShape = RoundedCornerShape(12.dp)
+private const val SPORT_GRID_COLUMNS = 3
+private const val RAIL_ID_VN_247 = "__sport_vn_247__"
+private const val RAIL_ID_FAST_247 = "__sport_fast_247__"
+private const val SPORTZX_PACKAGE = "com.sportzx.live"
+
+private val SportRailShape = RoundedCornerShape(16.dp)
+private val SportRailItemShape = RoundedCornerShape(10.dp)
+private val SportStripShape = RoundedCornerShape(13.dp)
+private val SportMatchCardShape = RoundedCornerShape(13.dp)
+private val SportRailBg = Color(0xD90E111A)
+private val SportStripBg = Color(0xE010141F)
+
 private val SportCardGradient = Brush.linearGradient(
     listOf(Color(0xFF12231E), Color(0xFF101520))
 )
 private val SportCardFocusedGradient = Brush.linearGradient(
     listOf(Color(0xFF1A312A), Color(0xFF171E2E))
+)
+
+private data class SportRailEntry(
+    val id: String,
+    val label: String,
+    val countBadge: String = ""
 )
 
 private fun cleanSportTabLabel(raw: String): String =
@@ -121,11 +141,11 @@ private fun cleanSportTabLabel(raw: String): String =
         .trim()
         .ifBlank { raw }
 
-private fun compactSportChipLabel(raw: String): String =
+private fun compactSportRailLabel(raw: String): String =
     cleanSportTabLabel(raw)
         .replace(Regex("""\s*[•·]\s*Bóng đá$""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\s*[•·]\s*Trực tiếp$""", RegexOption.IGNORE_CASE), " · Live")
-        .replace("Thể thao Quốc tế 24/7", "Quốc tế 24/7")
+        .replace(Regex("""\s*[•·]\s*Trực tiếp$""", RegexOption.IGNORE_CASE), "")
+        .replace("Thể thao Quốc tế 24/7", "Quốc tế FAST 24/7")
         .trim()
 
 private fun extractClubMonogram(teamName: String): String {
@@ -138,9 +158,7 @@ private fun extractClubMonogram(teamName: String): String {
     }
 }
 
-private const val SPORTZX_PACKAGE = "com.sportzx.live"
-
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun SportTvScreen(
     app: BmkfTvApp,
@@ -156,8 +174,11 @@ fun SportTvScreen(
     val scope = rememberCoroutineScope()
     val allLiveChannels by app.liveTvRepository.allChannels.collectAsState()
     val epgMap by app.liveTvRepository.epgByChannel.collectAsState()
+    val favoriteChannelIds by app.storage.favoriteChannelIds.collectAsState()
+    val favChannelSet = remember(favoriteChannelIds) { favoriteChannelIds.toSet() }
     val reminders by app.storage.sportReminders.collectAsState()
     val remindedKeys = remember(reminders) { reminders.map { it.matchKey }.toSet() }
+
     val sportzXLaunchIntent = remember(context) {
         runCatching {
             context.packageManager.getLeanbackLaunchIntentForPackage(SPORTZX_PACKAGE)
@@ -176,29 +197,91 @@ fun SportTvScreen(
                     ch.id.startsWith("onfoot") ||
                     ch.id.startsWith("ongolf")
                 )
-        }.take(16)
+        }.take(24)
     }
 
-    var tabs by remember { mutableStateOf<List<CatalogTab>>(emptyList()) }
+    var catalogTabs by remember { mutableStateOf<List<CatalogTab>>(emptyList()) }
     var items by remember { mutableStateOf<List<MovieItem>>(emptyList()) }
-    var focusedMatch by remember { mutableStateOf<MovieItem?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var statusFlash by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var launchingId by remember { mutableStateOf<String?>(null) }
+    var gridHasFocus by remember { mutableStateOf(false) }
+
+    val focusedMatchState = remember { mutableStateOf<MovieItem?>(null) }
+    var settledBackdropUrl by remember { mutableStateOf<String?>(null) }
+    var menuMatch by remember { mutableStateOf<MovieItem?>(null) }
+    var menuResolvedDetail by remember { mutableStateOf<MovieDetail?>(null) }
+    var isResolvingMenuServers by remember { mutableStateOf(false) }
+
+    val gridContainerFocusRequester = remember { FocusRequester() }
+
+    val railEntries = remember(catalogTabs, vnSport247Channels.size, globalFastSportChannels.size) {
+        buildList {
+            catalogTabs
+                .filterNot { it.id.contains("fast", ignoreCase = true) && globalFastSportChannels.isNotEmpty() }
+                .take(7)
+                .forEach { tab ->
+                    add(SportRailEntry(id = tab.id, label = compactSportRailLabel(tab.title)))
+                }
+            if (vnSport247Channels.isNotEmpty()) {
+                add(SportRailEntry(id = RAIL_ID_VN_247, label = "Kênh Thể thao VN", countBadge = vnSport247Channels.size.toString()))
+            }
+            if (globalFastSportChannels.isNotEmpty()) {
+                add(SportRailEntry(id = RAIL_ID_FAST_247, label = "Kênh Quốc tế 24/7", countBadge = globalFastSportChannels.size.toString()))
+            }
+        }
+    }
+
+    val activeRailId = remember(selectedTabId, railEntries) {
+        selectedTabId?.takeIf { id -> railEntries.any { it.id == id } }
+            ?: railEntries.firstOrNull()?.id
+    }
+    val isChannelRailMode = activeRailId == RAIL_ID_VN_247 || activeRailId == RAIL_ID_FAST_247
+    val activeChannels247 = when (activeRailId) {
+        RAIL_ID_VN_247 -> vnSport247Channels
+        RAIL_ID_FAST_247 -> globalFastSportChannels
+        else -> emptyList()
+    }
+
+    LaunchedEffect(statusFlash) {
+        if (statusFlash != null) {
+            delay(3200L)
+            statusFlash = null
+        }
+    }
+
+    LaunchedEffect(focusedMatchState.value?.uniqueKey) {
+        val m = focusedMatchState.value ?: return@LaunchedEffect
+        delay(150L)
+        val candidate = m.backdropUrl.ifBlank { m.posterUrl }
+        val isSmallBadge = candidate.contains("/team/", true) ||
+            candidate.contains("/badges/", true) ||
+            candidate.contains("logo", true) ||
+            candidate.contains("imgts.", true) ||
+            candidate.contains("vnres.co", true) ||
+            candidate.contains("cltvap.cc", true)
+        settledBackdropUrl = if (isSmallBadge) null else candidate.takeIf { it.isNotBlank() }
+    }
 
     LaunchedEffect(refreshTick) {
         val loadedTabs = runCatching {
             app.repository.getCatalogTabs(SourceId.SPORT_TV)
         }.getOrDefault(emptyList())
-        tabs = loadedTabs
-        if (selectedTabId == null || loadedTabs.none { it.id == selectedTabId }) {
-            onSelectTabId(loadedTabs.firstOrNull()?.id)
+        catalogTabs = loadedTabs
+        if (selectedTabId == null) {
+            onSelectTabId(loadedTabs.firstOrNull()?.id ?: RAIL_ID_VN_247)
         }
     }
 
-    LaunchedEffect(selectedTabId, refreshTick, initialSearchQuery) {
-        val tabId = selectedTabId ?: return@LaunchedEffect
+    LaunchedEffect(activeRailId, refreshTick, initialSearchQuery) {
+        val tabId = activeRailId ?: return@LaunchedEffect
+        if (tabId == RAIL_ID_VN_247 || tabId == RAIL_ID_FAST_247) {
+            isLoading = false
+            errorMessage = null
+            return@LaunchedEffect
+        }
         isLoading = true
         errorMessage = null
         val res = runCatching {
@@ -214,12 +297,12 @@ fun SportTvScreen(
             }
         }
         res.onSuccess { list ->
-            items = list
-            if (focusedMatch == null || list.none { it.uniqueKey == focusedMatch?.uniqueKey }) {
-                focusedMatch = list.firstOrNull()
-            }
+            val deduped = list.distinctBy { it.uniqueKey }
+            items = deduped
+            focusedMatchState.value = deduped.firstOrNull()
             isLoading = false
         }.onFailure { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
             items = emptyList()
             errorMessage = "Không tải được lịch thi đấu: ${err.message.orEmpty()}"
             isLoading = false
@@ -234,7 +317,7 @@ fun SportTvScreen(
         val kickoffMs = SportMatchMerger.parseKickoffEpochMs(
             match.episodeCurrent.ifBlank { match.originTitle }
         )
-        app.storage.toggleSportReminder(
+        val added = app.storage.toggleSportReminder(
             SportReminderEntry(
                 matchKey = sig,
                 matchId = match.id,
@@ -246,9 +329,14 @@ fun SportTvScreen(
                 kickoffEpochMs = kickoffMs
             )
         )
+        statusFlash = if (added) {
+            "Đã đặt nhắc giờ bóng lăn: ${prettifyCardTitle(match.title)}"
+        } else {
+            "Đã hủy nhắc trận: ${prettifyCardTitle(match.title)}"
+        }
     }
 
-    fun launchMatch(match: MovieItem) {
+    fun launchMatch(match: MovieItem, preferredServerIndex: Int = 0) {
         if (FreeGlobalSportsCatalog.isFastItemId(match.id)) {
             val rawId = FreeGlobalSportsCatalog.rawChannelIdFromSportId(match.id)
             val liveCh = allLiveChannels.firstOrNull { it.id == rawId }
@@ -259,10 +347,12 @@ fun SportTvScreen(
         }
         if (launchingId != null) return
         launchingId = match.uniqueKey
+        statusFlash = "Đang kết nối luồng trực tiếp tốc độ cao nhất…"
         scope.launch {
             runCatching { app.repository.getMovieDetail(match) }
                 .onSuccess { detail ->
                     launchingId = null
+                    statusFlash = null
                     val servers = detail.servers.ifEmpty {
                         listOf(
                             EpisodeServer(
@@ -271,32 +361,41 @@ fun SportTvScreen(
                             )
                         )
                     }
+                    val safeSrv = preferredServerIndex.coerceIn(0, (servers.size - 1).coerceAtLeast(0))
                     onPlayLive(
                         PlayerLaunchPayload(
                             movie = detail.item,
                             servers = servers,
-                            initialServerIndex = 0,
+                            initialServerIndex = safeSrv,
                             initialEpisodeIndex = 0
                         )
                     )
                 }
                 .onFailure {
                     launchingId = null
-                    errorMessage = "Trận đấu chưa lên sóng hoặc đang cập nhật luồng phát."
+                    statusFlash = "Trận đấu chưa lên sóng hoặc đang cập nhật luồng — bạn có thể nhấn MENU để đặt nhắc bóng lăn."
                 }
         }
     }
 
-    val heroMatch = focusedMatch ?: items.firstOrNull()
-    val heroImage = remember(heroMatch) {
-        val candidate = heroMatch?.backdropUrl?.ifBlank { heroMatch.posterUrl }.orEmpty()
-        val isSmallBadge = candidate.contains("/team/", true) ||
-            candidate.contains("/badges/", true) ||
-            candidate.contains("logo", true) ||
-            candidate.contains("imgts.", true) ||
-            candidate.contains("vnres.co", true) ||
-            candidate.contains("cltvap.cc", true)
-        if (isSmallBadge) null else candidate.takeIf { it.isNotBlank() }
+    fun openMatchBroadcasterMenu(match: MovieItem) {
+        menuMatch = match
+        menuResolvedDetail = null
+        isResolvingMenuServers = false
+        if (!FreeGlobalSportsCatalog.isFastItemId(match.id)) {
+            isResolvingMenuServers = true
+            scope.launch {
+                val detail = runCatching { app.repository.getMovieDetail(match) }.getOrNull()
+                if (menuMatch?.uniqueKey == match.uniqueKey) {
+                    menuResolvedDetail = detail
+                    isResolvingMenuServers = false
+                }
+            }
+        }
+    }
+
+    BackHandler(enabled = gridHasFocus && railEntries.isNotEmpty()) {
+        runCatching { contentFocusRequester.requestFocus() }
     }
 
     val isScrolled by remember(gridState) {
@@ -304,146 +403,330 @@ fun SportTvScreen(
             gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 36
         }
     }
-
-    val horizontalSpec = rememberNetflixBringIntoViewSpec(leadingOffset = 36.dp)
-    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 54.dp, bottomMargin = 24.dp)
+    val gridSpec = rememberGentleBringIntoViewSpec(topMargin = 14.dp, bottomMargin = 20.dp)
+    val hasRightContent = if (isChannelRailMode) activeChannels247.isNotEmpty() else items.isNotEmpty()
 
     Box(modifier = Modifier.fillMaxSize().background(CinemaBackground)) {
         AppleTvHeroBackdrop(
-            imageUrl = heroImage,
-            fallbackTint = Color(0xFF102820),
-            dimmed = isScrolled
+            imageUrl = if (isChannelRailMode) null else settledBackdropUrl,
+            fallbackTint = Color(0xFF0F261D),
+            dimmed = isScrolled,
+            stageHeight = 286.dp
         )
 
-        CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Fixed(SPORT_GRID_COLUMNS),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = 58.dp, bottom = 34.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(15.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 26.dp, end = 26.dp, top = 56.dp, bottom = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(192.dp)
+                    .fillMaxHeight()
+                    .clip(SportRailShape)
+                    .background(SportRailBg)
+                    .border(0.75.dp, CinemaGlassRim, SportRailShape)
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                // 1. Apple Sports Editorial Broadcast Hero
-                item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_hero") {
-                    val m = heroMatch
-                    val badge = m?.episodeCurrent?.ifBlank { m.quality }.orEmpty()
-                    val isLive = m != null && (
-                        m.quality.contains("LIVE", true) ||
-                            badge.contains("LIVE", true) ||
-                            badge.contains("'")
-                        )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(152.dp),
-                        verticalArrangement = Arrangement.Bottom
-                    ) {
-                        Text(
-                            text = m?.let { prettifyCardTitle(it.title) } ?: "Thể thao Trực tiếp 24/7",
-                            color = Color.White,
-                            fontSize = 27.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth(0.66f)
-                        )
-                        Spacer(Modifier.height(5.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            AppleTvFormatBadge(
-                                text = if (m != null && m.quality.contains("ĐÀI", true)) {
-                                    m.quality
-                                } else if (isLive) {
-                                    "LIVE"
-                                } else {
-                                    badge.ifBlank { "SPORT" }
-                                },
-                                isLive = isLive
-                            )
-                            val meta = listOfNotNull(
-                                m?.originTitle?.takeIf { it.isNotBlank() }?.let(::cleanSportTabLabel),
-                                m?.lang?.takeIf { it.isNotBlank() }?.let(::cleanSportTabLabel)
-                            ).distinct().joinToString("  ·  ")
-                            Text(
-                                text = meta.ifBlank { "5 nhà đài BLV Việt  ·  28 kênh Thể thao Quốc tế FAST 24/7" },
-                                color = CinemaTextPrimary.copy(alpha = 0.88f),
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (m != null) {
-                                AppleGlassButton(
-                                    text = if (launchingId == m.uniqueKey) "Đang kết nối…" else "Xem trực tiếp",
-                                    icon = Icons.Rounded.PlayArrow,
-                                    emphasized = true,
-                                    onClick = { launchMatch(m) }
-                                )
-                                if (!isLive && !FreeGlobalSportsCatalog.isFastItemId(m.id)) {
-                                    val mSig = SportMatchMerger.canonicalMatchSignature(
-                                        title = m.title,
-                                        kickoffHint = m.episodeCurrent.ifBlank { m.originTitle }
-                                    )
-                                    val isReminded = mSig in remindedKeys
-                                    AppleGlassButton(
-                                        text = if (isReminded) "Đã hẹn nhắc" else "Nhắc bóng lăn",
-                                        icon = if (isReminded) Icons.Rounded.NotificationsActive else Icons.Rounded.Notifications,
-                                        onClick = { toggleReminderForMatch(m) }
-                                    )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    railEntries.forEach { entry ->
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val selected = entry.id == activeRailId
+
+                        LaunchedEffect(focused, entry.id, activeRailId, gridHasFocus) {
+                            if (focused && entry.id != activeRailId && !gridHasFocus) {
+                                delay(180L)
+                                if (!gridHasFocus) {
+                                    onSelectTabId(entry.id)
                                 }
                             }
-                            AppleGlassButton(
-                                text = "Cập nhật lịch",
-                                icon = Icons.Rounded.Refresh,
-                                onClick = { refreshTick++ }
-                            )
-                            if (sportzXLaunchIntent != null) {
-                                AppleGlassButton(
-                                    text = "Mở SportzX",
-                                    icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(sportzXLaunchIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(34.dp)
+                                .then(if (selected) Modifier.focusRequester(contentFocusRequester) else Modifier)
+                                .focusProperties {
+                                    if (hasRightContent) {
+                                        right = gridContainerFocusRequester
                                     }
+                                }
+                                .clip(SportRailItemShape)
+                                .background(
+                                    when {
+                                        focused -> Color.White
+                                        selected -> CinemaGlassActive
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .border(
+                                    width = if (selected && !focused) 1.dp else 0.dp,
+                                    color = if (selected && !focused) CinemaActiveRim else Color.Transparent,
+                                    shape = SportRailItemShape
+                                )
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    if (entry.id != activeRailId) {
+                                        onSelectTabId(entry.id)
+                                    }
+                                    scope.launch {
+                                        delay(40L)
+                                        runCatching { gridContainerFocusRequester.requestFocus() }
+                                    }
+                                }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (selected && !focused) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(14.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(Color.White)
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                }
+                                Text(
+                                    text = entry.label,
+                                    color = when {
+                                        focused -> CinemaBackground
+                                        selected -> Color.White
+                                        else -> CinemaTextSecondary
+                                    },
+                                    fontSize = TvTypography.CardTitle,
+                                    fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (entry.countBadge.isNotBlank()) {
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = entry.countBadge,
+                                    color = if (focused) CinemaBackground.copy(alpha = 0.72f) else CinemaTextMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
                         }
                     }
                 }
 
-                // 2. Speed-Sorted Sport Provider Capsules
-                if (tabs.isNotEmpty()) {
-                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_tabs") {
-                        val tabRowState = rememberLazyListState()
-                        CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
-                            HorizontalPillRowFade(canFadeRight = tabRowState.canScrollForward) {
-                                LazyRow(
-                                    state = tabRowState,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    contentPadding = PaddingValues(top = 2.dp, bottom = 2.dp, end = 28.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(CinemaBorderSubtle)
+                )
+                Spacer(Modifier.height(4.dp))
+
+                val refreshInteraction = remember { MutableInteractionSource() }
+                val refreshFocused by refreshInteraction.collectIsFocusedAsState()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(31.dp)
+                        .then(if (railEntries.isEmpty()) Modifier.focusRequester(contentFocusRequester) else Modifier)
+                        .focusProperties {
+                            if (hasRightContent) right = gridContainerFocusRequester
+                            if (sportzXLaunchIntent == null) down = FocusRequester.Cancel
+                        }
+                        .clip(SportRailItemShape)
+                        .background(if (refreshFocused) Color.White else Color.Transparent)
+                        .clickable(interactionSource = refreshInteraction, indication = null) {
+                            statusFlash = "Đang làm mới lịch thi đấu từ 5 nhà đài BLV…"
+                            refreshTick++
+                        }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = if (refreshFocused) CinemaBackground else CinemaTextMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Cập nhật lịch đấu",
+                        color = if (refreshFocused) CinemaBackground else CinemaTextMuted,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (refreshFocused) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+
+                if (sportzXLaunchIntent != null) {
+                    val sxInteraction = remember { MutableInteractionSource() }
+                    val sxFocused by sxInteraction.collectIsFocusedAsState()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(31.dp)
+                            .focusProperties {
+                                if (hasRightContent) right = gridContainerFocusRequester
+                                down = FocusRequester.Cancel
+                            }
+                            .clip(SportRailItemShape)
+                            .background(if (sxFocused) Color.White else Color.Transparent)
+                            .clickable(interactionSource = sxInteraction, indication = null) {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(sportzXLaunchIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            }
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            tint = if (sxFocused) CinemaBackground else CinemaTextMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Mở app SportzX",
+                            color = if (sxFocused) CinemaBackground else CinemaTextMuted,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (sxFocused) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            ) {
+                SportFocusedSpotlightStrip(
+                    focusedMatchState = focusedMatchState,
+                    fallbackMatch = items.firstOrNull(),
+                    sectionLabel = railEntries.firstOrNull { it.id == activeRailId }?.label ?: "Thể thao Trực tiếp",
+                    isChannelMode = isChannelRailMode,
+                    channelCount = activeChannels247.size,
+                    matchCount = items.size,
+                    statusFlash = statusFlash,
+                    gridHasFocus = gridHasFocus
+                )
+
+                Spacer(Modifier.height(9.dp))
+
+                if (isChannelRailMode) {
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(SPORT_GRID_COLUMNS),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .focusRequester(gridContainerFocusRequester)
+                                .focusGroup()
+                                .onFocusChanged { gridHasFocus = it.hasFocus },
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp, start = 4.dp, end = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(13.dp)
+                        ) {
+                            itemsIndexed(
+                                items = activeChannels247,
+                                key = { _, ch -> "${activeRailId}_${ch.id}" },
+                                contentType = { _, _ -> "sport_channel_247" }
+                            ) { idx, ch ->
+                                val nowProg = remember(ch.tvgId, ch.id, epgMap) {
+                                    app.liveTvRepository.nowNextFor(ch).now
+                                }
+                                val isLeftCol = idx % SPORT_GRID_COLUMNS == 0
+                                val mod = if (isLeftCol) {
+                                    Modifier.focusProperties { left = contentFocusRequester }
+                                } else Modifier
+                                AppleTvChannelCard(
+                                    channel = ch,
+                                    nowProgram = nowProg,
+                                    isFavorite = ch.id in favChannelSet,
+                                    cardWidth = null,
+                                    modifier = mod,
+                                    onMenuOrLongClick = {
+                                        val added = app.storage.toggleFavoriteChannel(ch.id)
+                                        statusFlash = if (added) "Đã lưu ${ch.name} vào Kênh yêu thích" else "Đã bỏ ${ch.name} khỏi Kênh yêu thích"
+                                    },
+                                    onClick = { onPlayLiveChannel(ch) }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    when {
+                        isLoading && items.isEmpty() -> {
+                            LoadingState(
+                                message = "Đang đồng bộ lịch thi đấu & luồng BLV tiếng Việt…",
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        errorMessage != null && items.isEmpty() -> {
+                            ErrorRetryState(
+                                message = errorMessage!!,
+                                onRetry = { refreshTick++ },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        items.isEmpty() -> {
+                            EmptyState(
+                                title = "Hiện chưa có trận đấu trong mục này",
+                                subtitle = "Chọn nhà đài BLV khác hoặc xem Kênh Thể thao VN / Quốc tế 24/7 ở cột trái.",
+                                fillMaxSize = true
+                            )
+                        }
+                        else -> {
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides gridSpec) {
+                                LazyVerticalGrid(
+                                    state = gridState,
+                                    columns = GridCells.Fixed(SPORT_GRID_COLUMNS),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .focusRequester(gridContainerFocusRequester)
+                                        .focusGroup()
+                                        .onFocusChanged { gridHasFocus = it.hasFocus },
+                                    contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp, start = 4.dp, end = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(13.dp)
                                 ) {
-                                    itemsIndexed(tabs, key = { _, t -> t.id }) { _, tab ->
-                                        val selected = tab.id == selectedTabId
-                                        TvFilterChip(
-                                            label = compactSportChipLabel(tab.title),
-                                            selected = selected,
-                                            modifier = if (selected) Modifier.focusRequester(contentFocusRequester) else Modifier,
-                                            onClick = {
-                                                if (selectedTabId != tab.id) {
-                                                    focusedMatch = null
-                                                    onSelectTabId(tab.id)
-                                                }
-                                            }
+                                    itemsIndexed(
+                                        items = items,
+                                        key = { _, m -> "${activeRailId}_${m.uniqueKey}" },
+                                        contentType = { _, _ -> "sport_match_3col" }
+                                    ) { idx, match ->
+                                        val matchSig = remember(match.title, match.episodeCurrent) {
+                                            SportMatchMerger.canonicalMatchSignature(
+                                                title = match.title,
+                                                kickoffHint = match.episodeCurrent.ifBlank { match.originTitle }
+                                            )
+                                        }
+                                        val isLeftCol = idx % SPORT_GRID_COLUMNS == 0
+                                        val cardMod = if (isLeftCol) {
+                                            Modifier.focusProperties { left = contentFocusRequester }
+                                        } else Modifier
+
+                                        AppleSportsMatchCard(
+                                            match = match,
+                                            isReminded = matchSig in remindedKeys,
+                                            isLaunching = launchingId == match.uniqueKey,
+                                            modifier = cardMod,
+                                            onFocused = { focusedMatchState.value = match },
+                                            onMenuOrLongClick = { openMatchBroadcasterMenu(match) },
+                                            onClick = { launchMatch(match) }
                                         )
                                     }
                                 }
@@ -451,114 +734,196 @@ fun SportTvScreen(
                         }
                     }
                 }
+            }
+        }
 
-                // 3. 4-Column Apple Sports Dual-Crest Match Grid
-                when {
-                    isLoading && items.isEmpty() -> {
-                        item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_loading") {
-                            LoadingState(
-                                message = "Đang tải lịch thi đấu & kênh thể thao...",
-                                modifier = Modifier.fillMaxWidth().height(200.dp)
-                            )
-                        }
-                    }
-                    errorMessage != null && items.isEmpty() -> {
-                        item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_error") {
-                            ErrorRetryState(
-                                message = errorMessage!!,
-                                onRetry = { refreshTick++ },
-                                modifier = Modifier.fillMaxWidth().height(210.dp)
-                            )
-                        }
-                    }
-                    items.isEmpty() -> {
-                        item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_empty") {
-                            EmptyState(
-                                title = "Hiện chưa có trận đấu trong mục này",
-                                subtitle = "Hãy chuyển sang nhà đài BLV kế tiếp hoặc mục Kênh Thể Thao FAST 24/7.",
-                                fillMaxSize = false,
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp)
-                            )
-                        }
-                    }
-                    else -> {
-                        itemsIndexed(
-                            items = items,
-                            key = { idx, m -> "${selectedTabId}_${idx}_${m.uniqueKey}" },
-                            contentType = { _, _ -> "sport_match_16_9" }
-                        ) { _, match ->
-                            val matchSig = remember(match.title, match.episodeCurrent) {
-                                SportMatchMerger.canonicalMatchSignature(
-                                    title = match.title,
-                                    kickoffHint = match.episodeCurrent.ifBlank { match.originTitle }
-                                )
-                            }
-                            AppleSportsMatchCard(
-                                match = match,
-                                isReminded = matchSig in remindedKeys,
-                                onFocused = { focusedMatch = match },
-                                onClick = { launchMatch(match) }
-                            )
-                        }
-                    }
-                }
-
-                // 4. Global 24/7 FAST Sports Channels Shelf (FIFA+, Red Bull TV, Realmadrid TV, Trace Sport...)
-                if (globalFastSportChannels.isNotEmpty()) {
-                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_global_fast_header") {
-                        Spacer(Modifier.height(6.dp))
-                        SectionHeaderRow(
-                            title = "Kênh Thể thao Quốc tế 24/7 (FAST)",
-                            subtitle = "${globalFastSportChannels.size} kênh trực tiếp miễn phí"
+        menuMatch?.let { targetMatch ->
+            val matchSig = SportMatchMerger.canonicalMatchSignature(
+                title = targetMatch.title,
+                kickoffHint = targetMatch.episodeCurrent.ifBlank { targetMatch.originTitle }
+            )
+            val isReminded = matchSig in remindedKeys
+            val servers = menuResolvedDetail?.servers.orEmpty()
+            val actions = buildList {
+                add(
+                    TvContextAction(
+                        id = "play_best",
+                        label = "Phát tự động luồng tốc độ cao nhất",
+                        subtitle = if (isResolvingMenuServers) "Đang quét danh sách BLV…" else "Ưu tiên đài Mbps cao nhất từ Note 8"
+                    )
+                )
+                servers.take(5).forEachIndexed { sIdx, srv ->
+                    add(
+                        TvContextAction(
+                            id = "srv_$sIdx",
+                            label = "Xem trên: ${cleanSportTabLabel(srv.serverName)}",
+                            badge = "BLV #${sIdx + 1}"
                         )
-                    }
-                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_global_fast_row") {
-                        CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                itemsIndexed(globalFastSportChannels, key = { _, ch -> "spfast_${ch.id}" }) { _, ch ->
-                                    val nowProg = remember(ch.tvgId, ch.id, epgMap) {
-                                        app.liveTvRepository.nowNextFor(ch).now
-                                    }
-                                    AppleTvChannelCard(
-                                        channel = ch,
-                                        nowProgram = nowProg,
-                                        cardWidth = 196.dp,
-                                        onClick = { onPlayLiveChannel(ch) }
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    )
                 }
-
-                // 5. Vietnamese 24/7 Sports Channels Shelf (ON Football, ON Sports, HTV Thể Thao, TV360...)
-                if (vnSport247Channels.isNotEmpty()) {
-                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_vn_247_header") {
-                        Spacer(Modifier.height(6.dp))
-                        SectionHeaderRow(
-                            title = "Kênh Thể thao Việt Nam 24/7",
-                            subtitle = "ON Football · ON Sports · HTV Thể Thao · TV360"
+                if (!FreeGlobalSportsCatalog.isFastItemId(targetMatch.id)) {
+                    add(
+                        TvContextAction(
+                            id = "toggle_remind",
+                            label = if (isReminded) "Hủy nhắc giờ bóng lăn" else "Đặt nhắc giờ bóng lăn (báo trước 5 phút)",
+                            destructive = isReminded
                         )
-                    }
-                    item(span = { GridItemSpan(SPORT_GRID_COLUMNS) }, key = "sport_vn_247_row") {
-                        CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalSpec) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                itemsIndexed(vnSport247Channels, key = { _, ch -> "sp247_${ch.id}" }) { _, ch ->
-                                    val nowProg = remember(ch.tvgId, ch.id, epgMap) {
-                                        app.liveTvRepository.nowNextFor(ch).now
-                                    }
-                                    AppleTvChannelCard(
-                                        channel = ch,
-                                        nowProgram = nowProg,
-                                        cardWidth = 196.dp,
-                                        onClick = { onPlayLiveChannel(ch) }
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    )
                 }
             }
+            TvContextActionDialog(
+                title = prettifyCardTitle(targetMatch.title),
+                subtitle = cleanSportTabLabel(targetMatch.originTitle.ifBlank { "Chọn nhà đài BLV & Lịch hẹn" }),
+                actions = actions,
+                onSelectAction = { act ->
+                    menuMatch = null
+                    when {
+                        act.id == "play_best" -> launchMatch(targetMatch, 0)
+                        act.id.startsWith("srv_") -> {
+                            val idx = act.id.removePrefix("srv_").toIntOrNull() ?: 0
+                            val readyDetail = menuResolvedDetail
+                            if (readyDetail != null && readyDetail.servers.isNotEmpty()) {
+                                onPlayLive(
+                                    PlayerLaunchPayload(
+                                        movie = readyDetail.item,
+                                        servers = readyDetail.servers,
+                                        initialServerIndex = idx.coerceIn(0, readyDetail.servers.lastIndex),
+                                        initialEpisodeIndex = 0
+                                    )
+                                )
+                            } else {
+                                launchMatch(targetMatch, idx)
+                            }
+                        }
+                        act.id == "toggle_remind" -> toggleReminderForMatch(targetMatch)
+                    }
+                },
+                onDismiss = {
+                    isResolvingMenuServers = false
+                    menuMatch = null
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SportFocusedSpotlightStrip(
+    focusedMatchState: MutableState<MovieItem?>,
+    fallbackMatch: MovieItem?,
+    sectionLabel: String,
+    isChannelMode: Boolean,
+    channelCount: Int,
+    matchCount: Int,
+    statusFlash: String?,
+    gridHasFocus: Boolean
+) {
+    val m = if (isChannelMode) null else (focusedMatchState.value ?: fallbackMatch)
+    val badge = m?.episodeCurrent?.ifBlank { m.quality }.orEmpty()
+    val isLive = m != null && (
+        m.quality.contains("LIVE", true) ||
+            badge.contains("LIVE", true) ||
+            badge.contains("'")
+        )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(SportStripShape)
+            .background(SportStripBg)
+            .border(0.75.dp, CinemaGlassRim, SportStripShape)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isChannelMode) {
+                AppleTvFormatBadge(text = "24/7 LIVE", isLive = true)
+                Text(
+                    text = "$sectionLabel ($channelCount kênh phát sóng liên tục)",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else if (m != null) {
+                AppleTvFormatBadge(
+                    text = when {
+                        m.quality.contains("ĐÀI", true) -> m.quality
+                        isLive -> "LIVE"
+                        else -> badge.ifBlank { "SPORT" }
+                    },
+                    isLive = isLive
+                )
+                Text(
+                    text = prettifyCardTitle(m.title),
+                    color = Color.White,
+                    fontSize = 16.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Text(
+                    text = "$sectionLabel ($matchCount trận)",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Text(
+                text = if (gridHasFocus) {
+                    if (isChannelMode) "BACK Đổi mục · MENU Yêu thích"
+                    else "BACK Đổi đài · MENU Chọn BLV / Hẹn giờ"
+                } else {
+                    "OK / → Chọn trận"
+                },
+                color = CinemaTextMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+
+        if (statusFlash != null) {
+            Text(
+                text = statusFlash,
+                color = if (statusFlash.contains("chưa lên sóng", true)) CinemaGold else CinemaLiveGreen,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else if (isChannelMode) {
+            Text(
+                text = "Truyền hình thể thao trực tiếp 24/7  ·  Nâng nét AI Sport 2K 60fps  ·  Tự động chuyển luồng dự phòng",
+                color = CinemaTextSecondary,
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else if (m != null) {
+            val meta = listOfNotNull(
+                badge.takeIf { it.isNotBlank() }?.let(::cleanSportTabLabel),
+                m.originTitle.takeIf { it.isNotBlank() }?.let(::cleanSportTabLabel),
+                m.lang.takeIf { it.isNotBlank() }?.let(::cleanSportTabLabel),
+                sectionLabel
+            ).distinct().joinToString("  ·  ")
+            Text(
+                text = meta,
+                color = CinemaTextSecondary,
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -567,16 +932,14 @@ fun SportTvScreen(
 private fun AppleSportsMatchCard(
     match: MovieItem,
     isReminded: Boolean = false,
+    isLaunching: Boolean = false,
+    modifier: Modifier = Modifier,
     onFocused: () -> Unit,
+    onMenuOrLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(90),
-        label = "sportCardScale"
-    )
     val homeArt = match.posterUrl
     val awayArt = match.backdropUrl.takeIf { it.isNotBlank() && it != homeArt }.orEmpty()
     val isFastChannelCard = FreeGlobalSportsCatalog.isFastItemId(match.id) ||
@@ -602,7 +965,8 @@ private fun AppleSportsMatchCard(
     val badge = if (isLive && (rawBadge.isBlank() || rawBadge.equals("LIVE", true))) "LIVE" else rawBadge
     val cleanTitle = remember(match.title) { prettifyCardTitle(match.title) }
     val subtitle = remember(match) {
-        cleanSportTabLabel(
+        val kickoff = cleanSportTabLabel(match.episodeCurrent)
+        val league = cleanSportTabLabel(
             match.originTitle.ifBlank {
                 listOfNotNull(
                     match.lang.takeIf(String::isNotBlank),
@@ -610,18 +974,23 @@ private fun AppleSportsMatchCard(
                 ).joinToString(" · ")
             }
         )
+        listOfNotNull(
+            kickoff.takeIf { it.isNotBlank() && !it.equals(badge, true) },
+            league.takeIf { it.isNotBlank() }
+        ).distinct().joinToString(" · ")
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                val s = scaleState.value
-                scaleX = s
-                scaleY = s
-            }
+            .zIndex(if (focused) 2f else 0f)
+            .tvFocusScale(focused = focused, focusedScale = 1.04f)
             .onFocusChanged { if (it.isFocused) onFocused() }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .tvClickableWithMenu(
+                interactionSource = interaction,
+                onClick = onClick,
+                onMenuOrLongClick = onMenuOrLongClick
+            )
     ) {
         Box(
             modifier = Modifier
@@ -670,15 +1039,15 @@ private fun AppleSportsMatchCard(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         if (homeArt.isNotBlank()) {
                             Box(
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(50.dp)
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.12f))
-                                    .padding(5.dp),
+                                    .padding(6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 AsyncImage(
@@ -691,27 +1060,27 @@ private fun AppleSportsMatchCard(
                         } else if (vsParts != null) {
                             Box(
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(50.dp)
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.08f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                                    .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(vsParts.first, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+                                Text(vsParts.first, color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold)
                             }
                         }
 
                         if (awayArt.isNotBlank() || vsParts != null) {
-                            Text("VS", color = CinemaTextSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("VS", color = CinemaTextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold)
                         }
 
                         if (awayArt.isNotBlank()) {
                             Box(
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(50.dp)
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.12f))
-                                    .padding(5.dp),
+                                    .padding(6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 AsyncImage(
@@ -724,20 +1093,20 @@ private fun AppleSportsMatchCard(
                         } else if (vsParts != null) {
                             Box(
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(50.dp)
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.08f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                                    .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(vsParts.second, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+                                Text(vsParts.second, color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold)
                             }
                         } else if (homeArt.isBlank()) {
                             Icon(
                                 imageVector = Icons.Rounded.SportsSoccer,
                                 contentDescription = null,
-                                tint = CinemaLiveGreen.copy(alpha = 0.65f),
-                                modifier = Modifier.size(36.dp)
+                                tint = CinemaLiveGreen.copy(alpha = 0.70f),
+                                modifier = Modifier.size(38.dp)
                             )
                         }
                     }
@@ -750,13 +1119,13 @@ private fun AppleSportsMatchCard(
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(if (isLive) CinemaLiveRed else Color(0xCC07080C))
+                        .background(if (isLive) CinemaLiveRed else Color(0xD907080C))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = badge,
                         color = Color.White,
-                        fontSize = 10.sp,
+                        fontSize = TvTypography.BadgeLabel,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1
                     )
@@ -775,9 +1144,24 @@ private fun AppleSportsMatchCard(
                     Text(
                         text = "ĐÃ HẸN",
                         color = CinemaBackground,
-                        fontSize = 9.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1
+                    )
+                }
+            }
+
+            if (isLaunching) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xB807080C)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(26.dp)
                     )
                 }
             }
@@ -788,16 +1172,17 @@ private fun AppleSportsMatchCard(
         Text(
             text = cleanTitle,
             color = if (focused) Color.White else CinemaTextPrimary,
-            fontSize = 13.sp,
+            fontSize = TvTypography.CardTitle,
+            lineHeight = 18.5.sp,
             fontWeight = if (focused) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
         if (subtitle.isNotBlank()) {
             Text(
                 text = subtitle,
                 color = if (focused) CinemaTextSecondary else CinemaTextMuted,
-                fontSize = 11.5.sp,
+                fontSize = TvTypography.CardSubtitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
