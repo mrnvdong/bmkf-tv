@@ -28,13 +28,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +57,7 @@ import com.bmkf.tv.ui.components.AppleTvHeroBackdrop
 import com.bmkf.tv.ui.components.ChannelLogoBadge
 import com.bmkf.tv.ui.components.ContinueWatchingCard
 import com.bmkf.tv.ui.components.ErrorRetryState
+import com.bmkf.tv.ui.components.FamilyDailyGlanceStrip
 import com.bmkf.tv.ui.components.HomeSkeletonLoading
 import com.bmkf.tv.ui.components.SectionHeaderRow
 import com.bmkf.tv.ui.components.TvContextAction
@@ -70,6 +74,7 @@ import com.bmkf.tv.ui.theme.CinemaGold
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val FEATURED_TV_IDS = listOf(
     "vtv1", "vtv3", "htv7", "onsports", "hbo", "cinemax",
@@ -93,8 +98,10 @@ fun HomeScreen(
     onRetry: () -> Unit,
     onOpenDetail: (MovieItem) -> Unit,
     onQuickPlay: (MovieItem) -> Unit,
-    onPlayLiveChannel: (LiveChannel) -> Unit
+    onPlayLiveChannel: (LiveChannel) -> Unit,
+    onOpenFamilyGlance: () -> Unit = {}
 ) {
+    val scope = rememberCoroutineScope()
     val rawHistory by app.storage.history.collectAsState()
     val favorites by app.storage.favorites.collectAsState()
     val settings by app.storage.settings.collectAsState()
@@ -163,6 +170,9 @@ fun HomeScreen(
     }
     var hasFocusedColdStart by remember { mutableStateOf(false) }
     val heroCtaFocusRequester = remember { FocusRequester() }
+    val heroDetailCtaFocusRequester = remember { FocusRequester() }
+    val familyStripFocusRequester = remember { FocusRequester() }
+    var lastFocusedHeroBtnIdx by remember { mutableIntStateOf(0) }
     LaunchedEffect(sections.isNotEmpty()) {
         if (sections.isNotEmpty() && !hasFocusedColdStart &&
             listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
@@ -223,16 +233,16 @@ fun HomeScreen(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 54.dp, bottom = 36.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                contentPadding = PaddingValues(top = 52.dp, bottom = 36.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // 1. Editorial Hero Stage (162dp, 2-line title, no fake static carousel dots!)
+                // 1. Editorial Hero Stage (152dp, 2-line title, no fake static carousel dots!)
                 item(key = "home_editorial_hero", contentType = "hero_stage") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 36.dp)
-                            .height(162.dp)
+                            .height(152.dp)
                     ) {
                         Column(
                             modifier = Modifier
@@ -286,7 +296,9 @@ fun HomeScreen(
                                         text = "Xem kênh ngay",
                                         icon = Icons.Rounded.PlayArrow,
                                         emphasized = true,
-                                        modifier = Modifier.focusRequester(contentFocusRequester),
+                                        modifier = Modifier
+                                            .focusRequester(heroCtaFocusRequester)
+                                            .onFocusChanged { if (it.isFocused) lastFocusedHeroBtnIdx = 0 },
                                         onClick = { onPlayLiveChannel(ch) }
                                     )
                                 }
@@ -381,13 +393,18 @@ fun HomeScreen(
                                             text = primaryPlayLabel,
                                             icon = Icons.Rounded.PlayArrow,
                                             emphasized = true,
-                                            modifier = Modifier.focusRequester(heroCtaFocusRequester),
+                                            modifier = Modifier
+                                                .focusRequester(heroCtaFocusRequester)
+                                                .onFocusChanged { if (it.isFocused) lastFocusedHeroBtnIdx = 0 },
                                             onClick = { onQuickPlay(m) }
                                         )
                                         if (!isSport) {
                                             AppleGlassButton(
                                                 text = "Chi tiết",
                                                 icon = Icons.Rounded.Info,
+                                                modifier = Modifier
+                                                    .focusRequester(heroDetailCtaFocusRequester)
+                                                    .onFocusChanged { if (it.isFocused) lastFocusedHeroBtnIdx = 1 },
                                                 onClick = { onOpenDetail(m) }
                                             )
                                         }
@@ -404,6 +421,31 @@ fun HomeScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                // 1b. Single-Focus 48dp Family Daily Glance Strip (Lunar Calendar · Gold · USD · Petrolimex Fuel)
+                if (settings.showFamilyGlanceBar) {
+                    item(key = "family_daily_glance", contentType = "family_strip") {
+                        FamilyDailyGlanceStrip(
+                            repository = app.familyDailyRepository,
+                            upFocusRequesterProvider = {
+                                val hasSecondaryBtn = (activeTarget as? BmkfHomePreviewTarget.Movie)?.item?.source != SourceId.SPORT_TV &&
+                                    activeTarget is BmkfHomePreviewTarget.Movie
+                                when {
+                                    activeTarget == null -> FocusRequester.Default
+                                    hasSecondaryBtn && lastFocusedHeroBtnIdx == 1 -> heroDetailCtaFocusRequester
+                                    else -> heroCtaFocusRequester
+                                }
+                            },
+                            stripFocusRequester = familyStripFocusRequester,
+                            onFocused = {
+                                if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                                    scope.launch { listState.animateScrollToItem(0) }
+                                }
+                            },
+                            onOpenDetail = onOpenFamilyGlance
+                        )
                     }
                 }
 

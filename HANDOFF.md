@@ -1,32 +1,29 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói & AI Dịch Phụ đề Việt)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-17` — **Phiên bản:** `v4.4.0` (`versionCode = 32`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
-- **Build, Test, Muse Review & Unslop Audit (`colab-build-guard` RAM-capped + dọn sạch daemon):**
-  - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`, 81 files)**.
-  - **`79` Unit Tests (`78` passed + `1` optional liveSmoke skipped, `0` failed)** (thêm `TvosUiUxOverhaulTest`) + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v4.4.0-release.apk` (`4.70 MB`).
-  - Đã qua vòng phản biện kiến trúc + phản biện `git diff` độc lập từ **Muse AI (`muse_review`)**, vá toàn bộ các điểm gắn `FocusRequester` lạnh, chống lặp phím `▶` trong sheet tùy chọn, khóa bẫy focus `VoiceOverlay` và lọc từ khóa nhạy cảm khỏi tìm kiếm gần đây.
-- **Triển khai, OTA & Telegram:** Đã cài trực tiếp lên **VINATV 4K (`192.168.1.31:5555`)**, xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK tới Telegram `@nguyendong1988`.
+- **Ngày cập nhật:** `2026-12-18` — **Phiên bản:** `v4.5.0` (`versionCode = 33`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
+- **Build, Test & Unslop Audit (`colab-build-guard` RAM-capped + dọn sạch daemon):**
+  - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`, 84 files)**.
+  - **100% Unit Tests PASSED** (thêm `FamilyDailyInfoTest`: Tết 2024/2025/2026, nhuận 2025 & 2033, Giao thừa 29 tháng Chạp, parser Vàng/Vietcombank/Petrolimex HQ chống đóng băng & nhận diện Giọng nói Tiếng Việt) + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v4.5.0-release.apk` (`4.74 MB`).
+- **Triển khai, OTA & Telegram:** Đã cài trực tiếp lên **VINATV 4K (`192.168.1.31:5555`)** (`0` crash), xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK tới Telegram `@nguyendong1988`.
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
 ## 2. Đã hoàn thành
-- **`v4.4.0` — Đại tu Toàn diện Giao diện & Hiệu năng tvOS 60fps 3 Chặng (Gemini 4 × Muse AI Unified Blueprint):**
-  1. **Nền tảng Design System 60fps & Hộp thoại P0 (`Theme.kt`, `TvFocusSpec.kt`, `CommonComponents.kt`, `AppleTvChrome.kt`, `MovieCard.kt`, `OtaUpdateDialog.kt`, `ParentalPinDialog.kt`, `CloudWatchSyncDialog.kt`, `NetworkDiagnosticsDialog.kt`, `VoiceOverlay.kt`):**
-     - Sàn chữ chuẩn khoảng cách 3m (`TvTypography >= 12sp`, tên thẻ `14.5sp`, phụ đề 3 thành phần `12.5sp` luôn giữ `Thuyết minh/Lồng tiếng` không bị `4K` che).
-     - `Modifier.tvFocusScale` đọc hệ số phóng thuần ở pha Draw (`graphicsLayer {}`, `0` recomposition mỗi frame, `0` xáo trộn chuỗi modifier) + `nonFocusableTap` cố định coroutine + `tvClickableWithMenu` nhận giữ phím `OK` / `MENU`.
-     - Đổi tên `LiveTvComponents.kt` → `AppleTvChrome.kt` đồng bộ với Launcher, chặn focus/click tàng hình khi TopNav thu gọn, khóa bẫy focus `Dialog` cho `VoiceOverlay`, thoát an toàn khi OTA bắt buộc nghẽn mạng >30s, cuộn mượt 17 dòng chẩn đoán CDN bằng `▲/▼`.
-  2. **Đồng bộ Bố cục Master-Detail 2 Cột Toàn Hệ thống (`HomeScreen.kt`, `LiveTvScreen.kt`, `BrowseCategoryScreen.kt`, `DetailScreen.kt`, `SearchScreen.kt`, `SportTvScreen.kt`, `LibraryScreen.kt`, `SettingsScreen.kt`, `AppNavigation.kt`):**
-     - **Thứ tự Tab TopNav thống nhất 100% với BMK TV Home:** `Trang chủ · Truyền hình · Phim · Thể thao · Thư viện · Cài đặt`.
-     - **Trang chủ:** Hero gọn 2 dòng bỏ chấm tròn giả, chống giật dwell `150ms`, nhớ vị trí cuộn từng kệ.
-     - **Phim, Thể thao, Thư viện, Cài đặt:** Chuyển toàn bộ sang **Rail Trái Cố định + Lưới 3 Cột / Cột Giá trị tvOS** (cuộn vô tận tự nạp trang ở Phim; đưa *Kênh Thể thao VN* & *Quốc tế 24/7* thẳng lên Rail Thể thao + tên đội 2 dòng + menu chọn đài BLV; lọc kênh 18+ trong Yêu thích Thư viện & che mã 6 số ở sidebar; Cài đặt 2 cột 6 nhóm với chữ 2 dòng rõ nghĩa).
-     - **Chi tiết & Tìm kiếm:** Lưới tập phim 8 cột cố định theo chặng `48` tập, hủy job tìm kiếm cũ tránh đua dữ liệu, chip *Tìm gần đây* sạch (tự lọc 18+) và nút *QR ĐT*.
-  3. **Trình phát Phim/Thể thao & Live TV (`TvPlayerActivity.kt`, `LiveTvActivity.kt`):**
-     - **VOD/Sport Player:** HUD 2 tầng rộng rãi (`~660dp` cho tên phim, thanh tiến độ `Canvas` thuần pha Draw `0` relayout), bảng tùy chọn nổi **2 cột** (Rail dọc 4 mục + Lưới 4 cột tập phim / Danh sách dòng giá trị `OK`/`▶` chống repeat storm), giữ nguyên đổi phụ đề `0ms` & giữ phút khi đổi server.
-     - **Live TV Player:** Tách nhịp đồng hồ khỏi root khi ẩn HUD, lưới tùy chọn nhanh `2×3` bật/ẩn gọn từ nút *Tùy chọn phát*, giữ `OK` / `MENU` ghim đúng kênh đang trỏ trong ngăn kéo.
+- **`v4.5.0` — Đồng bộ Tiện ích Gia đình & Kiến trúc Giá Xăng Dầu Chống Đóng Băng 5 Tầng (`VietnameseLunarCalendar.kt`, `FamilyDailyInfoRepository.kt`, `FamilyDailyGlanceComponents.kt`, `HomeScreen.kt`, `AppNavigation.kt`, `SettingsScreen.kt`, `VietnameseIntentParser.kt`):**
+  1. **Lịch Âm Hồ Ngọc Đức Offline 100%:** Ngày/tháng/năm Âm lịch theo `Asia/Ho_Chi_Minh` (`< 0.2ms`), xử lý tháng nhuận & Tất niên 29 tháng Chạp, Can Chi, 24 Tiết khí, 6 Giờ Hoàng Đạo và đếm ngược `0..16` ngày tới **Mùng 1 / Ngày Rằm (15 ÂL)**.
+  2. **Giá Vàng · USD · Xăng Dầu Chống Đóng Băng 5 Tầng:**
+     - **Vàng SJC & Nhẫn 9999 (`tr/lượng` & quy đổi `tr/chỉ` + Vàng thế giới `USD/oz`):** `vang.today` → fallback `webgia` & `24h`.
+     - **Tỷ giá Ngoại tệ:** XML chính thức `Vietcombank` (`USD` Mua tiền mặt / Chuyển khoản / Bán ra).
+     - **Xăng Dầu Petrolimex HQ 5 tầng chống treo giá:** Kết nối thẳng API JSON gốc của Tập đoàn Petrolimex (`portals.petrolimex.com.vn` + mirror `www.petrolimex.com.vn`) lấy `Zone1Price` và `LastModified` kỳ điều hành thực tế; đối soát đồng thuận song song với `Topi (Petrolimex/PVOIL)` & `Webgia`; tự ép tải lại ngay mốc `15:01` chiều Thứ Năm (`10 phút`/lần trong khung nóng `14:45–19:00`); tự lưu giá kỳ trước để tính mức Tăng/Giảm (`▼ -690 đ`) và báo vàng khi lưu cũ quá hạn.
+  3. **Giao diện Trang chủ 1 Điểm chạm, Bảng 2 Cột 3m, Giọng nói & Cài đặt:**
+     - Thanh `48dp` một điểm dừng đặt ngay dưới khung Tiêu điểm Trang chủ (`▲` trả về đúng nút `[Phát ngay]` hoặc `[Chi tiết]`, thu thập `StateFlow` cô lập ở nút lá `0` recomposition Trang chủ).
+     - Bảng chi tiết 2 cột chữ lớn không cuộn (khóa focus giữa `[Làm mới giá]` và `[Đóng]`), mở bằng giọng nói Tiếng Việt (*"lịch âm hôm nay"*, *"giá vàng"*, *"tỷ giá đô la"*, *"giá xăng dầu"*) và tùy chỉnh trong **Cài đặt → Gia đình & Khóa 18+**.
+- **`v4.4.0` — Đại tu Toàn diện Giao diện & Hiệu năng tvOS 60fps 3 Chặng:**
+  - Design System 3m (`>= 12sp`), `tvFocusScale` pha Draw `0` relayout, Master-Detail 2 cột toàn bộ các tab, HUD/Menu 2 cột cho VOD/Sport & Live TV Player.
 
 ## 3. Quyết định đã chốt & Bẫy cần tránh
-- **Mọi bản phát hành build qua `~/.local/bin/colab-build-guard`, đẩy OTA qua `./scripts/publish_ota.sh`, giữ repo `mrnvdong/bmkf-tv` `--private`.**
-- **Android 9 TV (`Mali-470 MP`, OpenGL ES 2.0, 2 GB RAM) invariants:** Cấm `Modifier.blur()`; cấm Collapsible Rail đổi width; luôn gắn anchor `FocusRequester` vào container `.focusGroup()` ở root tab host; không gọi `prepareStream` khi đổi phụ đề.
+- **Build & Daemon Hygiene:** Chạy tuần tự `testDebugUnitTest` rồi `lintVitalRelease assembleRelease` với `--max-workers=1 -Dkotlin.compiler.execution.strategy=in-process` qua `~/.local/bin/colab-build-guard`, giữ `0` daemon Gradle/Kotlin trên Mac và giữ repo `mrnvdong/bmkf-tv` `--private`.
+- **Android 9 TV (`Mali-470 MP`, OpenGL ES 2.0, 2 GB RAM) invariants:** Cấm `Modifier.blur()`; cấm số liệu thị trường giả; dùng `HttpClient.okHttp` (đã bọc TLS cho Android 9); không gọi `prepareStream` khi đổi phụ đề.
 
 ## 4. Lệnh phát hành OTA & Link chia sẻ cố định
 ```bash

@@ -17,6 +17,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.bmkf.tv.data.daily.FamilyDailyInfoRepository
 import com.bmkf.tv.data.livetv.LiveTvRepository
 import com.bmkf.tv.data.model.RemoteCastCommand
 import com.bmkf.tv.data.network.HttpClient
@@ -65,6 +66,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         private set
 
     lateinit var updateManager: AppUpdateManager
+        private set
+
+    lateinit var familyDailyRepository: FamilyDailyInfoRepository
         private set
 
     private val appScope = CoroutineScope(
@@ -122,7 +126,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         repository = MovieRepository(storage)
         liveTvRepository = LiveTvRepository(this, storage)
         updateManager = AppUpdateManager(this, storage)
+        familyDailyRepository = FamilyDailyInfoRepository(storage)
         liveTvRepository.startPeriodicEpgRefresh(appScope)
+        familyDailyRepository.startPeriodicRefresh(appScope)
         observeNetworkConnectivity()
 
         // Periodic 15-minute background sync for healed domains, Note 8 speed telemetry & OTA auto-scan
@@ -163,6 +169,9 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                 override fun onAvailable(network: Network) {
                     publishNetworkState()
                     cloudRemoteClient?.reconnectIfNeeded()
+                    appScope.launch {
+                        runCatching { familyDailyRepository.refreshIfStale(force = false) }
+                    }
                 }
 
                 override fun onLost(network: Network) {

@@ -18,6 +18,21 @@ object VietnameseIntentParser {
     private val CHANNEL_NUM_REGEX = Regex("""(?:kenh|chuyen\s+kenh|mo\s+kenh|bat\s+kenh|so)\s*(\d{1,3})\b""")
     private val PURE_NUMBER_REGEX = Regex("""^\d{1,3}$""")
     private val TV360_SUFFIX_REGEX = Regex("""\btv360\s+([a-z0-9]+(?:\s+[a-z]+)?)\b""")
+    private val MOVIE_GUARD_REGEX = Regex("""\b(phim|tap|bo|trailer)\b""")
+    private val FAMILY_DAILY_REGEX = Regex(
+        """\b(""" +
+            """lich\s+am|am\s+lich|ngay\s+am|hom\s+nay\s+mung\s+may|mung\s+may\s+am|hom\s+nay\s+ram|ngay\s+ram|ram\s+thang|""" +
+            """gia\s+vang|vang\s+sjc|vang\s+nhan|vang\s+9999|vang\s+hom\s+nay|""" +
+            """gia\s+usd|ty\s+gia|do\s+la\s+my|dong\s+do\s+la|gia\s+do\s+la|usd\s+hom\s+nay|""" +
+            """gia\s+xang|xang\s+dau|xang\s+ron|dau\s+diesel|gia\s+dau\s+(?:diesel|hoa|hom\s+nay)|xang\s+hom\s+nay|""" +
+            """tien\s+ich\s+gia\s+dinh""" +
+            """)\b"""
+    )
+
+    private fun isFamilyDailyQuery(normalized: String): Boolean {
+        if (MOVIE_GUARD_REGEX.containsMatchIn(normalized)) return false
+        return FAMILY_DAILY_REGEX.containsMatchIn(normalized)
+    }
 
     private val WORD_TO_DIGIT = listOf(
         "muoi bon" to "14",
@@ -81,6 +96,9 @@ object VietnameseIntentParser {
         }
         if (normalized in setOf("cai dat ung dung", "cai dat bmk", "mo cai dat bmk")) {
             return VoiceIntent.OpenSettings
+        }
+        if (isFamilyDailyQuery(normalized)) {
+            return VoiceIntent.OpenFamilyGlance
         }
 
         // 2. Explicit Movie hub commands ("mở phim", "mở kho phim", "phim hay"...).

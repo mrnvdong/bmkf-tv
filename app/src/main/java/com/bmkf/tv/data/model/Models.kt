@@ -321,6 +321,31 @@ enum class DialogueBoostMode(
 
 @Immutable
 @Serializable
+enum class HomeGoldPreference(val label: String) {
+    SJC("Vàng miếng SJC"),
+    RING_9999("Vàng nhẫn 9999");
+
+    fun next(): HomeGoldPreference {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
+@Immutable
+@Serializable
+enum class HomeFuelPreference(val label: String) {
+    RON95("Xăng RON 95"),
+    E5_RON92("Xăng E5 RON 92"),
+    DIESEL("Dầu Diesel");
+
+    fun next(): HomeFuelPreference {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
+@Immutable
+@Serializable
 data class SportReminderEntry(
     val matchKey: String,
     val matchId: String,
@@ -423,7 +448,10 @@ data class AppSettings(
     val aiAutoTranslateSubtitles: Boolean = true,
     val defaultDialogueBoostMode: DialogueBoostMode = DialogueBoostMode.OFF,
     val watchSyncCode: String = "",
-    val lastWatchSyncEpochMs: Long = 0L
+    val lastWatchSyncEpochMs: Long = 0L,
+    val showFamilyGlanceBar: Boolean = true,
+    val preferredGoldHomeType: HomeGoldPreference = HomeGoldPreference.SJC,
+    val preferredFuelHomeType: HomeFuelPreference = HomeFuelPreference.RON95
 )
 
 @Immutable

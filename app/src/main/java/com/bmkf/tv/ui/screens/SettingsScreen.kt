@@ -125,7 +125,7 @@ private enum class TvSettingsGroup(
     ),
     FAMILY(
         "Gia đình & Khóa 18+",
-        "Ẩn triệt để phim & kênh 18+ đa tầng, bảo vệ bằng mật khẩu PIN 4 số phụ huynh"
+        "Thanh Lịch Âm · Giá Vàng · USD · Xăng Dầu trên Trang chủ và bảo vệ Khóa 18+ bằng PIN 4 số"
     ),
     SYNC_REMOTE(
         "Đồng bộ & Điều khiển QR",
@@ -160,6 +160,7 @@ fun SettingsScreen(
     gridState: LazyGridState,
     contentFocusRequester: FocusRequester,
     onOpenVoice: (() -> Unit)? = null,
+    onOpenFamilyGlance: (() -> Unit)? = null,
     onInvalidateCaches: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -419,6 +420,44 @@ fun SettingsScreen(
         TvSettingsGroup.FAMILY -> {
             val hasPin = settings.parentalPinHash.isNotEmpty()
             listOf(
+                TvSettingItemSpec(
+                    key = "open_family_daily_now",
+                    title = "Xem Bảng Lịch Âm · Giá Vàng · USD · Xăng Dầu",
+                    subtitle = "Mở ngay bảng chữ lớn xem Lịch Âm dương, đếm ngược Rằm/Mùng 1, Vàng SJC, USD Vietcombank & Xăng dầu.",
+                    valueLabel = "Mở bảng",
+                    isHighlighted = true,
+                    onActivate = { onOpenFamilyGlance?.invoke() }
+                ),
+                TvSettingItemSpec(
+                    key = "show_family_glance",
+                    title = "Hiện Thanh Tiện Ích Gia Đình trên Trang chủ",
+                    subtitle = "Hiển thị nhanh Lịch Âm, Giá Vàng, Tỷ giá USD và Giá Xăng ngay dưới khung Tiêu điểm Trang chủ.",
+                    valueLabel = if (settings.showFamilyGlanceBar) "Đang bật" else "Đã tắt",
+                    isHighlighted = settings.showFamilyGlanceBar,
+                    onActivate = {
+                        storage.updateSettings { it.copy(showFamilyGlanceBar = !it.showFamilyGlanceBar) }
+                    }
+                ),
+                TvSettingItemSpec(
+                    key = "pref_gold_home",
+                    title = "Loại Vàng hiển thị ngoài Trang chủ",
+                    subtitle = "Chọn loại vàng ưu tiên trên thanh Trang chủ (trong bảng chi tiết vẫn hiển thị đủ SJC và Nhẫn 9999).",
+                    valueLabel = settings.preferredGoldHomeType.label,
+                    isHighlighted = null,
+                    onActivate = {
+                        storage.updateSettings { it.copy(preferredGoldHomeType = it.preferredGoldHomeType.next()) }
+                    }
+                ),
+                TvSettingItemSpec(
+                    key = "pref_fuel_home",
+                    title = "Loại Xăng / Dầu hiển thị ngoài Trang chủ",
+                    subtitle = "Chọn mặt hàng nhiên liệu Petrolimex hiển thị nhanh ngoài Trang chủ.",
+                    valueLabel = settings.preferredFuelHomeType.label,
+                    isHighlighted = null,
+                    onActivate = {
+                        storage.updateSettings { it.copy(preferredFuelHomeType = it.preferredFuelHomeType.next()) }
+                    }
+                ),
                 TvSettingItemSpec(
                     key = "family_lock",
                     title = "Chế độ Gia đình · Ẩn nội dung 18+",

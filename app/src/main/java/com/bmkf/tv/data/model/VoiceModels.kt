@@ -21,6 +21,7 @@ sealed interface VoiceIntent {
     data class LaunchApp(val packageName: String, val label: String) : VoiceIntent
     data object OpenLibrary : VoiceIntent
     data object OpenSettings : VoiceIntent
+    data object OpenFamilyGlance : VoiceIntent
     data object CheckOtaUpdate : VoiceIntent
     data class ChannelStep(val delta: Int) : VoiceIntent
     data class VolumeStep(val delta: Int) : VoiceIntent

@@ -124,6 +124,8 @@ fun BmkfTvRoot(
     var activeDetailMovie by remember { mutableStateOf<MovieItem?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchInitialQuery by remember { mutableStateOf("") }
+    var familyGlanceModalOpen by remember { mutableStateOf(false) }
+    var restoreFocusAfterFamilyModal by remember { mutableStateOf(false) }
     var sportSearchQuery by remember { mutableStateOf<String?>(null) }
     var isQuickLoading by remember { mutableStateOf(false) }
     var activeKickoffBanner by remember { mutableStateOf<SportReminderEntry?>(null) }
@@ -331,6 +333,12 @@ fun BmkfTvRoot(
                 searchOpen = false
                 currentTab = TvNavTab.SETTINGS
             }
+            VoiceIntent.OpenFamilyGlance -> {
+                activeDetailMovie = null
+                searchOpen = false
+                restoreFocusAfterFamilyModal = true
+                familyGlanceModalOpen = true
+            }
             VoiceIntent.CheckOtaUpdate -> {
                 app.updateManager.checkForUpdate(manual = true)
             }
@@ -380,6 +388,7 @@ fun BmkfTvRoot(
             is VoiceIntent.LaunchApp -> Triple("ỨNG DỤNG", "Mở ${parsed.label}", "Tự khởi chạy sau 0.8s")
             VoiceIntent.OpenLibrary -> Triple("THƯ VIỆN", "Mở Thư viện Cá nhân", "Tiếp tục xem · Phim đã lưu · Kênh yêu thích")
             VoiceIntent.OpenSettings -> Triple("CÀI ĐẶT", "Mở Cài đặt BMKF TV", "Tự mở sau 0.8s")
+            VoiceIntent.OpenFamilyGlance -> Triple("TIỆN ÍCH GIA ĐÌNH", "Mở Lịch Âm · Giá Vàng · USD · Xăng Dầu", "Bảng chữ lớn dễ đọc · Tự mở sau 0.8s")
             VoiceIntent.CheckOtaUpdate -> Triple("CẬP NHẬT OTA", "Kiểm tra bản cập nhật mới", "Quét máy chủ OTA toàn cầu")
             is VoiceIntent.ChannelStep -> Triple("ĐIỀU KHIỂN", if (parsed.delta > 0) "Chuyển kênh tiếp theo" else "Quay lại kênh trước", "Thực thi ngay")
             is VoiceIntent.VolumeStep -> Triple("ÂM LƯỢNG", if (parsed.delta > 0) "Tăng âm lượng" else if (parsed.delta < 0) "Giảm âm lượng" else "Tắt / Bật tiếng", "Thực thi ngay")
@@ -774,7 +783,8 @@ fun BmkfTvRoot(
                             onRetry = { homeReloadTick++ },
                             onOpenDetail = ::handleOpenItem,
                             onQuickPlay = ::handleQuickPlay,
-                            onPlayLiveChannel = onLaunchLiveTv
+                            onPlayLiveChannel = onLaunchLiveTv,
+                            onOpenFamilyGlance = { familyGlanceModalOpen = true }
                         )
 
                         TvNavTab.MOVIES -> BrowseCategoryScreen(
@@ -836,6 +846,7 @@ fun BmkfTvRoot(
                             gridState = settingsGridState,
                             contentFocusRequester = contentFocusRequester,
                             onOpenVoice = ::openVoiceOverlay,
+                            onOpenFamilyGlance = { familyGlanceModalOpen = true },
                             onInvalidateCaches = {
                                 app.repository.trimCaches()
                                 homeReloadTick++
@@ -1012,6 +1023,24 @@ fun BmkfTvRoot(
                     voiceState.matchedIntent?.let { executeIntent(it, voiceRecognizer) }
                 },
                 onDismiss = { dismissVoice(voiceRecognizer) }
+            )
+        }
+
+        // Family Daily Info Living-Room Board (Lunar Calendar · Gold · USD · Petrolimex Fuel)
+        if (familyGlanceModalOpen && !otaDialogVisible) {
+            com.bmkf.tv.ui.components.FamilyDailyDetailDialog(
+                repository = app.familyDailyRepository,
+                onDismiss = {
+                    val shouldRestore = restoreFocusAfterFamilyModal
+                    restoreFocusAfterFamilyModal = false
+                    familyGlanceModalOpen = false
+                    if (shouldRestore) {
+                        scope.launch {
+                            delay(80L)
+                            runCatching { contentFocusRequester.requestFocus() }
+                        }
+                    }
+                }
             )
         }
 

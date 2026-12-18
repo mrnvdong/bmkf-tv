@@ -172,6 +172,16 @@ class LocalStorage(context: Context) {
         room to token
     }
 
+    fun loadRawDailyMarketCache(): String? = synchronized(stateLock) {
+        prefs.getString(KEY_DAILY_MARKET_CACHE, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveRawDailyMarketCache(rawJson: String) {
+        ioScope.launch {
+            prefs.edit().putString(KEY_DAILY_MARKET_CACHE, rawJson).apply()
+        }
+    }
+
     fun saveWatchProgress(entry: WatchHistoryEntry) {
         val trimmed = synchronized(stateLock) {
             val current = _history.value.toMutableList()
@@ -439,6 +449,7 @@ class LocalStorage(context: Context) {
         private const val KEY_REMOTE_ROOM = "tv_remote_room_v1"
         private const val KEY_REMOTE_TOKEN = "tv_remote_token_v1"
         private const val KEY_SPORT_REMINDERS = "sport_reminders_v1"
+        private const val KEY_DAILY_MARKET_CACHE = "daily_market_quotes_v1"
         private const val MAX_HISTORY = 40
         private const val MAX_RECENT_CHANNELS = 8
         private const val MAX_RECENT_SEARCHES = 8
@@ -458,7 +469,10 @@ class LocalStorage(context: Context) {
                 hideAdultContent = true,
                 parentalPinHash = current.parentalPinHash,
                 watchSyncCode = current.watchSyncCode,
-                lastWatchSyncEpochMs = current.lastWatchSyncEpochMs
+                lastWatchSyncEpochMs = current.lastWatchSyncEpochMs,
+                showFamilyGlanceBar = current.showFamilyGlanceBar,
+                preferredGoldHomeType = current.preferredGoldHomeType,
+                preferredFuelHomeType = current.preferredFuelHomeType
             )
         }
 
