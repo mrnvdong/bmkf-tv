@@ -268,12 +268,14 @@ object StreamSpeedTester {
     }
 
     internal fun parseLowestBandwidthMbps(m3u8: String): Double {
-        val values = BANDWIDTH_REGEX.findAll(m3u8)
-            .mapNotNull { it.groupValues[1].toLongOrNull() }
-            .filter { it > 100_000L }
-            .toList()
-        if (values.isEmpty()) return 0.0
-        return values.min() / 1_000_000.0
+        var minBw = Long.MAX_VALUE
+        SafeRegex.forEachMatch(BANDWIDTH_REGEX, m3u8) { m ->
+            val bw = SafeRegex.group(m, 1).toLongOrNull()
+            if (bw != null && bw > 100_000L && bw < minBw) {
+                minBw = bw
+            }
+        }
+        return if (minBw == Long.MAX_VALUE) 0.0 else minBw / 1_000_000.0
     }
 
     /**

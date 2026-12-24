@@ -1,9 +1,11 @@
 package com.bmkf.tv.data.voice
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
@@ -23,16 +25,49 @@ class TvVoiceRecognizer(
     private val appContext = context.applicationContext
     private var recognizer: SpeechRecognizer? = null
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(appContext)
+    private fun resolveFallbackRecognitionService(): ComponentName? {
+        val services = runCatching {
+            appContext.packageManager.queryIntentServices(
+                Intent(RecognitionService.SERVICE_INTERFACE),
+                0
+            )
+        }.getOrNull().orEmpty()
+        // Strict allowlist of official Android TV / Google recognition packages (never send mic audio to untrusted packages)
+        val trustedPackages = listOf(
+            "com.google.android.katniss",
+            "com.google.android.tts",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.as"
+        )
+        for (pkg in trustedPackages) {
+            val hit = services.firstOrNull { it.serviceInfo?.packageName == pkg }
+            if (hit?.serviceInfo != null) {
+                return ComponentName(hit.serviceInfo.packageName, hit.serviceInfo.name)
+            }
+        }
+        return null
+    }
+
+    fun isAvailable(): Boolean =
+        SpeechRecognizer.isRecognitionAvailable(appContext) || resolveFallbackRecognitionService() != null
 
     fun startListening() {
         stopListening()
-        if (!isAvailable()) {
+        val fallbackComp = resolveFallbackRecognitionService()
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext) && fallbackComp == null) {
             onError("TV chưa bật dịch vụ nhận diện giọng nói. Hãy quét mã QR dùng Mic điện thoại!")
             return
         }
 
-        val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
+        val sr = runCatching {
+            if (SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                SpeechRecognizer.createSpeechRecognizer(appContext)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(appContext, fallbackComp)
+            }
+        }.getOrNull() ?: fallbackComp?.let { comp ->
+            runCatching { SpeechRecognizer.createSpeechRecognizer(appContext, comp) }.getOrNull()
+        }
         if (sr == null) {
             onError("Không khởi tạo được Micro TV. Hãy dùng Mic điện thoại qua mã QR bên phải.")
             return

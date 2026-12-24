@@ -20,6 +20,10 @@
         android:required="false" />
 
     <queries>
+        <package android:name="com.sportzx.live" />
+        <package android:name="io.gh.reisxd.tizentube.cobalt" />
+        <package android:name="com.google.android.youtube.tv" />
+        <package android:name="com.google.android.youtube" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LEANBACK_LAUNCHER" />

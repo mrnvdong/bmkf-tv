@@ -12,9 +12,12 @@ import com.bmkf.tv.data.model.PagedMovies
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
 import com.bmkf.tv.data.network.StreamResolver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -34,7 +37,9 @@ class CoBePhimProvider(
 
     override val sourceId: SourceId = SourceId.COBEPHIM
 
+    @Volatile
     private var cachedGenres: List<GenreItem>? = null
+    @Volatile
     private var cachedCollections: Map<String, List<MovieItem>> = emptyMap()
 
     private fun apiBase(): String = apiBaseUrlProvider().trimEnd('/')
@@ -86,7 +91,7 @@ class CoBePhimProvider(
         if (!genre.isNullOrBlank()) {
             val url = "${webBase()}/the-loai/$genre?page=$page"
             val html = HttpClient.getString(url, apiHeaders())
-            val movies = parseMoviesFromNextRsc(html)
+            val movies = withContext(Dispatchers.Default) { parseMoviesFromNextRsc(html) }
             return PagedMovies(items = movies, page = page, hasMore = movies.size >= 12)
         }
 
@@ -95,7 +100,7 @@ class CoBePhimProvider(
             "view-weekly" -> PagedMovies(fetchApiList("${apiBase()}/movies/view-weekly"), page = 1, hasMore = false)
             "phim-le", "phim-bo" -> {
                 val html = HttpClient.getString("${webBase()}/$catalogId?page=$page", apiHeaders())
-                val movies = parseMoviesFromNextRsc(html)
+                val movies = withContext(Dispatchers.Default) { parseMoviesFromNextRsc(html) }
                 PagedMovies(items = movies, page = page, hasMore = movies.size >= 12)
             }
             else -> {
@@ -107,7 +112,7 @@ class CoBePhimProvider(
                     PagedMovies(fromCache, page = 1, hasMore = false)
                 } else {
                     val html = HttpClient.getString("${webBase()}/$catalogId?page=$page", apiHeaders())
-                    val movies = parseMoviesFromNextRsc(html)
+                    val movies = withContext(Dispatchers.Default) { parseMoviesFromNextRsc(html) }
                     PagedMovies(items = movies, page = page, hasMore = movies.size >= 12)
                 }
             }
@@ -198,8 +203,10 @@ class CoBePhimProvider(
         }
 
         val html = HttpClient.getString(watchUrl, apiHeaders())
-        val rsc = decodeNextRsc(html)
-        val parsed = extractEpisodeStreamFromRsc(rsc)
+        val parsed = withContext(Dispatchers.Default) {
+            val rsc = decodeNextRsc(html)
+            extractEpisodeStreamFromRsc(rsc)
+        }
         val results = mutableListOf<StreamSource>()
 
         if (parsed != null) {
@@ -380,26 +387,26 @@ class CoBePhimProvider(
     }
 
     internal fun extractEpisodeStreamFromRsc(rsc: String): Pair<String, String>? {
-        val match = EPISODE_TYPE_LINK_REGEX.find(rsc)
-        if (match != null) {
-            return match.groupValues[1] to match.groupValues[2]
+        val groups = SafeRegex.findFirstGroups(EPISODE_TYPE_LINK_REGEX, rsc, 1, 2)
+        if (groups != null) {
+            return groups[0] to groups[1]
         }
         // Fallback if key order differs
-        val epBlock = EPISODE_BLOCK_REGEX.find(rsc)?.groupValues?.getOrNull(1) ?: return null
-        val link = LINK_FIELD_REGEX.find(epBlock)?.groupValues?.getOrNull(1) ?: return null
-        val type = TYPE_FIELD_REGEX.find(epBlock)?.groupValues?.getOrNull(1) ?: "embed"
+        val epBlock = SafeRegex.findFirstGroup(EPISODE_BLOCK_REGEX, rsc, 1) ?: return null
+        val link = SafeRegex.findFirstGroup(LINK_FIELD_REGEX, epBlock, 1) ?: return null
+        val type = SafeRegex.findFirstGroup(TYPE_FIELD_REGEX, epBlock, 1) ?: "embed"
         return type to link
     }
 
     private fun parseMoviesFromNextRsc(html: String): List<MovieItem> {
         val rsc = decodeNextRsc(html)
         val movies = LinkedHashMap<String, MovieItem>()
-        RSC_MOVIE_ITEM_REGEX.findAll(rsc).forEach { m ->
-            val title = m.groupValues[1]
-            val origin = m.groupValues[2]
-            val slug = m.groupValues[3]
-            val thumb = m.groupValues[4]
-            val poster = m.groupValues[5]
+        SafeRegex.forEachMatch(RSC_MOVIE_ITEM_REGEX, rsc) { m ->
+            val title = SafeRegex.group(m, 1)
+            val origin = SafeRegex.group(m, 2)
+            val slug = SafeRegex.group(m, 3)
+            val thumb = SafeRegex.group(m, 4)
+            val poster = SafeRegex.group(m, 5)
             if (slug.isNotBlank() && !movies.containsKey(slug)) {
                 movies[slug] = MovieItem(
                     source = SourceId.COBEPHIM,

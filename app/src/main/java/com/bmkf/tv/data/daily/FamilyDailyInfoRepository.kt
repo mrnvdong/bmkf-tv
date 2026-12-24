@@ -28,6 +28,7 @@ import okhttp3.Request
 import com.bmkf.tv.data.model.HomeFuelPreference
 import com.bmkf.tv.data.model.HomeGoldPreference
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
 import com.bmkf.tv.data.storage.LocalStorage
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -132,13 +133,14 @@ class FamilyDailyInfoRepository(
     )
     val state: StateFlow<FamilyDailyUiState> = _state.asStateFlow()
 
-    fun startPeriodicRefresh(scope: CoroutineScope) {
+    fun startPeriodicRefresh(scope: CoroutineScope, initialDelayMs: Long = 0L) {
         scope.launch {
             storage.settings.collect {
                 recomputeUiState()
             }
         }
         scope.launch {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
             while (true) {
                 runCatching { refreshIfStale(force = false) }
                 delay(5 * 60_000L)
@@ -447,6 +449,28 @@ class FamilyDailyInfoRepository(
         private const val MIN_FUEL_VND = 8_000L
         private const val MAX_FUEL_VND = 80_000L
 
+        private val HTML_TABLE_REGEX = Regex("""<table[^>]*>(.*?)</table>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val HTML_TR_REGEX = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val HTML_TD_REGEX = Regex("""<td[^>]*>(.*?)</td>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val HTML_CELL_REGEX = Regex("""<(?:th|td)[^>]*>(.*?)</(?:th|td)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+        private val GOLD_24H_REGEX = Regex(
+            """<span[^>]*>\s*(SJC|BTMH|DOJI)\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>""",
+            RegexOption.IGNORE_CASE
+        )
+        private val USD_24H_REGEX = Regex(
+            """<span[^>]*>\s*USD\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>""",
+            RegexOption.IGNORE_CASE
+        )
+        private val VCB_EXRATE_REGEX = Regex("""<Exrate\b([^>]+)/?>""", RegexOption.IGNORE_CASE)
+        private val VCB_ATTR_CURRENCY_CODE = Regex("""\bCurrencyCode\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+        private val VCB_ATTR_BUY = Regex("""\bBuy\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+        private val VCB_ATTR_TRANSFER = Regex("""\bTransfer\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+        private val VCB_ATTR_SELL = Regex("""\bSell\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+        private val ISO_MILLIS_Z_REGEX = Regex("""\.\d+Z$""")
+        private val CENTS_SUFFIX_REGEX = Regex(""",\d{1,2}(?!\d)""")
+
         internal fun selectHomeGold(quotes: List<GoldQuoteItem>, pref: HomeGoldPreference): GoldQuoteItem? {
             if (quotes.isEmpty()) return null
             return when (pref) {
@@ -581,24 +605,21 @@ class FamilyDailyInfoRepository(
         }.getOrNull()
 
         internal fun parseWebGiaSjcHtml(html: String): GoldFetchResult? = runCatching {
-            val rowRegex = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val cellRegex = Regex("""<td[^>]*>(.*?)</td>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val tagStrip = Regex("""<[^>]+>""")
-
             var sjcBar: GoldQuoteItem? = null
             var sjcRing: GoldQuoteItem? = null
 
-            for (m in rowRegex.findAll(html)) {
-                val cells = cellRegex.findAll(m.groupValues[1])
-                    .map { tagStrip.replace(it.groupValues[1], "").trim() }
-                    .toList()
-                if (cells.size < 3) continue
+            SafeRegex.forEachMatch(HTML_TR_REGEX, html) { m ->
+                val cells = ArrayList<String>(4)
+                SafeRegex.forEachMatch(HTML_TD_REGEX, SafeRegex.group(m, 1)) { c ->
+                    cells += HTML_TAG_STRIP_REGEX.replace(SafeRegex.group(c, 1), "").trim()
+                }
+                if (cells.size < 3) return@forEachMatch
                 val name = cells[cells.size - 3]
-                val buyRaw = parseDigitsLong(cells[cells.size - 2]) ?: continue
-                val sellRaw = parseDigitsLong(cells[cells.size - 1]) ?: continue
+                val buyRaw = parseDigitsLong(cells[cells.size - 2]) ?: return@forEachMatch
+                val sellRaw = parseDigitsLong(cells[cells.size - 1]) ?: return@forEachMatch
                 // webgia SJC reports đồng/chỉ (e.g. 13.200.000 -> x10 = 132.000.000 đ/lượng)
-                val buyPerLuong = normalizeToPerLuongVnd(buyRaw) ?: continue
-                val sellPerLuong = normalizeToPerLuongVnd(sellRaw) ?: continue
+                val buyPerLuong = normalizeToPerLuongVnd(buyRaw) ?: return@forEachMatch
+                val sellPerLuong = normalizeToPerLuongVnd(sellRaw) ?: return@forEachMatch
 
                 if (sjcBar == null && name.contains("SJC 1L", ignoreCase = true)) {
                     sjcBar = GoldQuoteItem("SJC", "Vàng miếng SJC 9999", "SJC", buyPerLuong, sellPerLuong)
@@ -611,15 +632,13 @@ class FamilyDailyInfoRepository(
         }.getOrNull()
 
         internal fun parse24hGoldHtml(html: String): GoldFetchResult? = runCatching {
-            val regex = Regex(
-                """<span[^>]*>\s*(SJC|BTMH|DOJI)\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>""",
-                RegexOption.IGNORE_CASE
-            )
             val list = mutableListOf<GoldQuoteItem>()
-            for (m in regex.findAll(html)) {
-                val brand = m.groupValues[1].uppercase(Locale.US)
-                val buyLuong = normalizeToPerLuongVnd(parseDigitsLong(m.groupValues[2]) ?: continue) ?: continue
-                val sellLuong = normalizeToPerLuongVnd(parseDigitsLong(m.groupValues[3]) ?: continue) ?: continue
+            SafeRegex.forEachMatch(GOLD_24H_REGEX, html) { m ->
+                val brand = SafeRegex.group(m, 1).uppercase(Locale.US)
+                val buyLuong = normalizeToPerLuongVnd(parseDigitsLong(SafeRegex.group(m, 2)) ?: return@forEachMatch)
+                    ?: return@forEachMatch
+                val sellLuong = normalizeToPerLuongVnd(parseDigitsLong(SafeRegex.group(m, 3)) ?: return@forEachMatch)
+                    ?: return@forEachMatch
                 when (brand) {
                     "SJC" -> if (list.none { it.code == "SJC" }) {
                         list += GoldQuoteItem("SJC", "Vàng miếng SJC 9999", "SJC", buyLuong, sellLuong)
@@ -633,7 +652,6 @@ class FamilyDailyInfoRepository(
         }.getOrNull()
 
         internal fun parseVietcombankXml(xml: String): FxFetchResult? = runCatching {
-            val exrateRegex = Regex("""<Exrate\b([^>]+)/?>""", RegexOption.IGNORE_CASE)
             val wanted = linkedMapOf(
                 "USD" to "Đô la Mỹ (USD)",
                 "EUR" to "Euro (EUR)",
@@ -643,18 +661,15 @@ class FamilyDailyInfoRepository(
             )
             val found = mutableMapOf<String, CurrencyQuoteItem>()
 
-            fun attr(attrs: String, key: String): String? =
-                Regex("""\b$key\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
-                    .find(attrs)?.groupValues?.getOrNull(1)?.trim()
-
-            for (m in exrateRegex.findAll(xml)) {
-                val attrs = m.groupValues[1]
-                val code = attr(attrs, "CurrencyCode")?.uppercase(Locale.US) ?: continue
-                val label = wanted[code] ?: continue
-                val buyCash = parseDecimalVnd(attr(attrs, "Buy")) ?: 0L
-                val buyTransfer = parseDecimalVnd(attr(attrs, "Transfer")) ?: buyCash
-                val sell = parseDecimalVnd(attr(attrs, "Sell")) ?: continue
-                if (code == "USD" && sell !in MIN_USD_VND..MAX_USD_VND) continue
+            SafeRegex.forEachMatch(VCB_EXRATE_REGEX, xml) { m ->
+                val attrs = SafeRegex.group(m, 1)
+                val code = SafeRegex.findFirstGroup(VCB_ATTR_CURRENCY_CODE, attrs, 1)?.trim()?.uppercase(Locale.US)
+                    ?: return@forEachMatch
+                val label = wanted[code] ?: return@forEachMatch
+                val buyCash = parseDecimalVnd(SafeRegex.findFirstGroup(VCB_ATTR_BUY, attrs, 1)?.trim()) ?: 0L
+                val buyTransfer = parseDecimalVnd(SafeRegex.findFirstGroup(VCB_ATTR_TRANSFER, attrs, 1)?.trim()) ?: buyCash
+                val sell = parseDecimalVnd(SafeRegex.findFirstGroup(VCB_ATTR_SELL, attrs, 1)?.trim()) ?: return@forEachMatch
+                if (code == "USD" && sell !in MIN_USD_VND..MAX_USD_VND) return@forEachMatch
                 found[code] = CurrencyQuoteItem(
                     code = code,
                     label = label,
@@ -668,13 +683,9 @@ class FamilyDailyInfoRepository(
         }.getOrNull()
 
         internal fun parse24hUsdHtml(html: String): FxFetchResult? = runCatching {
-            val regex = Regex(
-                """<span[^>]*>\s*USD\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>\s*</span>\s*<span[^>]*>[^<]*<strong>\s*([0-9.,]+)\s*</strong>""",
-                RegexOption.IGNORE_CASE
-            )
-            val m = regex.find(html) ?: return null
-            val buy = parseDigitsLong(m.groupValues[1]) ?: return null
-            val sell = parseDigitsLong(m.groupValues[2]) ?: return null
+            val groups = SafeRegex.findFirstGroups(USD_24H_REGEX, html, 1, 2) ?: return null
+            val buy = parseDigitsLong(groups[0]) ?: return null
+            val sell = parseDigitsLong(groups[1]) ?: return null
             if (sell !in MIN_USD_VND..MAX_USD_VND) return null
             FxFetchResult(
                 quotes = listOf(CurrencyQuoteItem("USD", "Đô la Mỹ (USD)", buy, buy, sell)),
@@ -811,43 +822,45 @@ class FamilyDailyInfoRepository(
         }.getOrNull()
 
         internal fun parseTopiFuelHtml(html: String): FuelFetchResult? = runCatching {
-            val sectionRegex = Regex("""<table[^>]*>(.*?)</table>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val rowRegex = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val cellRegex = Regex("""<(?:th|td)[^>]*>(.*?)</(?:th|td)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val tagStrip = Regex("""<[^>]+>""")
-
-            val tables = sectionRegex.findAll(html).map { it.groupValues[1] }.toList()
-            if (tables.isEmpty()) return null
-
             val plxItems = mutableListOf<FuelQuoteItem>()
             val deltaByProductId = mutableMapOf<String, Pair<Long, Long>>() // id -> (price, signedDelta)
+            var foundTable = false
 
-            for (tableHtml in tables) {
-                val isDeltaTable = tableHtml.contains("Điều chỉnh", ignoreCase = true) || tableHtml.contains("tăng/giảm", ignoreCase = true)
-                for (m in rowRegex.findAll(tableHtml)) {
-                    val cells = cellRegex.findAll(m.groupValues[1])
-                        .map { tagStrip.replace(it.groupValues[1], "").replace(Regex("\\s+"), " ").trim() }
-                        .toList()
-                    if (cells.size < 3) continue
+            SafeRegex.forEachMatch(HTML_TABLE_REGEX, html) { tm ->
+                foundTable = true
+                val tableHtml = SafeRegex.group(tm, 1)
+                val isDeltaTable = tableHtml.contains("Điều chỉnh", ignoreCase = true) ||
+                    tableHtml.contains("tăng/giảm", ignoreCase = true)
+                SafeRegex.forEachMatch(HTML_TR_REGEX, tableHtml) { m ->
+                    val cells = ArrayList<String>(4)
+                    SafeRegex.forEachMatch(HTML_CELL_REGEX, SafeRegex.group(m, 1)) { c ->
+                        cells += WHITESPACE_REGEX.replace(
+                            HTML_TAG_STRIP_REGEX.replace(SafeRegex.group(c, 1), ""),
+                            " "
+                        ).trim()
+                    }
+                    if (cells.size < 3) return@forEachMatch
                     val name = cells[0]
-                    val col1 = parseDigitsLong(cells[1]) ?: continue
-                    if (col1 !in MIN_FUEL_VND..MAX_FUEL_VND) continue
+                    val col1 = parseDigitsLong(cells[1]) ?: return@forEachMatch
+                    if (col1 !in MIN_FUEL_VND..MAX_FUEL_VND) return@forEachMatch
 
                     if (isDeltaTable) {
                         val delta = parseSignedVndDelta(cells[2])
-                        val mapped = classifyFuelProduct(name, col1, col1) ?: continue
+                        val mapped = classifyFuelProduct(name, col1, col1) ?: return@forEachMatch
                         if (delta != null) {
                             deltaByProductId[mapped.id] = col1 to delta
                         }
                     } else {
                         val col2 = parseDigitsLong(cells[2]) ?: col1
-                        val mapped = classifyFuelProduct(name, col1, col2) ?: continue
+                        val mapped = classifyFuelProduct(name, col1, col2) ?: return@forEachMatch
                         if (plxItems.none { it.id == mapped.id }) {
                             plxItems += mapped
                         }
                     }
                 }
             }
+
+            if (!foundTable) return null
 
             // If table 1 wasn't found, build from delta table directly
             if (plxItems.isEmpty() && deltaByProductId.isNotEmpty()) {
@@ -925,22 +938,22 @@ class FamilyDailyInfoRepository(
         }
 
         internal fun parseWebGiaPetrolimexHtml(html: String): FuelFetchResult? = runCatching {
-            val rowRegex = Regex("""<tr[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val cellRegex = Regex("""<(?:th|td)[^>]*>(.*?)</(?:th|td)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            val tagStrip = Regex("""<[^>]+>""")
-
             val list = mutableListOf<FuelQuoteItem>()
-            for (m in rowRegex.findAll(html)) {
-                val cells = cellRegex.findAll(m.groupValues[1])
-                    .map { tagStrip.replace(it.groupValues[1], "").replace(Regex("\\s+"), " ").trim() }
-                    .toList()
-                if (cells.size < 3) continue
+            SafeRegex.forEachMatch(HTML_TR_REGEX, html) { m ->
+                val cells = ArrayList<String>(4)
+                SafeRegex.forEachMatch(HTML_CELL_REGEX, SafeRegex.group(m, 1)) { c ->
+                    cells += WHITESPACE_REGEX.replace(
+                        HTML_TAG_STRIP_REGEX.replace(SafeRegex.group(c, 1), ""),
+                        " "
+                    ).trim()
+                }
+                if (cells.size < 3) return@forEachMatch
                 val name = cells[0]
-                val z1 = parseDigitsLong(cells[1]) ?: continue
+                val z1 = parseDigitsLong(cells[1]) ?: return@forEachMatch
                 val z2 = parseDigitsLong(cells[2]) ?: z1
-                if (z1 !in MIN_FUEL_VND..MAX_FUEL_VND) continue
+                if (z1 !in MIN_FUEL_VND..MAX_FUEL_VND) return@forEachMatch
 
-                val mapped = classifyFuelProduct(name, z1, z2) ?: continue
+                val mapped = classifyFuelProduct(name, z1, z2) ?: return@forEachMatch
                 if (list.none { it.id == mapped.id }) {
                     list += mapped
                 }
@@ -1020,7 +1033,7 @@ class FamilyDailyInfoRepository(
             if (raw.isNullOrBlank()) return 0L
             // Handles "2026-12-17T07:52:21.056Z" or "2026-12-17T07:52:21Z" on Android API 24+
             val clean = raw.trim()
-            val noMillis = clean.replace(Regex("""\.\d+Z$"""), "Z")
+            val noMillis = ISO_MILLIS_Z_REGEX.replace(clean, "Z")
             val formats = arrayOf("yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ssX")
             for (pat in formats) {
                 val parsed = runCatching {
@@ -1034,7 +1047,7 @@ class FamilyDailyInfoRepository(
         }
 
         private fun parseDigitsLong(raw: String): Long? {
-            val withoutCents = raw.trim().replace(Regex(""",\d{1,2}(?!\d)"""), "")
+            val withoutCents = CENTS_SUFFIX_REGEX.replace(raw.trim(), "")
             val digits = withoutCents.filter { it.isDigit() }
             return digits.takeIf { it.isNotEmpty() }?.toLongOrNull()
         }

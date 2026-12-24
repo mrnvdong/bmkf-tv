@@ -4,6 +4,7 @@ import com.bmkf.tv.data.model.ClearKeySpec
 import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.LiveStreamMirror
 import com.bmkf.tv.data.model.ParsedVmtPlaylist
+import com.bmkf.tv.data.network.SafeRegex
 import java.net.URLDecoder
 import java.text.Normalizer
 
@@ -318,8 +319,8 @@ object VmtTvParser {
 
     private fun parseAttributes(segment: String): Map<String, String> {
         val map = HashMap<String, String>(6)
-        ATTR_REGEX.findAll(segment).forEach { match ->
-            map[match.groupValues[1].lowercase()] = match.groupValues[2]
+        SafeRegex.forEachMatch(ATTR_REGEX, segment) { match ->
+            map[SafeRegex.group(match, 1).lowercase()] = SafeRegex.group(match, 2)
         }
         return map
     }
@@ -353,12 +354,12 @@ object VmtTvParser {
         // Support Kodi JSON map {"<kidHex>":"<keyHex>", ...} or comma/semicolon-separated KID:KEY pairs
         val pairs = LinkedHashMap<String, String>()
         if (trimmed.startsWith("{")) {
-            JSON_HEX_MAP_REGEX.findAll(trimmed).forEach { m ->
-                pairs[m.groupValues[1].lowercase()] = m.groupValues[2].lowercase()
+            SafeRegex.forEachMatch(JSON_HEX_MAP_REGEX, trimmed) { m ->
+                pairs[SafeRegex.group(m, 1).lowercase()] = SafeRegex.group(m, 2).lowercase()
             }
         } else if (trimmed.contains(",") || trimmed.contains(";")) {
-            HEX_PAIR_IN_TEXT_REGEX.findAll(trimmed).forEach { m ->
-                pairs[m.groupValues[1].lowercase()] = m.groupValues[2].lowercase()
+            SafeRegex.forEachMatch(HEX_PAIR_IN_TEXT_REGEX, trimmed) { m ->
+                pairs[SafeRegex.group(m, 1).lowercase()] = SafeRegex.group(m, 2).lowercase()
             }
         }
         val first = pairs.entries.firstOrNull()

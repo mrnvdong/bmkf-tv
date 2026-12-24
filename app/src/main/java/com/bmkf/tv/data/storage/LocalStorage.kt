@@ -182,6 +182,46 @@ class LocalStorage(context: Context) {
         }
     }
 
+    fun loadXsmbCacheJson(): String? = synchronized(stateLock) {
+        prefs.getString(KEY_XSMB_CACHE, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveXsmbCacheJson(rawJson: String) {
+        ioScope.launch {
+            prefs.edit().putString(KEY_XSMB_CACHE, rawJson).apply()
+        }
+    }
+
+    fun loadWeatherCacheJson(): String? = synchronized(stateLock) {
+        prefs.getString(KEY_WEATHER_CACHE, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveWeatherCacheJson(rawJson: String) {
+        ioScope.launch {
+            prefs.edit().putString(KEY_WEATHER_CACHE, rawJson).apply()
+        }
+    }
+
+    fun loadWeatherCityId(): String? = synchronized(stateLock) {
+        prefs.getString(KEY_WEATHER_CITY_ID, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveWeatherCityId(cityId: String) {
+        synchronized(stateLock) {
+            prefs.edit().putString(KEY_WEATHER_CITY_ID, cityId).apply()
+        }
+    }
+
+    fun loadTizenTubeSuggestCacheJson(): String? = synchronized(stateLock) {
+        prefs.getString(KEY_TIZENTUBE_SUGGEST_CACHE, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveTizenTubeSuggestCacheJson(rawJson: String) {
+        ioScope.launch {
+            prefs.edit().putString(KEY_TIZENTUBE_SUGGEST_CACHE, rawJson).apply()
+        }
+    }
+
     fun saveWatchProgress(entry: WatchHistoryEntry) {
         val trimmed = synchronized(stateLock) {
             val current = _history.value.toMutableList()
@@ -450,6 +490,10 @@ class LocalStorage(context: Context) {
         private const val KEY_REMOTE_TOKEN = "tv_remote_token_v1"
         private const val KEY_SPORT_REMINDERS = "sport_reminders_v1"
         private const val KEY_DAILY_MARKET_CACHE = "daily_market_quotes_v1"
+        private const val KEY_XSMB_CACHE = "xsmb_lottery_cache_v1"
+        private const val KEY_WEATHER_CACHE = "weather_forecast_cache_v1"
+        private const val KEY_WEATHER_CITY_ID = "weather_city_id_v1"
+        private const val KEY_TIZENTUBE_SUGGEST_CACHE = "tizentube_suggest_cache_v1"
         private const val MAX_HISTORY = 40
         private const val MAX_RECENT_CHANNELS = 8
         private const val MAX_RECENT_SEARCHES = 8

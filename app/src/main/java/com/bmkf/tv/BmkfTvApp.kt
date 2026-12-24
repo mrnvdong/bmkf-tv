@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import coil.Coil
 import coil.ImageLoader
@@ -18,6 +19,9 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.bmkf.tv.data.daily.FamilyDailyInfoRepository
+import com.bmkf.tv.data.daily.TizenTubeSuggestRepository
+import com.bmkf.tv.data.daily.WeatherForecastRepository
+import com.bmkf.tv.data.daily.XsmbLotteryRepository
 import com.bmkf.tv.data.livetv.LiveTvRepository
 import com.bmkf.tv.data.model.RemoteCastCommand
 import com.bmkf.tv.data.network.HttpClient
@@ -71,6 +75,15 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     lateinit var familyDailyRepository: FamilyDailyInfoRepository
         private set
 
+    lateinit var xsmbRepository: XsmbLotteryRepository
+        private set
+
+    lateinit var weatherRepository: WeatherForecastRepository
+        private set
+
+    lateinit var tizenTubeRepository: TizenTubeSuggestRepository
+        private set
+
     private val appScope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, err ->
             Log.w(TAG, "Uncaught background error", err)
@@ -114,6 +127,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     private var wifiHealJob: Job? = null
     private var wifiHealAttempts = 0
     private var hadOnlineNetwork = false
+    private val appStartElapsedMs: Long = SystemClock.elapsedRealtime()
 
     @Volatile
     var hasAutoStartedLiveTv: Boolean = false
@@ -127,13 +141,52 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
         liveTvRepository = LiveTvRepository(this, storage)
         updateManager = AppUpdateManager(this, storage)
         familyDailyRepository = FamilyDailyInfoRepository(storage)
+        xsmbRepository = XsmbLotteryRepository(storage)
+        weatherRepository = WeatherForecastRepository(storage)
+        tizenTubeRepository = TizenTubeSuggestRepository(storage)
+
         liveTvRepository.startPeriodicEpgRefresh(appScope)
-        familyDailyRepository.startPeriodicRefresh(appScope)
+        // Persisted Lunar/Gold/USD/Fuel/XSMB/Weather/TizenTube already render synchronously at t=0ms;
+        // defer live network refreshes so first-frame Compose draw never fights HTTP/HTML parsing.
+        familyDailyRepository.startPeriodicRefresh(appScope, initialDelayMs = STARTUP_DAILY_INFO_DELAY_MS)
+        xsmbRepository.startPeriodicRefresh(appScope, initialDelayMs = STARTUP_DAILY_INFO_DELAY_MS + 1_200L)
+        weatherRepository.startPeriodicRefresh(appScope, initialDelayMs = STARTUP_DAILY_INFO_DELAY_MS + 2_000L)
+        tizenTubeRepository.startPeriodicRefresh(appScope, initialDelayMs = STARTUP_DAILY_INFO_DELAY_MS + 2_800L)
         observeNetworkConnectivity()
 
-        // Periodic 15-minute background sync for healed domains, Note 8 speed telemetry & OTA auto-scan
+        // t = 0ms: instant local disk warm-up ONLY (zero network stampede on Android 9 2 GB TV)
         appScope.launch {
+            runCatching { liveTvRepository.loadCachedOnly() }
+        }
+
+        // Staggered cold-start background pipeline tuned for 4-core ARMv7 / 2 GB Android 9 TV
+        appScope.launch {
+            // Wave 1 (t = 2.5s): Remote source directory sync + adult-slug sync + stale playlist refresh
+            delay(STARTUP_SYNC_DELAY_MS)
+            val firstSync = runCatching { SourceDirectorySync.syncNow(storage) }.getOrNull()
+            val afterSync = storage.settings.value
+            runCatching { AdultContentFilter.syncRemoteAdultSlugs(afterSync.kkPhimBaseUrl, afterSync.k20ManifestUrl) }
+            if (firstSync != null && firstSync.changedFields.contains("vmttvUrl")) {
+                runCatching { liveTvRepository.refreshPlaylist(force = true) }
+            } else {
+                runCatching { liveTvRepository.refreshNetworkIfStale(includeEpg = false) }
+            }
+
+            // Wave 2 (t = 6.0s): Cloud watch sync + silent OTA check
+            delay(STARTUP_OTA_EXTRA_DELAY_MS)
+            val afterWave1 = storage.settings.value
+            if (afterWave1.watchSyncCode.length >= 4) {
+                runCatching { CloudWatchSyncManager.syncNow(storage, "BMKF TV") }
+            }
+            runCatching { updateManager.checkForUpdate(manual = false) }
+
+            // Wave 3 (t = 12.0s): Low-priority 10 MB XMLTV EPG parse
+            delay(STARTUP_EPG_EXTRA_DELAY_MS)
+            runCatching { liveTvRepository.refreshEpgIfStale() }
+
+            // Steady-state 15-minute maintenance cadence
             while (isActive) {
+                delay(15L * 60L * 1000L)
                 val res = runCatching { SourceDirectorySync.syncNow(storage) }.getOrNull()
                 if (res != null && res.changedFields.contains("vmttvUrl")) {
                     runCatching { liveTvRepository.refreshPlaylist(force = true) }
@@ -144,15 +197,7 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
                     runCatching { CloudWatchSyncManager.syncNow(storage, "BMKF TV") }
                 }
                 runCatching { updateManager.checkForUpdate(manual = false) }
-                delay(15L * 60L * 1000L)
             }
-        }
-        appScope.launch {
-            val s = storage.settings.value
-            runCatching { AdultContentFilter.syncRemoteAdultSlugs(s.kkPhimBaseUrl, s.k20ManifestUrl) }
-        }
-        appScope.launch {
-            runCatching { liveTvRepository.loadInitialIfNeeded() }
         }
 
         syncLanVoiceBridgeState(storage.settings.value.lanVoiceBridgeEnabled)
@@ -161,16 +206,30 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
     private fun observeNetworkConnectivity() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         publishNetworkState()
+        val initialWasOnline = _networkKind.value != TvNetworkKind.OFFLINE
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         runCatching {
             cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                private var sawInitialOnlineCallback = false
+
                 override fun onAvailable(network: Network) {
+                    val wasOffline = _networkKind.value == TvNetworkKind.OFFLINE
                     publishNetworkState()
                     cloudRemoteClient?.reconnectIfNeeded()
-                    appScope.launch {
-                        runCatching { familyDailyRepository.refreshIfStale(force = false) }
+                    if (initialWasOnline && !sawInitialOnlineCallback) {
+                        sawInitialOnlineCallback = true
+                        return
+                    }
+                    sawInitialOnlineCallback = true
+                    if (wasOffline || SystemClock.elapsedRealtime() - appStartElapsedMs >= STARTUP_DAILY_INFO_DELAY_MS) {
+                        appScope.launch {
+                            runCatching { familyDailyRepository.refreshIfStale(force = false) }
+                            runCatching { xsmbRepository.refreshIfStale(force = false) }
+                            runCatching { weatherRepository.refreshIfStale(force = false) }
+                            runCatching { tizenTubeRepository.refreshIfStale(force = false) }
+                        }
                     }
                 }
 
@@ -479,6 +538,10 @@ class BmkfTvApp : Application(), ImageLoaderFactory {
 
     private companion object {
         const val TAG = "BmkfTvApp"
+        const val STARTUP_SYNC_DELAY_MS = 2_500L
+        const val STARTUP_DAILY_INFO_DELAY_MS = 5_500L
+        const val STARTUP_OTA_EXTRA_DELAY_MS = 3_500L
+        const val STARTUP_EPG_EXTRA_DELAY_MS = 6_000L
         const val WIFI_HEAL_INITIAL_DELAY_MS = 45_000L
         const val WIFI_HEAL_RETRY_DELAY_MS = 15_000L
         const val WIFI_HEAL_MAX_ATTEMPTS = 3

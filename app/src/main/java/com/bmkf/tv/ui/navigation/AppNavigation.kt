@@ -36,7 +36,9 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,7 +52,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.daily.TizenTubeSuggestRepository
 import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.EpisodeServer
 import com.bmkf.tv.data.model.HomeSection
@@ -64,9 +71,14 @@ import com.bmkf.tv.data.model.VoiceIntent
 import com.bmkf.tv.data.model.VoiceUiState
 import com.bmkf.tv.data.voice.TvVoiceRecognizer
 import com.bmkf.tv.data.voice.VietnameseIntentParser
+import com.bmkf.tv.player.ChannelDialOsd
+import com.bmkf.tv.player.RemoteNumberKeypad
 import com.bmkf.tv.ui.components.AppleTvOtaUpdateModal
 import com.bmkf.tv.ui.components.AppleTvTopNavBar
+import com.bmkf.tv.ui.components.FamilyDailyDetailDialog
 import com.bmkf.tv.ui.components.VoiceCommandOverlay
+import com.bmkf.tv.ui.components.WeatherForecastDialog
+import com.bmkf.tv.ui.components.XsmbLotteryDialog
 import com.bmkf.tv.ui.screens.BrowseCategoryScreen
 import com.bmkf.tv.ui.screens.DetailScreen
 import com.bmkf.tv.ui.screens.HomeScreen
@@ -81,6 +93,7 @@ import com.bmkf.tv.ui.theme.CinemaGlassStrong
 import com.bmkf.tv.ui.theme.CinemaLiveGreen
 import com.bmkf.tv.ui.theme.CinemaTextSecondary
 import com.bmkf.tv.ui.theme.CinemaTextPrimary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -103,7 +116,12 @@ fun BmkfTvRoot(
     searchShortcutTick: Int = 0,
     voiceTriggerTick: Int = 0,
     homeResetTick: Int = 0,
+    xsmbOpenTick: Int = 0,
+    weatherOpenTick: Int = 0,
+    familyGlanceOpenTick: Int = 0,
     onSearchOpenChanged: (Boolean) -> Unit = {},
+    onModalOverlayOpenChanged: (Boolean) -> Unit = {},
+    onRegisterKeyHandler: (((KeyEvent) -> Boolean)?) -> Unit = {},
     onRequestAudioPermission: ((() -> Unit) -> Unit) = { it() },
     onExitApp: () -> Unit = {},
     onLaunchPlayer: (PlayerLaunchPayload) -> Unit,
@@ -111,6 +129,7 @@ fun BmkfTvRoot(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val settings by app.storage.settings.collectAsState()
     val otaPhase by app.updateManager.phase.collectAsState()
     val otaRelease by app.updateManager.availableRelease.collectAsState()
@@ -119,21 +138,36 @@ fun BmkfTvRoot(
     val networkKind by app.networkKind.collectAsState()
     val wifiReconnecting by app.wifiReconnecting.collectAsState()
     val allChannels by app.liveTvRepository.allChannels.collectAsState()
+    val visibleLiveChannels = remember(allChannels, settings.showAllVmttvChannels, settings.hideAdultContent) {
+        app.liveTvRepository.visibleChannels(settings.showAllVmttvChannels)
+    }
 
     var currentTab by remember { mutableStateOf(TvNavTab.HOME) }
     var activeDetailMovie by remember { mutableStateOf<MovieItem?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchInitialQuery by remember { mutableStateOf("") }
     var familyGlanceModalOpen by remember { mutableStateOf(false) }
-    var restoreFocusAfterFamilyModal by remember { mutableStateOf(false) }
+    var xsmbModalOpen by remember { mutableStateOf(false) }
+    var weatherModalOpen by remember { mutableStateOf(false) }
+    var modalReturnPillTarget by remember { mutableStateOf<String?>(null) }
+    var restoreHomePillTarget by remember { mutableStateOf<String?>(null) }
+    var homeScreenResetTick by remember { mutableIntStateOf(0) }
+    var restoreTabFocusPending by remember { mutableStateOf(false) }
     var sportSearchQuery by remember { mutableStateOf<String?>(null) }
     var isQuickLoading by remember { mutableStateOf(false) }
+    var quickPlayJob by remember { mutableStateOf<Job?>(null) }
+    var quickPlayGen by remember { mutableIntStateOf(0) }
     var activeKickoffBanner by remember { mutableStateOf<SportReminderEntry?>(null) }
+    var dialBuffer by remember { mutableStateOf("") }
+    var dialToast by remember { mutableStateOf<String?>(null) }
+    val consumedKeyDownCodes = remember { HashSet<Int>() }
 
     var voiceState by remember { mutableStateOf(VoiceUiState(lanBridgeUrl = preferredRemoteUrl)) }
     // Isolated float state for 20fps RMS callbacks -> ZERO root-shell recompositions while speaking!
     var voiceRmsLevel by remember { mutableFloatStateOf(0f) }
+    var voiceSessionId by remember { mutableIntStateOf(0) }
     var autoExecuteJob by remember { mutableStateOf<Job?>(null) }
+    val latestPreferredRemoteUrl by rememberUpdatedState(preferredRemoteUrl)
 
     LaunchedEffect(preferredRemoteUrl) {
         voiceState = voiceState.copy(lanBridgeUrl = preferredRemoteUrl)
@@ -141,6 +175,54 @@ fun BmkfTvRoot(
 
     LaunchedEffect(searchOpen) {
         onSearchOpenChanged(searchOpen)
+    }
+
+    LaunchedEffect(familyGlanceModalOpen, xsmbModalOpen, weatherModalOpen, voiceState.visible, otaDialogVisible) {
+        onModalOverlayOpenChanged(
+            familyGlanceModalOpen || xsmbModalOpen || weatherModalOpen || voiceState.visible || otaDialogVisible
+        )
+    }
+
+    LaunchedEffect(otaDialogVisible) {
+        if (otaDialogVisible) {
+            familyGlanceModalOpen = false
+            xsmbModalOpen = false
+            weatherModalOpen = false
+            modalReturnPillTarget = null
+        }
+    }
+
+    LaunchedEffect(xsmbOpenTick) {
+        if (xsmbOpenTick > 0) {
+            activeDetailMovie = null
+            searchOpen = false
+            familyGlanceModalOpen = false
+            weatherModalOpen = false
+            modalReturnPillTarget = null
+            xsmbModalOpen = true
+        }
+    }
+
+    LaunchedEffect(weatherOpenTick) {
+        if (weatherOpenTick > 0) {
+            activeDetailMovie = null
+            searchOpen = false
+            familyGlanceModalOpen = false
+            xsmbModalOpen = false
+            modalReturnPillTarget = null
+            weatherModalOpen = true
+        }
+    }
+
+    LaunchedEffect(familyGlanceOpenTick) {
+        if (familyGlanceOpenTick > 0) {
+            activeDetailMovie = null
+            searchOpen = false
+            xsmbModalOpen = false
+            weatherModalOpen = false
+            modalReturnPillTarget = null
+            familyGlanceModalOpen = true
+        }
     }
 
     var topNavHasFocus by remember { mutableStateOf(false) }
@@ -217,7 +299,7 @@ fun BmkfTvRoot(
         var lastApplyMs = 0L
         var latestSnapshot: List<HomeSection> = emptyList()
 
-        runCatching {
+        try {
             app.repository.streamUnifiedHome(forceRefresh = force).collect { snapshot ->
                 latestSnapshot = snapshot
                 val now = System.currentTimeMillis()
@@ -227,7 +309,6 @@ fun BmkfTvRoot(
                     lastApplyMs = now
                 }
             }
-        }.onSuccess {
             if (latestSnapshot.isNotEmpty()) {
                 homeSections = latestSnapshot
                 homeIsLoading = false
@@ -235,11 +316,201 @@ fun BmkfTvRoot(
                 homeIsLoading = false
                 homeErrorMessage = "Không thể kết nối máy chủ nội dung. Vui lòng kiểm tra mạng Wi-Fi."
             }
-        }.onFailure { err ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (err: Throwable) {
             homeIsLoading = false
             if (homeSections.isEmpty()) {
                 homeErrorMessage = err.message ?: "Không tải được trang chủ."
             }
+        }
+    }
+
+    LaunchedEffect(activeDetailMovie, searchOpen, familyGlanceModalOpen, xsmbModalOpen, weatherModalOpen, restoreTabFocusPending) {
+        if (activeDetailMovie == null && !searchOpen && !familyGlanceModalOpen && !xsmbModalOpen && !weatherModalOpen && restoreTabFocusPending) {
+            restoreTabFocusPending = false
+            withFrameNanos { }
+            for (waitMs in longArrayOf(0L, 60L, 160L, 300L)) {
+                if (waitMs > 0L) delay(waitMs)
+                if (runCatching { contentFocusRequester.requestFocus() }.isSuccess) break
+            }
+        }
+    }
+
+    fun closeAllLivingRoomModals(dismissNonMandatoryOta: Boolean = false) {
+        familyGlanceModalOpen = false
+        xsmbModalOpen = false
+        weatherModalOpen = false
+        modalReturnPillTarget = null
+        if (dismissNonMandatoryOta && otaDialogVisible) {
+            app.updateManager.dismissDialog()
+        }
+    }
+
+    fun dismissLivingRoomModalAndRestoreFocus() {
+        val returnPill = modalReturnPillTarget
+        familyGlanceModalOpen = false
+        xsmbModalOpen = false
+        weatherModalOpen = false
+        modalReturnPillTarget = null
+        if (returnPill != null && currentTab == TvNavTab.HOME && activeDetailMovie == null && !searchOpen) {
+            restoreHomePillTarget = returnPill
+        } else {
+            restoreTabFocusPending = true
+        }
+    }
+
+    fun cancelQuickPlay() {
+        quickPlayGen++
+        quickPlayJob?.cancel()
+        quickPlayJob = null
+        isQuickLoading = false
+    }
+
+    fun launchLiveChannelClean(channel: LiveChannel) {
+        cancelQuickPlay()
+        closeAllLivingRoomModals()
+        dialBuffer = ""
+        consumedKeyDownCodes.clear()
+        onLaunchLiveTv(channel)
+    }
+
+    val latestVisibleChannels by rememberUpdatedState(visibleLiveChannels)
+    val digitShortcutBlocked = searchOpen || currentTab == TvNavTab.SETTINGS || activeDetailMovie != null || isQuickLoading ||
+        voiceState.visible || otaDialogVisible || familyGlanceModalOpen || xsmbModalOpen || weatherModalOpen
+    val latestDigitShortcutBlocked by rememberUpdatedState(digitShortcutBlocked)
+
+    fun commitDial(raw: String) {
+        if (raw.isEmpty()) return
+        dialBuffer = ""
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val channelsNow = latestVisibleChannels
+        if (channelsNow.isEmpty()) {
+            dialToast = "Đang tải danh sách kênh..."
+            return
+        }
+        if (raw == "0") {
+            val target = app.liveTvRepository.defaultStartChannel()
+            if (target != null) {
+                launchLiveChannelClean(target)
+            } else {
+                dialToast = "Đang tải danh sách kênh..."
+            }
+            return
+        }
+        val num = raw.toIntOrNull()
+        if (num != null && num > 0) {
+            val match = RemoteNumberKeypad.resolveChannelNumber(num, channelsNow)
+            if (match != null) {
+                launchLiveChannelClean(match)
+            } else {
+                dialToast = "Không có kênh số $num"
+            }
+        }
+    }
+
+    LaunchedEffect(dialBuffer) {
+        if (dialBuffer.isNotEmpty()) {
+            val snapshot = dialBuffer
+            delay(RemoteNumberKeypad.commitDelayMs(snapshot))
+            if (dialBuffer == snapshot) {
+                commitDial(snapshot)
+            }
+        }
+    }
+
+    LaunchedEffect(dialToast) {
+        if (dialToast != null) {
+            delay(2_600L)
+            dialToast = null
+        }
+    }
+
+    LaunchedEffect(digitShortcutBlocked) {
+        if (digitShortcutBlocked && dialBuffer.isNotEmpty()) {
+            dialBuffer = ""
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                dialBuffer = ""
+                consumedKeyDownCodes.clear()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            consumedKeyDownCodes.clear()
+            onRegisterKeyHandler(null)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        onRegisterKeyHandler { event ->
+            val code = event.keyCode
+            if (event.action == KeyEvent.ACTION_UP) {
+                return@onRegisterKeyHandler consumedKeyDownCodes.remove(code)
+            }
+            if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
+            if (event.repeatCount > 0 && code in consumedKeyDownCodes) {
+                return@onRegisterKeyHandler true
+            }
+            if (latestDigitShortcutBlocked) return@onRegisterKeyHandler false
+
+            val digit = RemoteNumberKeypad.extractDigit(code)
+            if (digit != null) {
+                if (event.repeatCount == 0) {
+                    dialBuffer = RemoteNumberKeypad.appendDigit(dialBuffer, digit)
+                }
+                consumedKeyDownCodes.add(code)
+                return@onRegisterKeyHandler true
+            }
+
+            if (dialBuffer.isNotEmpty()) {
+                if (RemoteNumberKeypad.isCommitKey(code)) {
+                    if (event.repeatCount == 0) commitDial(dialBuffer)
+                    consumedKeyDownCodes.add(code)
+                    return@onRegisterKeyHandler true
+                }
+                if (RemoteNumberKeypad.isCancelKey(code)) {
+                    if (event.repeatCount == 0) dialBuffer = ""
+                    consumedKeyDownCodes.add(code)
+                    return@onRegisterKeyHandler true
+                }
+            }
+
+            if (RemoteNumberKeypad.isLiveTvShortcutKey(code) || RemoteNumberKeypad.isLastChannelKey(code)) {
+                if (event.repeatCount == 0) {
+                    dialBuffer = ""
+                    app.liveTvRepository.defaultStartChannel()?.let { launchLiveChannelClean(it) }
+                }
+                consumedKeyDownCodes.add(code)
+                return@onRegisterKeyHandler true
+            }
+
+            if (code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_CHANNEL_DOWN) {
+                val channelsNow = latestVisibleChannels
+                if (event.repeatCount == 0 && channelsNow.isNotEmpty()) {
+                    dialBuffer = ""
+                    val delta = if (code == KeyEvent.KEYCODE_CHANNEL_UP) +1 else -1
+                    val curIdx = channelsNow.indexOfFirst { it.id == app.storage.lastChannelId.value }
+                    val target = if (curIdx >= 0) {
+                        channelsNow[(curIdx + delta + channelsNow.size) % channelsNow.size]
+                    } else {
+                        channelsNow.first()
+                    }
+                    launchLiveChannelClean(target)
+                } else if (event.repeatCount == 0) {
+                    dialBuffer = ""
+                    dialToast = "Đang tải danh sách kênh..."
+                }
+                consumedKeyDownCodes.add(code)
+                return@onRegisterKeyHandler true
+            }
+
+            false
         }
     }
 
@@ -275,91 +546,160 @@ fun BmkfTvRoot(
         }
     }
 
-    fun dismissVoice(recognizer: TvVoiceRecognizer? = null) {
+    fun dismissVoice(recognizer: TvVoiceRecognizer? = null, restoreFocus: Boolean = true) {
+        voiceSessionId++
         autoExecuteJob?.cancel()
         autoExecuteJob = null
         recognizer?.stopListening()
-        voiceState = VoiceUiState(visible = false, lanBridgeUrl = preferredRemoteUrl)
+        val wasVisible = voiceState.visible
+        voiceState = VoiceUiState(visible = false, lanBridgeUrl = latestPreferredRemoteUrl)
+        if (restoreFocus && wasVisible && activeDetailMovie == null && !searchOpen &&
+            !familyGlanceModalOpen && !xsmbModalOpen && !weatherModalOpen
+        ) {
+            restoreTabFocusPending = true
+        }
+    }
+
+    fun goHome(recognizer: TvVoiceRecognizer? = null) {
+        cancelQuickPlay()
+        dismissVoice(recognizer, restoreFocus = false)
+        closeAllLivingRoomModals(dismissNonMandatoryOta = true)
+        activeDetailMovie = null
+        searchOpen = false
+        sportSearchQuery = null
+        currentTab = TvNavTab.HOME
+        homeScreenResetTick++
+        scope.launch { runCatching { homeListState.scrollToItem(0) } }
+        restoreTabFocusPending = true
+    }
+
+    fun launchExternalPackage(packageName: String): Boolean {
+        val launched = runCatching {
+            val launchIntent = context.packageManager.getLeanbackLaunchIntentForPackage(packageName)
+                ?: context.packageManager.getLaunchIntentForPackage(packageName)
+            if (launchIntent != null) {
+                context.startActivity(launchIntent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!launched) {
+            dialToast = "Chưa cài ứng dụng này trên TV"
+        }
+        return launched
     }
 
     fun executeIntent(intent: VoiceIntent, recognizer: TvVoiceRecognizer? = null) {
-        dismissVoice(recognizer)
+        dismissVoice(recognizer, restoreFocus = false)
         when (intent) {
-            is VoiceIntent.OpenChannel -> onLaunchLiveTv(intent.channel)
+            is VoiceIntent.OpenChannel -> launchLiveChannelClean(intent.channel)
             is VoiceIntent.OpenChannelNumber -> {
-                val match = app.liveTvRepository.visibleChannels().firstOrNull { it.number == intent.number }
-                if (match != null) onLaunchLiveTv(match) else currentTab = TvNavTab.LIVE_TV
+                val showAll = app.storage.settings.value.showAllVmttvChannels
+                val match = app.liveTvRepository.visibleChannels(showAll).firstOrNull { it.number == intent.number }
+                if (match != null) {
+                    launchLiveChannelClean(match)
+                } else {
+                    closeAllLivingRoomModals()
+                    currentTab = TvNavTab.LIVE_TV
+                    restoreTabFocusPending = true
+                }
             }
             VoiceIntent.OpenLiveTvHub -> {
                 val defaultCh = app.liveTvRepository.defaultStartChannel()
-                if (defaultCh != null) onLaunchLiveTv(defaultCh) else currentTab = TvNavTab.LIVE_TV
+                if (defaultCh != null) {
+                    launchLiveChannelClean(defaultCh)
+                } else {
+                    closeAllLivingRoomModals()
+                    currentTab = TvNavTab.LIVE_TV
+                    restoreTabFocusPending = true
+                }
             }
             is VoiceIntent.SearchMovies -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchInitialQuery = intent.query
                 searchOpen = true
             }
             VoiceIntent.OpenMoviesHub -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchOpen = false
                 currentTab = TvNavTab.MOVIES
+                restoreTabFocusPending = true
             }
             is VoiceIntent.OpenSportMatch -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchOpen = false
                 sportSearchQuery = intent.query
                 currentTab = TvNavTab.SPORT_TV
+                restoreTabFocusPending = true
             }
             VoiceIntent.OpenSportHub -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchOpen = false
                 sportSearchQuery = null
                 currentTab = TvNavTab.SPORT_TV
+                restoreTabFocusPending = true
             }
             is VoiceIntent.LaunchApp -> {
-                runCatching {
-                    val launchIntent = context.packageManager.getLeanbackLaunchIntentForPackage(intent.packageName)
-                        ?: context.packageManager.getLaunchIntentForPackage(intent.packageName)
-                    if (launchIntent != null) context.startActivity(launchIntent)
-                }
+                closeAllLivingRoomModals()
+                launchExternalPackage(intent.packageName)
             }
             VoiceIntent.OpenLibrary -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchOpen = false
                 currentTab = TvNavTab.LIBRARY
+                restoreTabFocusPending = true
             }
             VoiceIntent.OpenSettings -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchOpen = false
                 currentTab = TvNavTab.SETTINGS
+                restoreTabFocusPending = true
             }
             VoiceIntent.OpenFamilyGlance -> {
+                closeAllLivingRoomModals()
                 activeDetailMovie = null
                 searchOpen = false
-                restoreFocusAfterFamilyModal = true
                 familyGlanceModalOpen = true
             }
+            VoiceIntent.OpenXsmbLottery -> {
+                closeAllLivingRoomModals()
+                activeDetailMovie = null
+                searchOpen = false
+                xsmbModalOpen = true
+            }
+            VoiceIntent.OpenWeather -> {
+                closeAllLivingRoomModals()
+                activeDetailMovie = null
+                searchOpen = false
+                weatherModalOpen = true
+            }
             VoiceIntent.CheckOtaUpdate -> {
+                closeAllLivingRoomModals()
                 app.updateManager.checkForUpdate(manual = true)
             }
             is VoiceIntent.ChannelStep -> {
-                val list = app.liveTvRepository.visibleChannels()
+                val showAll = app.storage.settings.value.showAllVmttvChannels
+                val list = app.liveTvRepository.visibleChannels(showAll)
                 if (list.isNotEmpty()) {
                     val lastId = app.storage.lastChannelId.value
                     val idx = list.indexOfFirst { it.id == lastId }.takeIf { it >= 0 } ?: 0
                     val next = list[(idx + intent.delta + list.size) % list.size]
-                    onLaunchLiveTv(next)
+                    launchLiveChannelClean(next)
                 }
             }
             is VoiceIntent.VolumeStep -> adjustVolume(intent.delta)
-            VoiceIntent.GoHome -> {
-                activeDetailMovie = null
-                searchOpen = false
-                sportSearchQuery = null
-                currentTab = TvNavTab.HOME
-            }
+            VoiceIntent.GoHome -> goHome(recognizer)
             is VoiceIntent.Unknown -> {
                 if (intent.transcript.isNotBlank()) {
+                    closeAllLivingRoomModals()
+                    activeDetailMovie = null
                     searchInitialQuery = intent.transcript
                     searchOpen = true
                 }
@@ -368,9 +708,10 @@ fun BmkfTvRoot(
     }
 
     fun handleRecognizedTranscript(transcript: String, recognizer: TvVoiceRecognizer? = null) {
+        // Read live channels StateFlow directly so cold-start recognizer never sees a stale empty list
         val parsed = VietnameseIntentParser.parse(
             rawTranscript = transcript,
-            channels = allChannels,
+            channels = app.liveTvRepository.allChannels.value,
             installedApps = emptyList()
         )
         val (badge, title, subtitle) = when (parsed) {
@@ -389,6 +730,8 @@ fun BmkfTvRoot(
             VoiceIntent.OpenLibrary -> Triple("THƯ VIỆN", "Mở Thư viện Cá nhân", "Tiếp tục xem · Phim đã lưu · Kênh yêu thích")
             VoiceIntent.OpenSettings -> Triple("CÀI ĐẶT", "Mở Cài đặt BMKF TV", "Tự mở sau 0.8s")
             VoiceIntent.OpenFamilyGlance -> Triple("TIỆN ÍCH GIA ĐÌNH", "Mở Lịch Âm · Giá Vàng · USD · Xăng Dầu", "Bảng chữ lớn dễ đọc · Tự mở sau 0.8s")
+            VoiceIntent.OpenXsmbLottery -> Triple("XỔ SỐ MIỀN BẮC", "Mở Kết quả Xổ Số Miền Bắc (XSMB)", "Bảng ĐB · G1–G7 & Đầu Lô Tô · Tự mở sau 0.8s")
+            VoiceIntent.OpenWeather -> Triple("DỰ BÁO THỜI TIẾT", "Mở Dự báo Thời tiết 5 ngày", "Nhiệt độ · Mưa · Độ ẩm · Tự mở sau 0.8s")
             VoiceIntent.CheckOtaUpdate -> Triple("CẬP NHẬT OTA", "Kiểm tra bản cập nhật mới", "Quét máy chủ OTA toàn cầu")
             is VoiceIntent.ChannelStep -> Triple("ĐIỀU KHIỂN", if (parsed.delta > 0) "Chuyển kênh tiếp theo" else "Quay lại kênh trước", "Thực thi ngay")
             is VoiceIntent.VolumeStep -> Triple("ÂM LƯỢNG", if (parsed.delta > 0) "Tăng âm lượng" else if (parsed.delta < 0) "Giảm âm lượng" else "Tắt / Bật tiếng", "Thực thi ngay")
@@ -415,22 +758,39 @@ fun BmkfTvRoot(
     }
 
     var voiceRecognizerRef by remember { mutableStateOf<TvVoiceRecognizer?>(null) }
+    var activeListeningSession by remember { mutableIntStateOf(0) }
     val voiceRecognizer = remember(context) {
         TvVoiceRecognizer(
             context = context,
             onReady = {
-                voiceState = voiceState.copy(
-                    isListening = true,
-                    errorText = null,
-                    statusHint = "Nói “Mở VTV3”, “Tìm phim…”, “Xem bóng đá”, “Mở Thư viện”"
-                )
+                if (activeListeningSession == voiceSessionId && voiceState.visible) {
+                    voiceState = voiceState.copy(
+                        isListening = true,
+                        errorText = null,
+                        statusHint = "Nói “Mở VTV3”, “Tìm phim…”, “Xem bóng đá”, “Xổ số”"
+                    )
+                }
             },
-            onRmsChanged = { level -> voiceRmsLevel = level },
-            onPartial = { partial -> voiceState = voiceState.copy(partialText = partial) },
-            onResult = { finalTranscript -> handleRecognizedTranscript(finalTranscript, voiceRecognizerRef) },
+            onRmsChanged = { level ->
+                if (activeListeningSession == voiceSessionId && voiceState.visible) {
+                    voiceRmsLevel = level
+                }
+            },
+            onPartial = { partial ->
+                if (activeListeningSession == voiceSessionId && voiceState.visible) {
+                    voiceState = voiceState.copy(partialText = partial)
+                }
+            },
+            onResult = { finalTranscript ->
+                if (activeListeningSession == voiceSessionId && voiceState.visible) {
+                    handleRecognizedTranscript(finalTranscript, voiceRecognizerRef)
+                }
+            },
             onError = { errMsg ->
-                voiceRmsLevel = 0f
-                voiceState = voiceState.copy(isListening = false, errorText = errMsg, audioLevel = 0f)
+                if (activeListeningSession == voiceSessionId && voiceState.visible) {
+                    voiceRmsLevel = 0f
+                    voiceState = voiceState.copy(isListening = false, errorText = errMsg, audioLevel = 0f)
+                }
             }
         ).also { voiceRecognizerRef = it }
     }
@@ -441,19 +801,28 @@ fun BmkfTvRoot(
 
     fun openVoiceOverlay() {
         autoExecuteJob?.cancel()
+        closeAllLivingRoomModals()
+        val session = ++voiceSessionId
+        activeListeningSession = session
         voiceState = VoiceUiState(
             visible = true,
-            isListening = true,
-            lanBridgeUrl = preferredRemoteUrl
+            isListening = false,
+            statusHint = "Đang khởi động micro…",
+            lanBridgeUrl = latestPreferredRemoteUrl
         )
         onRequestAudioPermission {
-            voiceRecognizer.startListening()
+            if (activeListeningSession == voiceSessionId && voiceState.visible) {
+                voiceRecognizer.startListening()
+            }
         }
     }
 
-    LaunchedEffect(Unit) {
-        app.incomingVoiceCommands.collect { transcript ->
-            handleRecognizedTranscript(transcript, voiceRecognizer)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            app.incomingVoiceCommands.collect { transcript ->
+                closeAllLivingRoomModals()
+                handleRecognizedTranscript(transcript, voiceRecognizer)
+            }
         }
     }
 
@@ -481,46 +850,52 @@ fun BmkfTvRoot(
         }
     }
 
-    LaunchedEffect(Unit) {
-        app.incomingRemoteKeys.collect { key ->
-            when (key) {
-                "TAB_HOME" -> {
-                    dismissVoice(voiceRecognizer)
-                    activeDetailMovie = null
-                    searchOpen = false
-                    sportSearchQuery = null
-                    currentTab = TvNavTab.HOME
-                }
-                "TAB_LIVE_TV" -> {
-                    dismissVoice(voiceRecognizer)
-                    activeDetailMovie = null
-                    searchOpen = false
-                    currentTab = TvNavTab.LIVE_TV
-                }
-                "TAB_MOVIES" -> {
-                    dismissVoice(voiceRecognizer)
-                    activeDetailMovie = null
-                    searchOpen = false
-                    currentTab = TvNavTab.MOVIES
-                }
-                "TAB_SPORT" -> {
-                    dismissVoice(voiceRecognizer)
-                    activeDetailMovie = null
-                    searchOpen = false
-                    sportSearchQuery = null
-                    currentTab = TvNavTab.SPORT_TV
-                }
-                "TAB_LIBRARY" -> {
-                    dismissVoice(voiceRecognizer)
-                    activeDetailMovie = null
-                    searchOpen = false
-                    currentTab = TvNavTab.LIBRARY
-                }
-                "TAB_APPS", "TAB_SETTINGS" -> {
-                    dismissVoice(voiceRecognizer)
-                    activeDetailMovie = null
-                    searchOpen = false
-                    currentTab = TvNavTab.SETTINGS
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            app.incomingRemoteKeys.collect { key ->
+                when (key) {
+                    "TAB_HOME" -> goHome(voiceRecognizer)
+                    "TAB_LIVE_TV" -> {
+                        dismissVoice(voiceRecognizer, restoreFocus = false)
+                        closeAllLivingRoomModals()
+                        activeDetailMovie = null
+                        searchOpen = false
+                        currentTab = TvNavTab.LIVE_TV
+                        restoreTabFocusPending = true
+                    }
+                    "TAB_MOVIES" -> {
+                        dismissVoice(voiceRecognizer, restoreFocus = false)
+                        closeAllLivingRoomModals()
+                        activeDetailMovie = null
+                        searchOpen = false
+                        currentTab = TvNavTab.MOVIES
+                        restoreTabFocusPending = true
+                    }
+                    "TAB_SPORT" -> {
+                        dismissVoice(voiceRecognizer, restoreFocus = false)
+                        closeAllLivingRoomModals()
+                        activeDetailMovie = null
+                        searchOpen = false
+                        sportSearchQuery = null
+                        currentTab = TvNavTab.SPORT_TV
+                        restoreTabFocusPending = true
+                    }
+                    "TAB_LIBRARY" -> {
+                        dismissVoice(voiceRecognizer, restoreFocus = false)
+                        closeAllLivingRoomModals()
+                        activeDetailMovie = null
+                        searchOpen = false
+                        currentTab = TvNavTab.LIBRARY
+                        restoreTabFocusPending = true
+                    }
+                    "TAB_APPS", "TAB_SETTINGS" -> {
+                        dismissVoice(voiceRecognizer, restoreFocus = false)
+                        closeAllLivingRoomModals()
+                        activeDetailMovie = null
+                        searchOpen = false
+                        currentTab = TvNavTab.SETTINGS
+                        restoreTabFocusPending = true
+                    }
                 }
             }
         }
@@ -531,13 +906,7 @@ fun BmkfTvRoot(
     }
 
     LaunchedEffect(homeResetTick) {
-        if (homeResetTick > 0) {
-            dismissVoice(voiceRecognizer)
-            activeDetailMovie = null
-            searchOpen = false
-            sportSearchQuery = null
-            currentTab = TvNavTab.HOME
-        }
+        if (homeResetTick > 0) goHome(voiceRecognizer)
     }
 
     LaunchedEffect(exitToastVisible) {
@@ -549,29 +918,36 @@ fun BmkfTvRoot(
 
     fun scrollCurrentTabToTop() {
         scope.launch {
-            when (currentTab) {
-                TvNavTab.HOME -> homeListState.scrollToItem(0)
-                TvNavTab.MOVIES -> moviesGridState.scrollToItem(0)
-                TvNavTab.LIVE_TV -> liveTvGridState.scrollToItem(0)
-                TvNavTab.SPORT_TV -> sportGridState.scrollToItem(0)
-                TvNavTab.LIBRARY -> libraryGridState.scrollToItem(0)
-                TvNavTab.SETTINGS -> settingsGridState.scrollToItem(0)
+            runCatching {
+                when (currentTab) {
+                    TvNavTab.HOME -> homeListState.scrollToItem(0)
+                    TvNavTab.MOVIES -> moviesGridState.scrollToItem(0)
+                    TvNavTab.LIVE_TV -> liveTvGridState.scrollToItem(0)
+                    TvNavTab.SPORT_TV -> sportGridState.scrollToItem(0)
+                    TvNavTab.LIBRARY -> libraryGridState.scrollToItem(0)
+                    TvNavTab.SETTINGS -> settingsGridState.scrollToItem(0)
+                }
             }
         }
     }
 
     // Authentic tvOS 18 Back hierarchy:
-    // Detail -> close Detail; Search -> close Search; Content -> return to Top Capsule Bar;
+    // Modals/QuickPlay -> dismiss; Detail -> close Detail; Search -> close Search; Content -> return to Top Capsule Bar;
     // Top Bar (non-Home) -> return to Home; Top Bar (Home) -> double-Back exits cleanly.
     BackHandler(enabled = true) {
         when {
+            isQuickLoading -> cancelQuickPlay()
             voiceState.visible -> dismissVoice(voiceRecognizer)
+            otaDialogVisible -> {
+                app.updateManager.dismissDialog()
+                restoreTabFocusPending = true
+            }
+            xsmbModalOpen || weatherModalOpen || familyGlanceModalOpen -> {
+                dismissLivingRoomModalAndRestoreFocus()
+            }
             activeDetailMovie != null -> {
                 activeDetailMovie = null
-                scope.launch {
-                    delay(45L)
-                    runCatching { contentFocusRequester.requestFocus() }
-                }
+                restoreTabFocusPending = true
             }
             searchOpen -> {
                 searchOpen = false
@@ -610,10 +986,20 @@ fun BmkfTvRoot(
     }
 
     fun handleQuickPlay(movie: MovieItem) {
-        scope.launch {
+        val myGen = ++quickPlayGen
+        quickPlayJob?.cancel()
+        quickPlayJob = scope.launch {
             isQuickLoading = true
-            val detail = runCatching { app.repository.getMovieDetail(movie) }.getOrNull()
+            val detail = try {
+                app.repository.getMovieDetail(movie)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (myGen != quickPlayGen) return@launch
             isQuickLoading = false
+            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
             if (detail != null && detail.servers.isNotEmpty() && detail.servers.first().episodes.isNotEmpty()) {
                 val saved = app.storage.getWatchProgress(movie.uniqueKey)
                 val exactSrvIdx = saved?.let { prog ->
@@ -644,6 +1030,7 @@ fun BmkfTvRoot(
                     quality = detail.item.quality.ifBlank { movie.quality }
                 )
 
+                closeAllLivingRoomModals()
                 onLaunchPlayer(
                     PlayerLaunchPayload(
                         movie = mergedMovie,
@@ -668,51 +1055,54 @@ fun BmkfTvRoot(
         }
     }
 
-    LaunchedEffect(Unit) {
-        app.incomingCastCommands.collect { cmd ->
-            dismissVoice(voiceRecognizer)
-            when (cmd.type) {
-                "channel" -> {
-                    val ch = app.liveTvRepository.findById(cmd.id)
-                        ?: app.liveTvRepository.visibleChannels().firstOrNull {
-                            it.id.equals(cmd.id, true) || it.name.equals(cmd.title, true)
-                        }
-                    if (ch != null) onLaunchLiveTv(ch)
-                }
-                "url" -> {
-                    val cleanTitle = cmd.title.ifBlank { "Luồng phát từ Điện thoại" }
-                    val ep = EpisodeItem(
-                        id = "cast_direct_${System.currentTimeMillis()}",
-                        name = cleanTitle,
-                        serverName = "Điện thoại Cast",
-                        streamUrl = cmd.url
-                    )
-                    val mv = MovieItem(
-                        source = SourceId.KKPHIM,
-                        id = ep.id,
-                        title = cleanTitle,
-                        quality = "CAST",
-                        mediaType = MediaType.MOVIE
-                    )
-                    onLaunchPlayer(
-                        PlayerLaunchPayload(
-                            movie = mv,
-                            servers = listOf(EpisodeServer(serverName = "Điện thoại Cast", episodes = listOf(ep)))
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            app.incomingCastCommands.collect { cmd ->
+                dismissVoice(voiceRecognizer, restoreFocus = false)
+                closeAllLivingRoomModals()
+                when (cmd.type) {
+                    "channel" -> {
+                        val ch = app.liveTvRepository.findById(cmd.id)
+                            ?: app.liveTvRepository.visibleChannels().firstOrNull {
+                                it.id.equals(cmd.id, true) || it.name.equals(cmd.title, true)
+                            }
+                        if (ch != null) launchLiveChannelClean(ch)
+                    }
+                    "url" -> {
+                        val cleanTitle = cmd.title.ifBlank { "Luồng phát từ Điện thoại" }
+                        val ep = EpisodeItem(
+                            id = "cast_direct_${System.currentTimeMillis()}",
+                            name = cleanTitle,
+                            serverName = "Điện thoại Cast",
+                            streamUrl = cmd.url
                         )
-                    )
-                }
-                "movie", "sport" -> {
-                    val src = runCatching { SourceId.valueOf(cmd.source.uppercase()) }
-                        .getOrDefault(if (cmd.type == "sport") SourceId.SPORT_TV else SourceId.KKPHIM)
-                    handleQuickPlay(
-                        MovieItem(
-                            source = src,
-                            id = cmd.id,
-                            title = cmd.title.ifBlank { cmd.id },
-                            posterUrl = cmd.posterUrl,
-                            mediaType = if (src == SourceId.SPORT_TV) MediaType.TV else MediaType.MOVIE
+                        val mv = MovieItem(
+                            source = SourceId.KKPHIM,
+                            id = ep.id,
+                            title = cleanTitle,
+                            quality = "CAST",
+                            mediaType = MediaType.MOVIE
                         )
-                    )
+                        onLaunchPlayer(
+                            PlayerLaunchPayload(
+                                movie = mv,
+                                servers = listOf(EpisodeServer(serverName = "Điện thoại Cast", episodes = listOf(ep)))
+                            )
+                        )
+                    }
+                    "movie", "sport" -> {
+                        val src = runCatching { SourceId.valueOf(cmd.source.uppercase()) }
+                            .getOrDefault(if (cmd.type == "sport") SourceId.SPORT_TV else SourceId.KKPHIM)
+                        handleQuickPlay(
+                            MovieItem(
+                                source = src,
+                                id = cmd.id,
+                                title = cmd.title.ifBlank { cmd.id },
+                                posterUrl = cmd.posterUrl,
+                                mediaType = if (src == SourceId.SPORT_TV) MediaType.TV else MediaType.MOVIE
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -780,11 +1170,37 @@ fun BmkfTvRoot(
                             errorMessage = homeErrorMessage,
                             listState = homeListState,
                             contentFocusRequester = contentFocusRequester,
+                            homeResetSignal = homeScreenResetTick,
+                            restorePillTarget = restoreHomePillTarget,
+                            onConsumedRestorePill = { restoreHomePillTarget = null },
                             onRetry = { homeReloadTick++ },
                             onOpenDetail = ::handleOpenItem,
                             onQuickPlay = ::handleQuickPlay,
-                            onPlayLiveChannel = onLaunchLiveTv,
-                            onOpenFamilyGlance = { familyGlanceModalOpen = true }
+                            onPlayLiveChannel = ::launchLiveChannelClean,
+                            onSwitchToSportTab = {
+                                sportSearchQuery = null
+                                currentTab = TvNavTab.SPORT_TV
+                                restoreTabFocusPending = true
+                            },
+                            onLaunchExternalApp = { pkg -> launchExternalPackage(pkg) },
+                            onOpenFamilyGlance = {
+                                modalReturnPillTarget = "family"
+                                familyGlanceModalOpen = true
+                            },
+                            onOpenWeather = {
+                                modalReturnPillTarget = "weather"
+                                weatherModalOpen = true
+                            },
+                            onOpenXsmbLottery = {
+                                modalReturnPillTarget = "xsmb"
+                                xsmbModalOpen = true
+                            },
+                            onPlayTizenTubeVideo = { video ->
+                                val ok = TizenTubeSuggestRepository.openVideoInTizenTube(context, video.videoId)
+                                if (!ok) {
+                                    dialToast = "Chưa cài TizenTube hoặc YouTube trên TV"
+                                }
+                            }
                         )
 
                         TvNavTab.MOVIES -> BrowseCategoryScreen(
@@ -1028,20 +1444,86 @@ fun BmkfTvRoot(
 
         // Family Daily Info Living-Room Board (Lunar Calendar · Gold · USD · Petrolimex Fuel)
         if (familyGlanceModalOpen && !otaDialogVisible) {
-            com.bmkf.tv.ui.components.FamilyDailyDetailDialog(
+            FamilyDailyDetailDialog(
                 repository = app.familyDailyRepository,
-                onDismiss = {
-                    val shouldRestore = restoreFocusAfterFamilyModal
-                    restoreFocusAfterFamilyModal = false
+                onOpenWeather = {
                     familyGlanceModalOpen = false
-                    if (shouldRestore) {
-                        scope.launch {
-                            delay(80L)
-                            runCatching { contentFocusRequester.requestFocus() }
-                        }
-                    }
+                    weatherModalOpen = true
+                },
+                onOpenXsmb = {
+                    familyGlanceModalOpen = false
+                    xsmbModalOpen = true
+                },
+                onDismiss = {
+                    dismissLivingRoomModalAndRestoreFocus()
                 }
             )
+        }
+
+        // Vietnam 5-Day Weather Forecast Living-Room Board
+        if (weatherModalOpen && !otaDialogVisible) {
+            WeatherForecastDialog(
+                repository = app.weatherRepository,
+                onDismiss = {
+                    dismissLivingRoomModalAndRestoreFocus()
+                }
+            )
+        }
+
+        // Northern Vietnam Lottery (XSMB) Living-Room Board
+        if (xsmbModalOpen && !otaDialogVisible) {
+            XsmbLotteryDialog(
+                repository = app.xsmbRepository,
+                onDismiss = {
+                    dismissLivingRoomModalAndRestoreFocus()
+                }
+            )
+        }
+
+        // Elderly-friendly Global Numeric Keypad OSD (1..10 = VTV1..VTV10, 0 = recall)
+        if (dialBuffer.isNotEmpty() || dialToast != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 68.dp, end = 36.dp)
+                    .zIndex(22f),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (dialBuffer.isNotEmpty()) {
+                    val isZero = dialBuffer == "0"
+                    val previewCh = if (isZero) {
+                        null
+                    } else {
+                        dialBuffer.toIntOrNull()?.let { n ->
+                            RemoteNumberKeypad.resolveChannelNumber(n, visibleLiveChannels)
+                        }
+                    }
+                    val lastChName = app.liveTvRepository.defaultStartChannel()?.name ?: "VTV1 HD"
+                    ChannelDialOsd(
+                        digitBuffer = dialBuffer,
+                        matchedChannel = previewCh,
+                        isRecallZero = isZero,
+                        recallLabel = "Mở $lastChName"
+                    )
+                }
+                if (dialToast != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(OverlayPillShape)
+                            .background(CinemaGlassStrong)
+                            .border(0.75.dp, CinemaGlassRim, OverlayPillShape)
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = dialToast.orEmpty(),
+                            color = CinemaTextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
         }
 
         // Remote OTA Auto-Update Frosted Modal

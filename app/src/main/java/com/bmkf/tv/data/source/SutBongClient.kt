@@ -1,7 +1,9 @@
 package com.bmkf.tv.data.source
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -11,6 +13,7 @@ import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
 import java.net.URI
 import java.util.Calendar
 import java.util.Locale
@@ -73,7 +76,9 @@ class SutBongClient(
         }
     }
 
+    @Volatile
     private var cachedTimestampMs: Long = 0L
+    @Volatile
     private var cachedMatches: List<ParsedMatch> = emptyList()
 
     private fun resolveOrigin(): String {
@@ -150,7 +155,7 @@ class SutBongClient(
         val rooms = roomsDeferred.await()
         if (html.isBlank()) return@coroutineScope cachedMatches
 
-        val parsed = parseHomepageMatches(html, rooms, origin)
+        val parsed = withContext(Dispatchers.Default) { parseHomepageMatches(html, rooms, origin) }
         if (parsed.isNotEmpty()) {
             cachedMatches = parsed
             cachedTimestampMs = now
@@ -195,7 +200,11 @@ class SutBongClient(
         nowSec: Long = System.currentTimeMillis() / 1000L
     ): List<ParsedMatch> {
         val referer = "${origin.trimEnd('/')}/"
-        val starts = MATCH_ITEM_START.findAll(html).map { it.range.first }.toList()
+        val starts = SafeRegex.findDivStartIndicesByClassToken(
+            html = html,
+            classToken = "match-item",
+            requireWordBoundary = true
+        )
         if (starts.isEmpty()) return emptyList()
 
         val seen = HashSet<String>()
@@ -387,7 +396,6 @@ class SutBongClient(
         private val M3U8_SUFFIX = Regex("\\.m3u8(\\?|#|$)", RegexOption.IGNORE_CASE)
         private val SCSTREAM_HOST_REGEX = Regex("^https://pull\\d+\\.scstream\\.net/", RegexOption.IGNORE_CASE)
         private val FLV_EXT_REGEX = Regex("\\.flv(?=[?#]|$)", RegexOption.IGNORE_CASE)
-        private val MATCH_ITEM_START = Regex("""<div\s+class="match-item\s""")
         private val SPORT_ID_REGEX = Regex("""\bsport-id="(\d+)"""")
         private val HREF_MATCH_REGEX = Regex("""href="((?:https?://[^"]+)?/truc-tiep/[^"]+)"""")
         private val IS_LIVE_REGEX = Regex("""\bis-live="1"""")

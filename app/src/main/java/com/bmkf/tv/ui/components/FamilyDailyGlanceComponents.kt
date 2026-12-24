@@ -44,8 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.bmkf.tv.data.daily.FamilyDailyInfoRepository
@@ -95,15 +95,14 @@ fun FamilyDailyGlanceStrip(
     repository: FamilyDailyInfoRepository,
     upFocusRequesterProvider: () -> FocusRequester,
     stripFocusRequester: FocusRequester,
+    rightFocusRequester: FocusRequester? = null,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 36.dp,
+    compactForWeatherBar: Boolean = false,
     onFocused: () -> Unit = {},
     onOpenDetail: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state by repository.state.collectAsState()
-
-    LaunchedEffect(Unit) {
-        runCatching { repository.refreshIfStale(force = false) }
-    }
 
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -111,13 +110,13 @@ fun FamilyDailyGlanceStrip(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 36.dp)
+            .padding(horizontal = horizontalPadding)
             .height(48.dp)
             .focusRequester(stripFocusRequester)
             .focusProperties {
                 up = upFocusRequesterProvider()
                 left = stripFocusRequester
-                right = stripFocusRequester
+                right = rightFocusRequester ?: stripFocusRequester
             }
             .onFocusChanged { fs ->
                 if (fs.isFocused) onFocused()
@@ -134,14 +133,14 @@ fun FamilyDailyGlanceStrip(
                 indication = null,
                 onClick = onOpenDetail
             )
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         GlanceMetricCell(
             label = state.lunar.homeStripLabel,
             labelColor = CinemaGold,
             value = state.lunar.homeStripValue,
-            modifier = Modifier.weight(1.44f)
+            modifier = Modifier.weight(1.38f)
         )
 
         StripHairlineDivider()
@@ -150,17 +149,19 @@ fun FamilyDailyGlanceStrip(
             label = state.homeGoldLabel,
             labelColor = CinemaGold,
             value = state.homeGoldValue,
-            modifier = Modifier.weight(1.16f)
+            modifier = Modifier.weight(1.18f)
         )
 
-        StripHairlineDivider()
+        if (!compactForWeatherBar) {
+            StripHairlineDivider()
 
-        GlanceMetricCell(
-            label = state.homeUsdLabel,
-            labelColor = CinemaVoiceBlue,
-            value = state.homeUsdValue,
-            modifier = Modifier.weight(0.80f)
-        )
+            GlanceMetricCell(
+                label = state.homeUsdLabel,
+                labelColor = CinemaVoiceBlue,
+                value = state.homeUsdValue,
+                modifier = Modifier.weight(0.76f)
+            )
+        }
 
         StripHairlineDivider()
 
@@ -168,16 +169,16 @@ fun FamilyDailyGlanceStrip(
             label = state.homeFuelLabel,
             labelColor = CinemaLiveGreen,
             value = state.homeFuelValue,
-            modifier = Modifier.weight(0.90f)
+            modifier = Modifier.weight(if (compactForWeatherBar) 0.96f else 0.84f)
         )
 
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(6.dp))
 
         Text(
-            text = "Chi tiết ▸",
-            color = if (focused) Color.White else CinemaTextMuted,
-            fontSize = 12.5.sp,
-            fontWeight = if (focused) FontWeight.ExtraBold else FontWeight.SemiBold,
+            text = "▸",
+            color = if (focused) Color.White else CinemaTextSecondary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.ExtraBold,
             maxLines = 1
         )
     }
@@ -190,24 +191,26 @@ private fun GlanceMetricCell(
     value: String,
     modifier: Modifier = Modifier
 ) {
-    Row(
+    Column(
         modifier = modifier.padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
+        verticalArrangement = Arrangement.Center
     ) {
         Text(
             text = label,
             color = labelColor,
-            fontSize = 12.sp,
+            fontSize = 10.sp,
+            lineHeight = 12.sp,
             fontWeight = FontWeight.ExtraBold,
-            letterSpacing = 0.3.sp,
-            maxLines = 1
+            letterSpacing = 0.4.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = value,
             style = TabularValueStyle,
             color = CinemaTextPrimary,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.ExtraBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -236,10 +239,14 @@ private fun StripHairlineDivider() {
 @Composable
 fun FamilyDailyDetailDialog(
     repository: FamilyDailyInfoRepository,
+    onOpenWeather: (() -> Unit)? = null,
+    onOpenXsmb: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val state by repository.state.collectAsState()
     val scope = rememberCoroutineScope()
+    val weatherRequester = remember { FocusRequester() }
+    val xsmbRequester = remember { FocusRequester() }
     val refreshRequester = remember { FocusRequester() }
     val closeRequester = remember { FocusRequester() }
     var dialogHasFocus by remember { mutableStateOf(false) }
@@ -251,30 +258,24 @@ fun FamilyDailyDetailDialog(
 
     LaunchedEffect(Unit) {
         withFrameNanos { }
-        for (waitMs in longArrayOf(0L, 60L, 160L)) {
+        for (waitMs in longArrayOf(0L, 50L, 140L, 280L, 480L)) {
             if (dialogHasFocus) break
             if (waitMs > 0L) delay(waitMs)
             runCatching { closeRequester.requestFocus() }
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            dismissOnBackPress = true,
-            dismissOnClickOutside = true,
-            usePlatformDefaultWidth = false
-        )
-    ) {
-        BackHandler(onBack = onDismiss)
+    BackHandler(enabled = true, onBack = onDismiss)
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xF505070C))
-                .padding(horizontal = 22.dp, vertical = 14.dp),
-            contentAlignment = Alignment.Center
-        ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(24f)
+            .background(Color(0xF505070C))
+            .focusGroup()
+            .padding(horizontal = 22.dp, vertical = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -388,11 +389,37 @@ fun FamilyDailyDetailDialog(
                         modifier = Modifier.weight(1f)
                     )
 
+                    if (onOpenWeather != null) {
+                        FamilyModalActionButton(
+                            label = "Thời tiết",
+                            isPrimary = false,
+                            focusRequester = weatherRequester,
+                            leftRequester = weatherRequester,
+                            rightRequester = if (onOpenXsmb != null) xsmbRequester else refreshRequester,
+                            onClick = onOpenWeather
+                        )
+                    }
+
+                    if (onOpenXsmb != null) {
+                        FamilyModalActionButton(
+                            label = "Xổ Số MB",
+                            isPrimary = false,
+                            focusRequester = xsmbRequester,
+                            leftRequester = if (onOpenWeather != null) weatherRequester else xsmbRequester,
+                            rightRequester = refreshRequester,
+                            onClick = onOpenXsmb
+                        )
+                    }
+
                     FamilyModalActionButton(
                         label = if (state.isRefreshing) "Đang cập nhật…" else "Làm mới giá",
                         isPrimary = false,
                         focusRequester = refreshRequester,
-                        leftRequester = refreshRequester,
+                        leftRequester = when {
+                            onOpenXsmb != null -> xsmbRequester
+                            onOpenWeather != null -> weatherRequester
+                            else -> refreshRequester
+                        },
                         rightRequester = closeRequester,
                         onClick = {
                             if (!state.isRefreshing) {
@@ -414,7 +441,6 @@ fun FamilyDailyDetailDialog(
                 }
             }
         }
-    }
 }
 
 @Composable

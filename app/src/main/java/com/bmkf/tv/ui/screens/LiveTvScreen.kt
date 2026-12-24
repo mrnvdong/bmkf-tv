@@ -528,7 +528,7 @@ private fun LiveTvEpgStatusStrip(
         }
 
         Text(
-            text = if (gridHasFocus) "BACK Đổi nhóm · MENU Yêu thích" else "OK / → Chọn kênh",
+            text = if (gridHasFocus) "Số 1–9: VTV1–9 · BACK Nhóm · MENU ★" else "Số 1–9: VTV1–9 · OK / → Chọn kênh",
             color = CinemaTextMuted,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,

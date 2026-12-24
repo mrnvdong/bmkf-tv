@@ -5,6 +5,7 @@ import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -71,7 +72,9 @@ class GaVangClient(
     @Volatile
     private var lastResolvedOrigin: String? = null
 
+    @Volatile
     private var cachedTimestampMs: Long = 0L
+    @Volatile
     private var cachedMatches: List<ParsedMatch> = emptyList()
 
     suspend fun fetchMatches(
@@ -111,7 +114,7 @@ class GaVangClient(
         lastResolvedOrigin = activeOrigin
 
         // Gà Vàng v2 Runtime Streams API (`window.baRuntimeStreams` -> `/v2/match-streams`)
-        val runtimeCfg = extractRuntimeConfigJson(watchHtml)
+        val runtimeCfg = withContext(Dispatchers.Default) { extractRuntimeConfigJson(watchHtml) }
         if (!runtimeCfg.isNullOrBlank()) {
             val runtimeStreams = runCatching {
                 fetchAndExpandRuntimeStreams(runtimeCfg, activeOrigin)
@@ -119,7 +122,7 @@ class GaVangClient(
             if (runtimeStreams.isNotEmpty()) return runtimeStreams
         }
 
-        return parseWatchPageStreams(watchHtml, activeOrigin)
+        return withContext(Dispatchers.Default) { parseWatchPageStreams(watchHtml, activeOrigin) }
     }
 
     private suspend fun fetchAndExpandRuntimeStreams(
@@ -147,7 +150,7 @@ class GaVangClient(
     }
 
     internal fun extractRuntimeConfigJson(watchHtml: String): String? {
-        return RUNTIME_CFG_REGEX.find(watchHtml)?.groupValues?.getOrNull(1)?.trim()
+        return SafeRegex.findFirstGroup(RUNTIME_CFG_REGEX, watchHtml, 1)?.trim()
     }
 
     internal fun expandRuntimeStreams(
@@ -275,7 +278,7 @@ class GaVangClient(
         val (finalUrl, html) = fetchWithFinalUrl(entry)
         extractOrigin(finalUrl)?.let { lastResolvedOrigin = it }
 
-        val parsed = parseHomepageMatches(html)
+        val parsed = withContext(Dispatchers.Default) { parseHomepageMatches(html) }
         if (parsed.isNotEmpty()) {
             cachedMatches = parsed
             cachedTimestampMs = System.currentTimeMillis()
@@ -305,44 +308,48 @@ class GaVangClient(
     }
 
     internal fun parseHomepageMatches(html: String): List<ParsedMatch> {
-        val cardStarts = MATCH_CARD_START_REGEX.findAll(html).toList()
+        val cardStarts = SafeRegex.findDivStartIndicesByClassToken(
+            html = html,
+            classToken = "match-card",
+            requireWordBoundary = true
+        )
         val rawMap = LinkedHashMap<String, ParsedMatch>()
 
         for (i in cardStarts.indices) {
-            val start = cardStarts[i].range.first
+            val start = cardStarts[i]
             val end = if (i + 1 < cardStarts.size) {
-                cardStarts[i + 1].range.first
+                cardStarts[i + 1]
             } else {
                 (start + 7000).coerceAtMost(html.length)
             }
             val block = html.substring(start, end.coerceAtMost(start + 7000))
 
-            val rawHref = HREF_REGEX.find(block)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val rawHref = SafeRegex.findFirstGroup(HREF_REGEX, block, 1)?.trim() ?: continue
             val normalizedPath = normalizeMatchPath(rawHref)
             if (normalizedPath.isBlank()) continue
             if (rawMap.containsKey(normalizedPath)) continue
 
             val sport = when {
                 normalizedPath.startsWith("/basketball/") -> "basketball"
-                DATA_SPORT_REGEX.find(block)?.groupValues?.getOrNull(1).equals("basketball", ignoreCase = true) -> "basketball"
+                SafeRegex.findFirstGroup(DATA_SPORT_REGEX, block, 1).equals("basketball", ignoreCase = true) -> "basketball"
                 else -> "football"
             }
 
             val headerChunk = block.take(360)
             val hasLiveClass = headerChunk.contains("bals-live-match")
-            val livePillHidden = LIVE_PILL_HIDDEN_REGEX.containsMatchIn(block)
+            val livePillHidden = SafeRegex.containsMatch(LIVE_PILL_HIDDEN_REGEX, block)
             val isLive = hasLiveClass && !livePillHidden
 
-            val accent = DATA_ACCENT_REGEX.find(block)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+            val accent = SafeRegex.findFirstGroup(DATA_ACCENT_REGEX, block, 1)?.lowercase().orEmpty()
             val isFeatured = accent == "featured"
             val isHot = accent == "hot"
 
-            val streamerIdsAttr = DATA_STREAMER_IDS_REGEX.find(block)?.groupValues?.getOrNull(1).orEmpty()
-            val streamerCount = STREAMER_HEX_ID_REGEX.findAll(streamerIdsAttr).count()
+            val streamerIdsAttr = SafeRegex.findFirstGroup(DATA_STREAMER_IDS_REGEX, block, 1).orEmpty()
+            val streamerCount = SafeRegex.countMatches(STREAMER_HEX_ID_REGEX, streamerIdsAttr)
 
-            val homeName = HOME_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(::cleanHtmlText).orEmpty()
-            val awayName = AWAY_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(::cleanHtmlText).orEmpty()
-            val dataTitle = DATA_TITLE_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(::cleanHtmlText).orEmpty()
+            val homeName = SafeRegex.findFirstGroup(HOME_NAME_REGEX, block, 1)?.let(::cleanHtmlText).orEmpty()
+            val awayName = SafeRegex.findFirstGroup(AWAY_NAME_REGEX, block, 1)?.let(::cleanHtmlText).orEmpty()
+            val dataTitle = SafeRegex.findFirstGroup(DATA_TITLE_REGEX, block, 1)?.let(::cleanHtmlText).orEmpty()
 
             val displayTitle = when {
                 homeName.isNotBlank() && awayName.isNotBlank() -> "$homeName vs $awayName"
@@ -350,11 +357,11 @@ class GaVangClient(
                 else -> normalizedPath.trim('/').substringAfterLast('/').replace('-', ' ')
             }
 
-            val league = LEAGUE_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(::cleanHtmlText).orEmpty()
+            val league = SafeRegex.findFirstGroup(LEAGUE_NAME_REGEX, block, 1)?.let(::cleanHtmlText).orEmpty()
 
             val kickoffTime = extractKickoffTime(block, dataTitle)
-            val statusName = STATUS_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(::cleanHtmlText).orEmpty()
-            val elapsed = ELAPSED_TIME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(::cleanHtmlText).orEmpty()
+            val statusName = SafeRegex.findFirstGroup(STATUS_NAME_REGEX, block, 1)?.let(::cleanHtmlText).orEmpty()
+            val elapsed = SafeRegex.findFirstGroup(ELAPSED_TIME_REGEX, block, 1)?.let(::cleanHtmlText).orEmpty()
             val statusText = when {
                 !isLive || statusName.equals("NS", ignoreCase = true) -> ""
                 statusName.isNotBlank() && elapsed.isNotBlank() && elapsed != "-" -> "$statusName $elapsed"
@@ -362,9 +369,13 @@ class GaVangClient(
                 else -> ""
             }
 
-            val teamLogos = TEAM_LOGO_REGEX.findAll(block).map { it.groupValues[1] }.distinct().toList()
+            val teamLogos = ArrayList<String>(2)
+            SafeRegex.forEachMatch(TEAM_LOGO_REGEX, block) { m ->
+                val url = SafeRegex.group(m, 1)
+                if (url.isNotEmpty() && url !in teamLogos) teamLogos += url
+            }
             val logoUrl = teamLogos.getOrNull(0)
-                ?: COMP_LOGO_REGEX.find(block)?.groupValues?.getOrNull(1)
+                ?: SafeRegex.findFirstGroup(COMP_LOGO_REGEX, block, 1)
                 ?: ""
             val awayLogoUrl = teamLogos.getOrNull(1).orEmpty()
 
@@ -406,14 +417,13 @@ class GaVangClient(
             "Origin" to activeOrigin.trimEnd('/')
         )
 
-        val cards = COMMENTATOR_CARD_REGEX.findAll(watchHtml).toList()
-        cards.forEachIndexed { idx, match ->
-            val tag = match.value
-            val blvName = ATTR_STREAM_NAME.find(tag)?.groupValues?.getOrNull(1)
+        SafeRegex.forEachMatchIndexed(COMMENTATOR_CARD_REGEX, watchHtml) { idx, match ->
+            val tag = SafeRegex.group(match, 0)
+            val blvName = SafeRegex.findFirstGroup(ATTR_STREAM_NAME, tag, 1)
                 ?.let(::cleanHtmlText)
                 ?.takeIf { it.isNotBlank() }
                 ?: "Server ${idx + 1}"
-            val cdnRaw = ATTR_CDN.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val cdnRaw = SafeRegex.findFirstGroup(ATTR_CDN, tag, 1)?.trim().orEmpty()
             val cdnLabel = when (cdnRaw.lowercase()) {
                 "tencent" -> "Tencent"
                 "alibaba" -> "Alibaba"
@@ -422,7 +432,7 @@ class GaVangClient(
             }
             val suffix = if (cdnLabel.isNotBlank()) " • $cdnLabel" else ""
 
-            val hlsUrl = ATTR_STREAM_URL.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val hlsUrl = SafeRegex.findFirstGroup(ATTR_STREAM_URL, tag, 1)?.trim().orEmpty()
             if (hlsUrl.startsWith("http://") || hlsUrl.startsWith("https://")) {
                 hlsStreams += StreamSource(
                     name = "Gà Vàng • BLV $blvName (HLS$suffix)",
@@ -433,7 +443,7 @@ class GaVangClient(
                 )
             }
 
-            val flvUrl = ATTR_STREAM_URL_FLV.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val flvUrl = SafeRegex.findFirstGroup(ATTR_STREAM_URL_FLV, tag, 1)?.trim().orEmpty()
             if (flvUrl.startsWith("http://") || flvUrl.startsWith("https://")) {
                 flvStreams += StreamSource(
                     name = "Gà Vàng • BLV $blvName (FLV$suffix)",
@@ -451,9 +461,9 @@ class GaVangClient(
 
         // Fallback 1: URL-encoded hls= / flv= inside playyyz iframe URLs
         val fallback = mutableListOf<StreamSource>()
-        ENCODED_MEDIA_PARAM_REGEX.findAll(watchHtml).forEachIndexed { idx, m ->
-            val proto = m.groupValues[1].lowercase()
-            val decoded = runCatching { URLDecoder.decode(m.groupValues[2], "UTF-8") }.getOrNull().orEmpty()
+        SafeRegex.forEachMatchIndexed(ENCODED_MEDIA_PARAM_REGEX, watchHtml) { idx, m ->
+            val proto = SafeRegex.group(m, 1).lowercase()
+            val decoded = runCatching { URLDecoder.decode(SafeRegex.group(m, 2), "UTF-8") }.getOrNull().orEmpty()
             if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
                 val isHls = proto == "hls" || decoded.contains(".m3u8", ignoreCase = true)
                 fallback += StreamSource(
@@ -468,8 +478,8 @@ class GaVangClient(
         if (fallback.isNotEmpty()) return fallback.distinctBy { it.url }
 
         // Fallback 2: any raw .m3u8 or .flv URL directly embedded in HTML
-        RAW_MEDIA_URL_REGEX.findAll(watchHtml).forEachIndexed { idx, m ->
-            val u = m.value.replace("\\/", "/")
+        SafeRegex.forEachMatchIndexed(RAW_MEDIA_URL_REGEX, watchHtml) { idx, m ->
+            val u = SafeRegex.group(m, 0).replace("\\/", "/")
             if (!u.contains("tvc-", ignoreCase = true) && !u.contains("ads", ignoreCase = true)) {
                 val isHls = u.contains(".m3u8", ignoreCase = true)
                 fallback += StreamSource(
@@ -485,14 +495,14 @@ class GaVangClient(
     }
 
     private fun extractKickoffTime(block: String, dataTitle: String): String {
-        val timeMatch = MATCH_TIME_BLOCK_REGEX.find(block)
-        if (timeMatch != null) {
-            val hm = timeMatch.groupValues[1].trim()
-            val dm = timeMatch.groupValues[2].trim()
+        val timeGroups = SafeRegex.findFirstGroups(MATCH_TIME_BLOCK_REGEX, block, 1, 2)
+        if (timeGroups != null) {
+            val hm = timeGroups[0].trim()
+            val dm = timeGroups[1].trim()
             if (hm.isNotBlank() && dm.isNotBlank()) return "$hm • $dm"
             if (hm.isNotBlank()) return hm
         }
-        val titleTime = TITLE_TIME_REGEX.find(dataTitle)?.groupValues?.getOrNull(1)?.trim()
+        val titleTime = SafeRegex.findFirstGroup(TITLE_TIME_REGEX, dataTitle, 1)?.trim()
         return titleTime.orEmpty()
     }
 
@@ -526,7 +536,6 @@ class GaVangClient(
         const val GV_ID_PREFIX = "gv::"
         private const val MATCH_CACHE_TTL_MS = 30 * 1000L
 
-        private val MATCH_CARD_START_REGEX = Regex("""<div[^>]+class="[^"]*\bmatch-card\b[^"]*"""")
         private val HREF_REGEX = Regex("""href="((?:https?://[^"]+)?/(?:truc-tiep|basketball)/[^"]+)"""")
         private val DATA_SPORT_REGEX = Regex("""data-sport="([^"]+)"""")
         private val DATA_ACCENT_REGEX = Regex("""data-accent="([^"]+)"""")

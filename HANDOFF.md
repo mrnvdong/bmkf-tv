@@ -1,32 +1,35 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói & AI Dịch Phụ đề Việt)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-18` — **Phiên bản:** `v4.5.0` (`versionCode = 33`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
+- **Ngày cập nhật:** `2026-12-24` — **Phiên bản:** `v4.6.0` (`versionCode = 34`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
 - **Build, Test & Unslop Audit (`colab-build-guard` RAM-capped + dọn sạch daemon):**
-  - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`, 84 files)**.
-  - **100% Unit Tests PASSED** (thêm `FamilyDailyInfoTest`: Tết 2024/2025/2026, nhuận 2025 & 2033, Giao thừa 29 tháng Chạp, parser Vàng/Vietcombank/Petrolimex HQ chống đóng băng & nhận diện Giọng nói Tiếng Việt) + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & `dist_builds/bmkf-tv-v4.5.0-release.apk` (`4.74 MB`).
-- **Triển khai, OTA & Telegram:** Đã cài trực tiếp lên **VINATV 4K (`192.168.1.31:5555`)** (`0` crash), xuất bản lên **Cloudflare Edge OTA** (`https://car.nguyendong.cv/api/bmkf-update` & `https://car.nguyendong.cv/downloads/BMKF-TV.apk`) và gửi file APK tới Telegram `@nguyendong1988`.
+  - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`, 91 files)**.
+  - **100% Unit Tests PASSED** (bổ sung `SafeRegexAndStabilityTest`, `RemoteNumberKeypadTest`, `XsmbLotteryTest`, `WeatherAndTizenTubeTest`) + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & **[bmkf-tv-v4.6.0-release.apk](file:///Users/dongnv/Downloads/BMKF/dist_builds/bmkf-tv-v4.6.0-release.apk)** (`4.8 MB`, ký key Mac `fc875114...`, SHA-256 `2065170b4264df878db65a424944f740e7be0a882549186347826bdcaa6859ab`).
+- **Triển khai & Đo thực tế trên VINATV 4K (`192.168.1.31:5555`, Android 9, 2 GB RAM):**
+  - Đã cài live cả **BMKF TV `v4.6.0`** (`-m speed-profile`) lẫn **BMK TV Home `v3.5.6`** (`-m speed`), `0` crash trong `logcat`.
+  - **Hiệu năng RAM Android 9 đo trực tiếp (`dumpsys meminfo com.bmkf.tv`):** `Native Heap = 65.0 MB`, `TOTAL PSS = 99.7 MB` (diệt sạch đỉnh `704 MB` do `Regex.findAll()` trước đây!).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
-## 2. Đã hoàn thành
-- **`v4.5.0` — Đồng bộ Tiện ích Gia đình & Kiến trúc Giá Xăng Dầu Chống Đóng Băng 5 Tầng (`VietnameseLunarCalendar.kt`, `FamilyDailyInfoRepository.kt`, `FamilyDailyGlanceComponents.kt`, `HomeScreen.kt`, `AppNavigation.kt`, `SettingsScreen.kt`, `VietnameseIntentParser.kt`):**
-  1. **Lịch Âm Hồ Ngọc Đức Offline 100%:** Ngày/tháng/năm Âm lịch theo `Asia/Ho_Chi_Minh` (`< 0.2ms`), xử lý tháng nhuận & Tất niên 29 tháng Chạp, Can Chi, 24 Tiết khí, 6 Giờ Hoàng Đạo và đếm ngược `0..16` ngày tới **Mùng 1 / Ngày Rằm (15 ÂL)**.
-  2. **Giá Vàng · USD · Xăng Dầu Chống Đóng Băng 5 Tầng:**
-     - **Vàng SJC & Nhẫn 9999 (`tr/lượng` & quy đổi `tr/chỉ` + Vàng thế giới `USD/oz`):** `vang.today` → fallback `webgia` & `24h`.
-     - **Tỷ giá Ngoại tệ:** XML chính thức `Vietcombank` (`USD` Mua tiền mặt / Chuyển khoản / Bán ra).
-     - **Xăng Dầu Petrolimex HQ 5 tầng chống treo giá:** Kết nối thẳng API JSON gốc của Tập đoàn Petrolimex (`portals.petrolimex.com.vn` + mirror `www.petrolimex.com.vn`) lấy `Zone1Price` và `LastModified` kỳ điều hành thực tế; đối soát đồng thuận song song với `Topi (Petrolimex/PVOIL)` & `Webgia`; tự ép tải lại ngay mốc `15:01` chiều Thứ Năm (`10 phút`/lần trong khung nóng `14:45–19:00`); tự lưu giá kỳ trước để tính mức Tăng/Giảm (`▼ -690 đ`) và báo vàng khi lưu cũ quá hạn.
-  3. **Giao diện Trang chủ 1 Điểm chạm, Bảng 2 Cột 3m, Giọng nói & Cài đặt:**
-     - Thanh `48dp` một điểm dừng đặt ngay dưới khung Tiêu điểm Trang chủ (`▲` trả về đúng nút `[Phát ngay]` hoặc `[Chi tiết]`, thu thập `StateFlow` cô lập ở nút lá `0` recomposition Trang chủ).
-     - Bảng chi tiết 2 cột chữ lớn không cuộn (khóa focus giữa `[Làm mới giá]` và `[Đóng]`), mở bằng giọng nói Tiếng Việt (*"lịch âm hôm nay"*, *"giá vàng"*, *"tỷ giá đô la"*, *"giá xăng dầu"*) và tùy chỉnh trong **Cài đặt → Gia đình & Khóa 18+**.
-- **`v4.4.0` — Đại tu Toàn diện Giao diện & Hiệu năng tvOS 60fps 3 Chặng:**
-  - Design System 3m (`>= 12sp`), `tvFocusScale` pha Draw `0` relayout, Master-Detail 2 cột toàn bộ các tab, HUD/Menu 2 cột cho VOD/Sport & Live TV Player.
+## 2. Đã hoàn thành (`v4.6.0` — Đồng bộ 100% tính năng & bản vá `v3.5.3–v3.5.6` từ BMK TV Home)
+1. **Chống tràn Native Heap & ANR Android 9 (`SafeRegex.kt`, `BmkfTvApp.kt`, toàn bộ parser HTML/RSS/Subtitle):**
+   - Thay sạch 100% `Regex.findAll()` (`0` lệnh gọi còn lại trong toàn app), đẩy toàn bộ parser/flow nặng ra `Dispatchers.IO`, giãn khởi động nguội 3 tầng (`0ms` cache đĩa → `2.5s` sync/playlist → `5.5–8.3s` 4 kho tiện ích → `12s` EPG XMLTV).
+2. **Bàn phím số cho người lớn tuổi (`RemoteNumberKeypad.kt`, `LiveChannelAggregator.kt`, `LiveTvActivity.kt`, `AppNavigation.kt`):**
+   - Khóa cứng `1=VTV1 .. 10=VTV10`, phím `0` quay lại kênh vừa xem, hỗ trợ `KEYCODE_0..9` + `NUMPAD_0..9` + `CH±` + OSD `40sp` ngay từ Trang chủ lẫn Live TV.
+3. **Giọng nói Remote trong cả Live TV & Sửa lỗi P0 hậu kiểm (`TvVoiceRecognizer.kt`, `VietnameseIntentParser.kt`, `MainActivity.kt`, `AppNavigation.kt`):**
+   - Allowlist dịch vụ nhận diện Google chính chủ (`Katniss`, `TTS`, `GoogleQuickSearchBox`, `AS`), tích hợp `VoiceCommandOverlay` thẳng trong `LiveTvActivity` (tự giảm/khôi phục âm lượng TV).
+   - Vá lỗi P0: `handleRecognizedTranscript` đọc StateFlow kênh sống (hết closure rỗng lúc cold-boot), thêm `voiceSessionId` chặn callback trễ, `quickPlayJob` + `quickPlayGen` chống double-launch, hợp nhất `goHome()` + chuyển 3 bảng tiện ích sang in-Activity overlay (`zIndex=24f`, cùng Window với `MainActivity`) để nút HOME cứng/Voice/Remote điện thoại ăn 100% và trả focus về đúng ô khi đóng.
+4. **Thanh Tiện ích 3 Ô + Bảng XSMB 27 giải + Dự báo Thời tiết 5 ngày (`XsmbLotteryRepository.kt`, `XsmbLotteryDialog.kt`, `WeatherForecastRepository.kt`, `WeatherForecastDialog.kt`, `FamilyDailyGlanceComponents.kt`):**
+   - Thanh Trang chủ 3 ô chữ lớn không cắt: `Âm Lịch/SJC/Xăng` (55%) | `Thời tiết 10 tỉnh/thành VN` (25%) | `Xổ Số Miền Bắc · ĐB` (20%). Mở bằng 1 chạm hoặc giọng nói (*"xổ số miền bắc"*, *"dự báo thời tiết"*, có guard chống nhầm phim/bài hát).
+5. **Kệ #1 Bóng đá + SportzX & Kệ #2 Video Gợi Ý TizenTube (`HomeScreen.kt`, `TizenTubeSuggestRepository.kt`, `AndroidManifest.xml`):**
+   - Kệ Bóng đá trực tiếp đưa lên đầu kèm thẻ 1 chạm **`Mở SportzX Live`** (`com.sportzx.live`) và **`Xem tất cả Thể thao`**.
+   - Kệ **`TizenTube · Video YouTube Gợi Ý`** (Thời sự VTV24 · Highlight Bóng đá · Nhạc Bolero, chạy tuần tự tiết kiệm RAM 3x + fallback Atom XML), bấm OK mở thẳng không quảng cáo vào **TizenTube Cobalt (`io.gh.reisxd.tizentube.cobalt`)**.
 
 ## 3. Quyết định đã chốt & Bẫy cần tránh
-- **Build & Daemon Hygiene:** Chạy tuần tự `testDebugUnitTest` rồi `lintVitalRelease assembleRelease` với `--max-workers=1 -Dkotlin.compiler.execution.strategy=in-process` qua `~/.local/bin/colab-build-guard`, giữ `0` daemon Gradle/Kotlin trên Mac và giữ repo `mrnvdong/bmkf-tv` `--private`.
-- **Android 9 TV (`Mali-470 MP`, OpenGL ES 2.0, 2 GB RAM) invariants:** Cấm `Modifier.blur()`; cấm số liệu thị trường giả; dùng `HttpClient.okHttp` (đã bọc TLS cho Android 9); không gọi `prepareStream` khi đổi phụ đề.
+- **Build & Daemon Hygiene:** Chạy tuần tự `testDebugUnitTest` → `lintVitalRelease assembleRelease` với `--max-workers=1 --no-daemon -Xmx1536m` qua `~/.local/bin/colab-build-guard`, ký key Mac `fc875114...`, giữ repo `mrnvdong/bmkf-tv` `--private`.
+- **Android 9 TV (`Mali-470 MP`, 2 GB RAM) invariants:** Cấm `Modifier.blur()`; cấm `Regex.findAll()`; bảng toàn màn hình render in-Activity overlay cùng Window; tất cả refresh repository chạy trên `appScope` + `try/finally`.
 
-## 4. Lệnh phát hành OTA & Link chia sẻ cố định
+## 4. Lệnh cài / phát hành OTA & Link chia sẻ cố định
 ```bash
-./scripts/publish_ota.sh --notes "Nội dung nâng cấp" --telegram
-# Link tải luôn mới nhất cho bạn bè: https://car.nguyendong.cv/downloads/BMKF-TV.apk
+adb -s 192.168.1.31:5555 install -r -g dist_builds/bmkf-tv-v4.6.0-release.apk
+./scripts/publish_ota.sh --notes "Đồng bộ SafeRegex Android 9, phím số 1-10 VTV, Voice Live TV, XSMB, Thời tiết 5 ngày, Bóng đá/SportzX & TizenTube gợi ý" --telegram
 ```

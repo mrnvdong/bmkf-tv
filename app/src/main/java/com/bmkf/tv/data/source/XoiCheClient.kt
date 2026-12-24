@@ -5,8 +5,11 @@ import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -71,7 +74,9 @@ class XoiCheClient(
         }
     }
 
+    @Volatile
     private var cachedTimestampMs: Long = 0L
+    @Volatile
     private var cachedMatches: List<ParsedMatch> = emptyList()
 
     private fun baseUrl(): String {
@@ -121,7 +126,7 @@ class XoiCheClient(
         }.getOrNull().orEmpty()
         if (html.isBlank()) return emptyList()
 
-        return extractFallbackWatchStreams(html, origin)
+        return withContext(Dispatchers.Default) { extractFallbackWatchStreams(html, origin) }
     }
 
     private suspend fun loadAllMatches(bypassCache: Boolean): List<ParsedMatch> = coroutineScope {
@@ -150,8 +155,11 @@ class XoiCheClient(
             }.getOrNull()
         }
 
-        val liveMatches = liveDeferred.await()?.let { parseMatchesResponse(it, origin) }.orEmpty()
-        val scheduledMatches = scheduledDeferred.await()?.let { parseMatchesResponse(it, origin) }.orEmpty()
+        val (liveMatches, scheduledMatches) = withContext(Dispatchers.Default) {
+            val live = liveDeferred.await()?.let { parseMatchesResponse(it, origin) }.orEmpty()
+            val sched = scheduledDeferred.await()?.let { parseMatchesResponse(it, origin) }.orEmpty()
+            live to sched
+        }
 
         val merged = LinkedHashMap<String, ParsedMatch>()
         (liveMatches + scheduledMatches).forEach { m ->
@@ -297,8 +305,8 @@ class XoiCheClient(
         val hlsList = mutableListOf<StreamSource>()
         val flvList = mutableListOf<StreamSource>()
 
-        MEDIA_URL_REGEX.findAll(unescaped).forEachIndexed { idx, m ->
-            val u = m.value
+        SafeRegex.forEachMatchIndexed(MEDIA_URL_REGEX, unescaped) { idx, m ->
+            val u = SafeRegex.group(m, 0)
             if (!u.contains("tvc-", ignoreCase = true) && !u.contains("ads", ignoreCase = true)) {
                 addIfHttpStream(u, "Xôi Chè #${idx + 1}", baseHeaders, hlsList, flvList)
             }

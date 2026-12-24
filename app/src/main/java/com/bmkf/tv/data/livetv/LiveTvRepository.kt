@@ -1,6 +1,7 @@
 package com.bmkf.tv.data.livetv
 
 import android.content.Context
+import android.os.Process
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,9 +75,10 @@ class LiveTvRepository(
     private var lastEpgLoadedAtMs: Long = 0L
     private val initialLoaded = AtomicBoolean(false)
     private val playlistRefreshing = AtomicBoolean(false)
+    private val pendingForcedPlaylistRefresh = AtomicBoolean(false)
     private val epgRefreshing = AtomicBoolean(false)
     private val periodicEpgStarted = AtomicBoolean(false)
-    private val initMutex = Mutex()
+    private val diskCacheMutex = Mutex()
 
     /**
      * Keeps EPG schedule fresh during 24/7 Home Launcher uptime by refreshing every 4 hours.
@@ -99,22 +101,45 @@ class LiveTvRepository(
         }
     }
 
-    suspend fun loadInitialIfNeeded(forceRefresh: Boolean = false) = initMutex.withLock {
-        if (!forceRefresh && initialLoaded.get()) return@withLock
+    suspend fun loadCachedOnly() = withContext(Dispatchers.IO) {
+        diskCacheMutex.withLock {
+            loadDiskCachesLocked()
+        }
+    }
 
-        // 1. Instant warm-load from merged JSON cache (<40ms)
-        if (mergedCacheFile.exists()) {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val raw = mergedCacheFile.readText(Charsets.UTF_8)
-                    val decoded = HttpClient.json.decodeFromString<List<LiveChannel>>(raw)
-                    if (decoded.size > 70) {
-                        _allChannels.value = decoded
-                        initialLoaded.set(true)
-                    }
-                }
-                loadCachedEpgIfFresh()
+    suspend fun refreshNetworkIfStale(
+        includeEpg: Boolean = true,
+        forceRefresh: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        if (!initialLoaded.get()) {
+            diskCacheMutex.withLock {
+                if (!initialLoaded.get()) loadDiskCachesLocked()
             }
+        }
+        val cacheAgeMs = System.currentTimeMillis() - mergedCacheFile.lastModified()
+        if (forceRefresh || !mergedCacheFile.exists() || cacheAgeMs > PLAYLIST_TTL_MS || !initialLoaded.get()) {
+            refreshPlaylist(forceRefresh)
+            if (_allChannels.value.isNotEmpty()) {
+                initialLoaded.set(true)
+            }
+        }
+        if (includeEpg) {
+            refreshEpgIfStale(forceRefresh = forceRefresh)
+        }
+    }
+
+    suspend fun refreshEpgIfStale(forceRefresh: Boolean = false) = withContext(Dispatchers.IO) {
+        val epgAgeMs = System.currentTimeMillis() - epgCacheFile.lastModified()
+        if (forceRefresh || _epgByChannel.value.isEmpty() || epgAgeMs > EPG_TTL_MS) {
+            refreshEpg(forceRefresh)
+        }
+    }
+
+    suspend fun loadInitialIfNeeded(forceRefresh: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!forceRefresh && initialLoaded.get()) return@withContext
+        diskCacheMutex.withLock {
+            if (!forceRefresh && initialLoaded.get()) return@withContext
+            loadDiskCachesLocked()
         }
 
         val cacheAgeMs = System.currentTimeMillis() - mergedCacheFile.lastModified()
@@ -124,73 +149,97 @@ class LiveTvRepository(
                 initialLoaded.set(true)
             }
         }
-        val epgAgeMs = System.currentTimeMillis() - epgCacheFile.lastModified()
-        if (forceRefresh || _epgByChannel.value.isEmpty() || epgAgeMs > EPG_TTL_MS) {
-            refreshEpg(forceRefresh)
+        refreshEpgIfStale(forceRefresh = forceRefresh)
+    }
+
+    private fun loadDiskCachesLocked() {
+        // 1. Instant warm-load from merged JSON cache (<40ms)
+        if (mergedCacheFile.exists()) {
+            runCatching {
+                val raw = mergedCacheFile.readText(Charsets.UTF_8)
+                val decoded = HttpClient.json.decodeFromString<List<LiveChannel>>(raw)
+                if (decoded.size > 70) {
+                    _allChannels.value = LiveChannelAggregator.assignCanonicalNumbers(decoded)
+                    initialLoaded.set(true)
+                }
+            }
         }
+        loadCachedEpgIfFresh()
     }
 
     suspend fun refreshPlaylist(force: Boolean = true) {
-        if (!playlistRefreshing.compareAndSet(false, true)) return
+        if (!playlistRefreshing.compareAndSet(false, true)) {
+            // Preserve forced refresh (e.g. updated vmttvUrl from SourceDirectorySync) instead of silently dropping it
+            if (force) pendingForcedPlaylistRefresh.set(true)
+            return
+        }
+        var currentForce = force
         try {
-            if (_allChannels.value.size <= 70) _isLoading.value = true
-            _errorMessage.value = null
-            if (force) failedMirrorUrls.clear()
+            while (true) {
+                if (_allChannels.value.size <= 70) _isLoading.value = true
+                _errorMessage.value = null
+                if (currentForce) failedMirrorUrls.clear()
 
-            val primaryUrl = storage.settings.value.vmttvUrl
+                val primaryUrl = storage.settings.value.vmttvUrl
 
-            val (primaryParsed, supplementalParsed) = coroutineScope {
-                val primaryDef = async(Dispatchers.IO) {
-                    val candidates = listOfNotNull(
-                        primaryUrl.takeIf { it.isNotBlank() },
-                        MovieSpeedRegistry.latestResolvedVmttvUrl(),
-                        DEFAULT_VMTTV_URL
-                    ).distinct()
-                    var parsed: ParsedVmtPlaylist? = null
-                    for (candidateUrl in candidates) {
-                        parsed = withTimeoutOrNull(8_000L) {
-                            runCatching {
-                                val raw = fetchPlaylistText(candidateUrl)
-                                VmtTvParser.parse(raw, sourceLabel = "vmttv").takeIf { it.channels.isNotEmpty() }
-                            }.getOrNull()
+                val (primaryParsed, supplementalParsed) = coroutineScope {
+                    val primaryDef = async(Dispatchers.IO) {
+                        val candidates = listOfNotNull(
+                            primaryUrl.takeIf { it.isNotBlank() },
+                            MovieSpeedRegistry.latestResolvedVmttvUrl(),
+                            DEFAULT_VMTTV_URL
+                        ).distinct()
+                        var parsed: ParsedVmtPlaylist? = null
+                        for (candidateUrl in candidates) {
+                            parsed = withTimeoutOrNull(8_000L) {
+                                runCatching {
+                                    val raw = fetchPlaylistText(candidateUrl)
+                                    VmtTvParser.parse(raw, sourceLabel = "vmttv").takeIf { it.channels.isNotEmpty() }
+                                }.getOrNull()
+                            }
+                            if (parsed != null) break
                         }
-                        if (parsed != null) break
+                        parsed
                     }
-                    parsed
+                    val extraDefs = LiveChannelAggregator.SUPPLEMENTAL_SOURCES.map { src ->
+                        async(Dispatchers.IO) {
+                            withTimeoutOrNull(7_000L) {
+                                runCatching {
+                                    val raw = fetchPlaylistText(src.url)
+                                    VmtTvParser.parse(raw, sourceLabel = src.id).channels
+                                }.getOrDefault(emptyList())
+                            }.orEmpty()
+                        }
+                    }
+                    primaryDef.await() to extraDefs.awaitAll()
                 }
-                val extraDefs = LiveChannelAggregator.SUPPLEMENTAL_SOURCES.map { src ->
-                    async(Dispatchers.IO) {
-                        withTimeoutOrNull(7_000L) {
-                            runCatching {
-                                val raw = fetchPlaylistText(src.url)
-                                VmtTvParser.parse(raw, sourceLabel = src.id).channels
-                            }.getOrDefault(emptyList())
-                        }.orEmpty()
+
+                if (primaryParsed?.epgUrl != null) {
+                    detectedEpgUrl = primaryParsed.epgUrl
+                }
+
+                val merged = withContext(Dispatchers.Default) {
+                    LiveChannelAggregator.mergeSources(
+                        primaryVmttvChannels = primaryParsed?.channels.orEmpty(),
+                        supplementalLists = supplementalParsed,
+                        includeSeeds = true
+                    )
+                }
+
+                if (merged.isNotEmpty()) {
+                    _allChannels.value = merged
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            legacyMergedCacheFile.delete()
+                            mergedCacheFile.writeText(HttpClient.json.encodeToString(merged), Charsets.UTF_8)
+                        }
                     }
                 }
-                primaryDef.await() to extraDefs.awaitAll()
-            }
 
-            if (primaryParsed?.epgUrl != null) {
-                detectedEpgUrl = primaryParsed.epgUrl
-            }
-
-            val merged = withContext(Dispatchers.Default) {
-                LiveChannelAggregator.mergeSources(
-                    primaryVmttvChannels = primaryParsed?.channels.orEmpty(),
-                    supplementalLists = supplementalParsed,
-                    includeSeeds = true
-                )
-            }
-
-            if (merged.isNotEmpty()) {
-                _allChannels.value = merged
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        legacyMergedCacheFile.delete()
-                        mergedCacheFile.writeText(HttpClient.json.encodeToString(merged), Charsets.UTF_8)
-                    }
+                if (!pendingForcedPlaylistRefresh.compareAndSet(true, false)) {
+                    break
                 }
+                currentForce = true
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -201,6 +250,10 @@ class LiveTvRepository(
         } finally {
             _isLoading.value = false
             playlistRefreshing.set(false)
+        }
+        // Close race window if a forced refresh arrived between loop exit and CAS release
+        if (pendingForcedPlaylistRefresh.compareAndSet(true, false)) {
+            refreshPlaylist(force = true)
         }
     }
 
@@ -256,7 +309,17 @@ class LiveTvRepository(
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@withContext emptyMap()
                     val stream = resp.body?.byteStream() ?: return@withContext emptyMap()
-                    XmlTvEpgParser.parseStream(stream, wantedIds)
+                    val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+                    if (prevPriority != null) {
+                        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                    }
+                    try {
+                        XmlTvEpgParser.parseStream(stream, wantedIds)
+                    } finally {
+                        if (prevPriority != null) {
+                            runCatching { Process.setThreadPriority(prevPriority) }
+                        }
+                    }
                 }
             }
             if (parsed.isNotEmpty()) {
@@ -284,7 +347,10 @@ class LiveTvRepository(
         runCatching {
             val raw = epgCacheFile.readText(Charsets.UTF_8)
             val decoded = HttpClient.json.decodeFromString<Map<String, List<EpgProgram>>>(raw)
-            if (decoded.isNotEmpty()) _epgByChannel.value = decoded
+            if (decoded.isNotEmpty()) {
+                _epgByChannel.value = decoded
+                lastEpgLoadedAtMs = epgCacheFile.lastModified()
+            }
         }
     }
 
@@ -382,6 +448,15 @@ class LiveTvRepository(
         if (channelId.isNullOrBlank()) return null
         return _allChannels.value.firstOrNull { it.id == channelId }
     }
+
+    fun findByNumber(
+        number: Int,
+        showAll: Boolean = storage.settings.value.showAllVmttvChannels
+    ): LiveChannel? =
+        com.bmkf.tv.player.RemoteNumberKeypad.resolveChannelNumber(
+            number = number,
+            visibleChannels = visibleChannels(showAll)
+        )
 
     fun defaultStartChannel(): LiveChannel? {
         val visible = visibleChannels()

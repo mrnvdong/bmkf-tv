@@ -22,15 +22,18 @@ import com.bmkf.tv.data.source.SportTvProvider
 import com.bmkf.tv.data.source.VsMovProvider
 import com.bmkf.tv.data.storage.LocalStorage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.MovieSpeedRegistry
@@ -241,7 +244,7 @@ class MovieRepository(
             }
         }
         send(finalList)
-    }
+    }.flowOn(Dispatchers.IO)
 
     /**
      * Progressive Netflix/Apple TV category streaming:
@@ -349,7 +352,7 @@ class MovieRepository(
             )
         }
         send(finalPaged)
-    }
+    }.flowOn(Dispatchers.IO)
 
     suspend fun getUnifiedBrowse(
         mediaType: MediaType,
@@ -364,7 +367,7 @@ class MovieRepository(
     /**
      * Unified search returning ONE deduplicated movie grid plus live sports matches cleanly separated below.
      */
-    suspend fun searchUnified(query: String): Pair<List<MovieItem>, List<MovieItem>> {
+    suspend fun searchUnified(query: String): Pair<List<MovieItem>, List<MovieItem>> = withContext(Dispatchers.IO) {
         val bySource = searchAll(query, filterSource = null)
         val movieOrder = MovieSpeedRegistry.sortMovieSources(
             listOf(
@@ -379,18 +382,18 @@ class MovieRepository(
         val movieLists = movieOrder.mapNotNull { bySource[it]?.takeIf { list -> list.isNotEmpty() } }
         val mergedMovies = interleaveMoviesDeduplicated(movieLists, maxTotal = 40)
         val sportMatches = bySource[SourceId.SPORT_TV].orEmpty()
-        return mergedMovies to sportMatches
+        mergedMovies to sportMatches
     }
 
-    suspend fun getCatalogTabs(sourceId: SourceId): List<CatalogTab> {
-        val rawTabs = synchronized(this) {
+    suspend fun getCatalogTabs(sourceId: SourceId): List<CatalogTab> = withContext(Dispatchers.IO) {
+        val rawTabs = synchronized(this@MovieRepository) {
             tabsCache[sourceId]?.takeIf { !isExpired(it.timestampMs) }?.value
         } ?: provider(sourceId).getCatalogTabs().also { fetched ->
-            synchronized(this) {
+            synchronized(this@MovieRepository) {
                 tabsCache[sourceId] = CacheEntry(fetched, System.currentTimeMillis())
             }
         }
-        return if (hideAdult()) {
+        if (hideAdult()) {
             rawTabs
                 .filterNot { AdultContentFilter.isAdultGenreToken(it.id) || AdultContentFilter.isAdultGenreToken(it.title) }
                 .map { tab -> tab.copy(genres = filterAdultGenres(tab.genres)) }
@@ -405,25 +408,25 @@ class MovieRepository(
         page: Int = 1,
         genre: String? = null,
         bypassCache: Boolean = false
-    ): PagedMovies {
+    ): PagedMovies = withContext(Dispatchers.IO) {
         val adultHidden = hideAdult()
         if (adultHidden && (
                 AdultContentFilter.isAdultGenreToken(catalogId) ||
                     (!genre.isNullOrBlank() && AdultContentFilter.isAdultGenreToken(genre))
                 )
         ) {
-            return PagedMovies(emptyList(), page, false)
+            return@withContext PagedMovies(emptyList(), page, false)
         }
 
         val key = "${sourceId.name}|$catalogId|$page|${genre.orEmpty()}|$adultHidden"
         val ttl = if (sourceId == SourceId.SPORT_TV) SPORT_CACHE_TTL_MS else CACHE_TTL_MS
         if (!bypassCache) {
-            val cachedValue = synchronized(this) {
+            val cachedValue = synchronized(this@MovieRepository) {
                 val cached = catalogCache[key]
                 if (cached != null && !isExpired(cached.timestampMs, ttl)) cached.value else null
             }
             if (cachedValue != null) {
-                return if (adultHidden) {
+                return@withContext if (adultHidden) {
                     cachedValue.copy(items = filterAdultMovies(cachedValue.items))
                 } else {
                     cachedValue
@@ -432,23 +435,23 @@ class MovieRepository(
         }
         val rawPaged = provider(sourceId).getCatalog(catalogId, page, genre)
         val paged = rawPaged.copy(items = filterAdultMovies(rawPaged.items))
-        synchronized(this) {
+        synchronized(this@MovieRepository) {
             if (catalogCache.size >= MAX_CATALOG_CACHE) {
                 catalogCache.entries.firstOrNull()?.let { catalogCache.remove(it.key) }
             }
             catalogCache[key] = CacheEntry(paged, System.currentTimeMillis())
         }
-        return paged
+        paged
     }
 
-    suspend fun getGenres(sourceId: SourceId): List<GenreItem> {
-        return filterAdultGenres(provider(sourceId).getGenres())
+    suspend fun getGenres(sourceId: SourceId): List<GenreItem> = withContext(Dispatchers.IO) {
+        filterAdultGenres(provider(sourceId).getGenres())
     }
 
     suspend fun searchAll(
         query: String,
         filterSource: SourceId? = null
-    ): Map<SourceId, List<MovieItem>> = coroutineScope {
+    ): Map<SourceId, List<MovieItem>> = withContext(Dispatchers.IO) {
         val adultHidden = hideAdult()
         val blockedAdultQuery = adultHidden && AdultContentFilter.isExplicitAdultSearchQuery(query)
         val targets = if (filterSource != null) {
@@ -482,7 +485,7 @@ class MovieRepository(
         }.awaitAll().toMap()
     }
 
-    suspend fun getMovieDetail(movie: MovieItem): MovieDetail = coroutineScope {
+    suspend fun getMovieDetail(movie: MovieItem): MovieDetail = withContext(Dispatchers.IO) {
         val key = movie.uniqueKey
         if (hideAdult() && AdultContentFilter.isAdultMovie(movie)) {
             throw IllegalStateException("Nội dung 18+ đã được ẩn bởi Chế độ Gia đình (có thể thay đổi trong Cài đặt).")
@@ -493,7 +496,7 @@ class MovieRepository(
                 if (hideAdult() && AdultContentFilter.isAdultDetail(cached.value)) {
                     throw IllegalStateException("Nội dung 18+ đã được ẩn bởi Chế độ Gia đình (có thể thay đổi trong Cài đặt).")
                 }
-                return@coroutineScope cached.value
+                return@withContext cached.value
             }
         }
 
@@ -795,14 +798,14 @@ class MovieRepository(
         }
     }
 
-    suspend fun resolveStreams(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
+    suspend fun resolveStreams(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> = withContext(Dispatchers.IO) {
         // 0. Direct URL Cast from Phone Co-Pilot Web Remote (.m3u8 / .mp4 / .mkv / .mpd)
         if (episode.id.startsWith("cast_direct") && episode.streamUrl.isNotBlank()) {
             val url = episode.streamUrl.trim()
             val lower = url.lowercase()
             val isDash = lower.contains(".mpd")
             val isHls = !isDash && (lower.contains(".m3u8") || (!lower.contains(".mp4") && !lower.contains(".mkv") && !lower.contains(".webm")))
-            return listOf(
+            return@withContext listOf(
                 StreamSource(
                     name = episode.serverName.ifBlank { "Luồng từ Điện thoại" },
                     url = url,
@@ -815,7 +818,7 @@ class MovieRepository(
         if (ShowBoxProvider.isAddonTierSlug(episode.slug)) {
             val stremioType = if (episode.k20VideoId.contains(":")) "series" else "movie"
             val videoId = episode.k20VideoId.ifBlank { detail.imdbId.ifBlank { detail.item.id } }
-            return showBoxProvider.resolveForTier(
+            return@withContext showBoxProvider.resolveForTier(
                 stremioType = stremioType,
                 videoId = videoId,
                 preferredTier = episode.slug,
@@ -824,19 +827,19 @@ class MovieRepository(
         }
         // 2. Cross-bridged CoBePhim server on any source
         if (episode.coBeEpisodeId > 0L || episode.k20VideoId.startsWith("cobephim:")) {
-            return coBePhimProvider.resolveStream(episode, detail)
+            return@withContext coBePhimProvider.resolveStream(episode, detail)
         }
         // 3. Cross-bridged KKPhim or VSMOV server on another source
         if (episode.serverName.contains("KKPhim", ignoreCase = true) && detail.item.source != SourceId.KKPHIM) {
-            return kkPhimProvider.resolveStream(episode, detail)
+            return@withContext kkPhimProvider.resolveStream(episode, detail)
         }
         if ((episode.serverName.contains("VSMOV", ignoreCase = true) ||
                 episode.embedUrl.contains("streamvsmov", ignoreCase = true)) &&
             detail.item.source != SourceId.VSMOV
         ) {
-            return vsMovProvider.resolveStream(episode, detail)
+            return@withContext vsMovProvider.resolveStream(episode, detail)
         }
-        return provider(detail.item.source).resolveStream(episode, detail)
+        provider(detail.item.source).resolveStream(episode, detail)
     }
 
     /**

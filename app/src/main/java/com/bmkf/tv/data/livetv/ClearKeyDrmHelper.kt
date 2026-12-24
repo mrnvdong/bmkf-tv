@@ -8,6 +8,7 @@ import androidx.media3.exoplayer.drm.DrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import com.bmkf.tv.data.model.ClearKeySpec
+import com.bmkf.tv.data.network.SafeRegex
 import java.io.ByteArrayOutputStream
 
 /**
@@ -50,9 +51,9 @@ object ClearKeyDrmHelper {
             if (ck.length == 32 && cv.length == 32) map[ck] = cv
         }
         if (spec.rawJwkJson.isNotBlank()) {
-            JWK_PAIR_REGEX.findAll(spec.rawJwkJson).forEach { m ->
-                val kidB64 = m.groupValues[1].ifBlank { m.groupValues[4] }
-                val keyB64 = m.groupValues[2].ifBlank { m.groupValues[3] }
+            SafeRegex.forEachMatch(JWK_PAIR_REGEX, spec.rawJwkJson) { m ->
+                val kidB64 = SafeRegex.group(m, 1).ifBlank { SafeRegex.group(m, 4) }
+                val keyB64 = SafeRegex.group(m, 2).ifBlank { SafeRegex.group(m, 3) }
                 val kidHex = base64UrlToHex(kidB64)
                 val keyHex = base64UrlToHex(keyB64)
                 if (kidHex != null && keyHex != null && kidHex.length == 32 && keyHex.length == 32) {

@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.dash.manifest.DashManifest
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import com.bmkf.tv.data.model.ClearKeySpec
+import com.bmkf.tv.data.network.SafeRegex
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.zip.GZIPInputStream
@@ -49,11 +50,12 @@ class ClearKeyDashManifestParser(
         )
 
         fun extractDefaultKids(mpdXml: String): List<String> {
-            return DEFAULT_KID_REGEX.findAll(mpdXml)
-                .map { it.groupValues[1].trim().replace("-", "").lowercase() }
-                .filter { it.length == 32 }
-                .distinct()
-                .toList()
+            val out = LinkedHashSet<String>()
+            SafeRegex.forEachMatch(DEFAULT_KID_REGEX, mpdXml) { m ->
+                val kid = SafeRegex.group(m, 1).trim().replace("-", "").lowercase()
+                if (kid.length == 32) out += kid
+            }
+            return out.toList()
         }
 
         /**

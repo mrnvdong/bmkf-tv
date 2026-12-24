@@ -5,6 +5,7 @@ import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -67,7 +68,9 @@ class XoiLacClient(
     @Volatile
     private var lastResolvedOrigin: String? = null
 
+    @Volatile
     private var cachedHtmlTimestampMs: Long = 0L
+    @Volatile
     private var cachedMatches: List<ParsedMatch> = emptyList()
 
     suspend fun fetchMatches(
@@ -106,8 +109,9 @@ class XoiLacClient(
         val activeOrigin = extractOrigin(finalWatchUrl) ?: origin
         lastResolvedOrigin = activeOrigin
 
-        val serverLabels = parseServerLabels(watchHtml)
-        val embedUrls = parseListStreamUrls(watchHtml)
+        val (serverLabels, embedUrls) = withContext(Dispatchers.Default) {
+            parseServerLabels(watchHtml) to parseListStreamUrls(watchHtml)
+        }
         if (embedUrls.isEmpty()) return@coroutineScope emptyList()
 
         // Fetch up to 6 distinct Xôi Lạc server embed pages in parallel with required Referer header
@@ -170,7 +174,7 @@ class XoiLacClient(
         val (finalUrl, html) = fetchWithFinalUrl(entry)
         extractOrigin(finalUrl)?.let { lastResolvedOrigin = it }
 
-        val parsed = parseHomepageMatches(html)
+        val parsed = withContext(Dispatchers.Default) { parseHomepageMatches(html) }
         if (parsed.isNotEmpty()) {
             cachedMatches = parsed
             cachedHtmlTimestampMs = System.currentTimeMillis()
@@ -201,28 +205,32 @@ class XoiLacClient(
 
     internal fun parseHomepageMatches(html: String): List<ParsedMatch> {
         val results = LinkedHashMap<String, ParsedMatch>()
-        val blockStarts = MATCH_BLOCK_REGEX.findAll(html).toList()
+        val blockStarts = SafeRegex.findDivStartIndicesByClassToken(
+            html = html,
+            classToken = "grid-matches__item-match",
+            requireWordBoundary = false
+        )
 
         for (i in blockStarts.indices) {
-            val start = blockStarts[i].range.first
+            val start = blockStarts[i]
             val end = if (i + 1 < blockStarts.size) {
-                blockStarts[i + 1].range.first
+                blockStarts[i + 1]
             } else {
                 (start + 6000).coerceAtMost(html.length)
             }
             val block = html.substring(start, end.coerceAtMost(start + 6000))
 
-            val href = HREF_REGEX.find(block)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val href = SafeRegex.findFirstGroup(HREF_REGEX, block, 1)?.trim() ?: continue
             if (!href.contains("/truc-tiep/") || href.contains("/link/")) continue
             if (results.containsKey(href)) continue
 
-            val sport = DATA_SPORT_REGEX.find(block)?.groupValues?.getOrNull(1)?.lowercase() ?: "football"
-            val statusCode = DATA_STATUS_REGEX.find(block)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
-            val isHot = DATA_HOT_REGEX.find(block)?.groupValues?.getOrNull(1) == "1"
+            val sport = SafeRegex.findFirstGroup(DATA_SPORT_REGEX, block, 1)?.lowercase() ?: "football"
+            val statusCode = SafeRegex.findFirstGroup(DATA_STATUS_REGEX, block, 1)?.toIntOrNull() ?: 1
+            val isHot = SafeRegex.findFirstGroup(DATA_HOT_REGEX, block, 1) == "1"
 
-            val homeName = HOME_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(HttpClient::stripHtml).orEmpty()
-            val awayName = AWAY_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(HttpClient::stripHtml).orEmpty()
-            val rawTitle = TITLE_ATTR_REGEX.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val homeName = SafeRegex.findFirstGroup(HOME_NAME_REGEX, block, 1)?.let(HttpClient::stripHtml).orEmpty()
+            val awayName = SafeRegex.findFirstGroup(AWAY_NAME_REGEX, block, 1)?.let(HttpClient::stripHtml).orEmpty()
+            val rawTitle = SafeRegex.findFirstGroup(TITLE_ATTR_REGEX, block, 1)?.trim().orEmpty()
 
             val displayTitle = when {
                 homeName.isNotBlank() && awayName.isNotBlank() -> "$homeName vs $awayName"
@@ -230,9 +238,13 @@ class XoiLacClient(
                 else -> href.trim('/').substringAfterLast('/').replace('-', ' ')
             }
 
-            val league = LEAGUE_NAME_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(HttpClient::stripHtml).orEmpty()
-            val kickoff = DATE_REGEX.find(block)?.groupValues?.getOrNull(1)?.let(HttpClient::stripHtml).orEmpty()
-            val teamLogos = TEAM_LOGO_REGEX.findAll(block).map { it.groupValues[1] }.distinct().toList()
+            val league = SafeRegex.findFirstGroup(LEAGUE_NAME_REGEX, block, 1)?.let(HttpClient::stripHtml).orEmpty()
+            val kickoff = SafeRegex.findFirstGroup(DATE_REGEX, block, 1)?.let(HttpClient::stripHtml).orEmpty()
+            val teamLogos = ArrayList<String>(2)
+            SafeRegex.forEachMatch(TEAM_LOGO_REGEX, block) { m ->
+                val url = SafeRegex.group(m, 1)
+                if (url.isNotEmpty() && url !in teamLogos) teamLogos += url
+            }
             val logoUrl = teamLogos.getOrNull(0).orEmpty()
             val awayLogoUrl = teamLogos.getOrNull(1).orEmpty()
 
@@ -257,7 +269,7 @@ class XoiLacClient(
     }
 
     internal fun parseListStreamUrls(watchHtml: String): List<String> {
-        val rawArray = LIST_STREAM_REGEX.find(watchHtml)?.groupValues?.getOrNull(1) ?: return emptyList()
+        val rawArray = SafeRegex.findFirstGroup(LIST_STREAM_REGEX, watchHtml, 1) ?: return emptyList()
         val urls = mutableListOf<String>()
         runCatching {
             val outer = HttpClient.json.parseToJsonElement(rawArray).jsonArray
@@ -278,21 +290,27 @@ class XoiLacClient(
     }
 
     internal fun parseServerLabels(watchHtml: String): List<String> {
-        return SERVER_LABEL_REGEX.findAll(watchHtml)
-            .mapNotNull { it.groupValues.getOrNull(1)?.trim()?.takeIf { s -> s.isNotBlank() } }
-            .toList()
+        val labels = ArrayList<String>()
+        SafeRegex.forEachMatch(SERVER_LABEL_REGEX, watchHtml) { m ->
+            val label = SafeRegex.group(m, 1).trim()
+            if (label.isNotBlank()) labels += label
+        }
+        return labels
     }
 
     internal fun extractUrlStream(embedHtml: String): String? {
-        val explicit = URL_STREAM_VAR_REGEX.find(embedHtml)?.groupValues?.getOrNull(1)?.trim()
+        val explicit = SafeRegex.findFirstGroup(URL_STREAM_VAR_REGEX, embedHtml, 1)?.trim()
         if (!explicit.isNullOrBlank() && (explicit.startsWith("http://") || explicit.startsWith("https://"))) {
             return explicit.replace("\\/", "/")
         }
         // Fallback: find any .m3u8 or .flv URL that is NOT an ad video (tvc-)
-        val fallback = MEDIA_URL_REGEX.findAll(embedHtml)
-            .map { it.value.replace("\\/", "/") }
-            .firstOrNull { !it.contains("tvc-", ignoreCase = true) && !it.contains("ads", ignoreCase = true) }
-        return fallback
+        SafeRegex.forEachMatch(MEDIA_URL_REGEX, embedHtml) { m ->
+            val candidate = SafeRegex.group(m, 0).replace("\\/", "/")
+            if (!candidate.contains("tvc-", ignoreCase = true) && !candidate.contains("ads", ignoreCase = true)) {
+                return candidate
+            }
+        }
+        return null
     }
 
     private fun extractOrigin(url: String): String? {
@@ -306,7 +324,6 @@ class XoiLacClient(
         const val XL_ID_PREFIX = "xl::"
         private const val MATCH_CACHE_TTL_MS = 30 * 1000L
 
-        private val MATCH_BLOCK_REGEX = Regex("""<div[^>]+class="[^"]*grid-matches__item-match[^"]*"""")
         private val HREF_REGEX = Regex("""href="(/truc-tiep/[^"]+)"""")
         private val TITLE_ATTR_REGEX = Regex("""title="([^"]+)"""")
         private val DATA_SPORT_REGEX = Regex("""data-sport="([^"]+)"""")

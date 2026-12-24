@@ -1,10 +1,12 @@
 package com.bmkf.tv.player
 
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import androidx.core.content.ContextCompat
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
 import android.net.Uri
@@ -62,9 +64,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +88,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -112,6 +118,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.MainActivity
 import com.bmkf.tv.data.livetv.ClearKeyDashManifestParser
 import com.bmkf.tv.data.livetv.ClearKeyDrmHelper
 import com.bmkf.tv.data.livetv.LiveStreamResolver
@@ -123,10 +130,13 @@ import com.bmkf.tv.data.model.LiveChannel
 import com.bmkf.tv.data.model.LiveStreamMirror
 import com.bmkf.tv.data.model.VideoUpscaleMode
 import com.bmkf.tv.data.model.VoiceIntent
+import com.bmkf.tv.data.model.VoiceUiState
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.voice.TvVoiceRecognizer
 import com.bmkf.tv.data.voice.VietnameseIntentParser
 import com.bmkf.tv.ui.components.AppleTvFormatBadge
 import com.bmkf.tv.ui.components.ChannelLogoBadge
+import com.bmkf.tv.ui.components.VoiceCommandOverlay
 import com.bmkf.tv.ui.components.tvClickableWithMenu
 import com.bmkf.tv.ui.components.tvFocusScale
 import com.bmkf.tv.ui.theme.BmkfTvTheme
@@ -675,8 +685,37 @@ private fun LiveTvHudScreen(
     var errorText by remember { mutableStateOf<String?>(null) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
     var digitBuffer by remember { mutableStateOf("") }
+    var previousChannelId by remember { mutableStateOf<String?>(null) }
+    val consumedKeyDownCodes = remember { HashSet<Int>() }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
     var hudClockTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val liveContext = LocalContext.current
+    val preferredRemoteUrl by app.preferredRemoteUrl.collectAsState()
+    var liveVoiceState by remember { mutableStateOf(VoiceUiState(lanBridgeUrl = preferredRemoteUrl)) }
+    var liveVoiceRms by remember { mutableFloatStateOf(0f) }
+    var liveVoiceAutoJob by remember { mutableStateOf<Job?>(null) }
+    var liveVoiceSessionSeq by remember { mutableIntStateOf(0) }
+    var liveVoiceExecutionHandled by remember { mutableStateOf(false) }
+    var savedVolumeBeforeVoice by remember { mutableFloatStateOf(1f) }
+    var liveVoiceRecognizerRef by remember { mutableStateOf<TvVoiceRecognizer?>(null) }
+    val latestAllChannels by rememberUpdatedState(allChannels)
+
+    LaunchedEffect(preferredRemoteUrl) {
+        liveVoiceState = liveVoiceState.copy(lanBridgeUrl = preferredRemoteUrl)
+    }
+
+    fun dismissLiveVoice(recognizer: TvVoiceRecognizer? = liveVoiceRecognizerRef) {
+        liveVoiceSessionSeq++
+        liveVoiceAutoJob?.cancel()
+        liveVoiceAutoJob = null
+        recognizer?.stopListening()
+        liveVoiceRms = 0f
+        if (liveVoiceState.visible) {
+            liveVoiceState = VoiceUiState(visible = false, lanBridgeUrl = preferredRemoteUrl)
+            runCatching { player.volume = savedVolumeBeforeVoice }
+        }
+    }
 
     val drawerFocusRequester = remember { FocusRequester() }
     val drawerGroupFocusRequester = remember { FocusRequester() }
@@ -751,6 +790,11 @@ private fun LiveTvHudScreen(
     }
 
     fun selectAndPlay(channel: LiveChannel) {
+        digitBuffer = ""
+        val prevId = currentChannel?.id
+        if (prevId != null && prevId != channel.id) {
+            previousChannelId = prevId
+        }
         currentChannel = channel
         val ordered = app.liveTvRepository.orderedMirrorsFor(channel)
         activeMirrors = ordered
@@ -789,6 +833,9 @@ private fun LiveTvHudScreen(
 
     LaunchedEffect(stopSignal) {
         if (stopSignal > 0) {
+            dismissLiveVoice()
+            digitBuffer = ""
+            consumedKeyDownCodes.clear()
             tuningJob?.cancel()
             tuningJob = null
         }
@@ -964,11 +1011,23 @@ private fun LiveTvHudScreen(
                     selectAndPlay(intent.channel)
                 }
                 is VoiceIntent.OpenChannelNumber -> {
-                    visibleChannels.firstOrNull { it.number == intent.number }?.let { ch ->
+                    RemoteNumberKeypad.resolveChannelNumber(intent.number, visibleChannels)?.let { ch ->
                         toastMessage = "Giọng nói: Kênh ${ch.number} · ${ch.name}"
                         drawerVisible = false
                         selectAndPlay(ch)
                     }
+                }
+                VoiceIntent.OpenXsmbLottery -> {
+                    liveContext.startActivity(MainActivity.createOpenXsmbIntent(liveContext))
+                    onExitToHome()
+                }
+                VoiceIntent.OpenWeather -> {
+                    liveContext.startActivity(MainActivity.createOpenWeatherIntent(liveContext))
+                    onExitToHome()
+                }
+                VoiceIntent.OpenFamilyGlance -> {
+                    liveContext.startActivity(MainActivity.createOpenFamilyDailyIntent(liveContext))
+                    onExitToHome()
                 }
                 is VoiceIntent.ChannelStep -> zapRelative(intent.delta)
                 is VoiceIntent.VolumeStep -> onVolumeStep(intent.delta)
@@ -1004,18 +1063,237 @@ private fun LiveTvHudScreen(
         }
     }
 
-    LaunchedEffect(digitBuffer) {
-        if (digitBuffer.isNotEmpty()) {
-            delay(1_100L)
-            val num = digitBuffer.toIntOrNull()
-            digitBuffer = ""
-            if (num != null && num > 0) {
-                val match = visibleChannels.firstOrNull { it.number == num }
+    val latestVisibleChannels by rememberUpdatedState(visibleChannels)
+
+    fun executeLiveVoiceIntent(intent: VoiceIntent, rawTranscript: String = "") {
+        if (liveVoiceExecutionHandled) return
+        liveVoiceExecutionHandled = true
+        dismissLiveVoice()
+        when (intent) {
+            is VoiceIntent.OpenChannel -> {
+                toastMessage = "Giọng nói: Mở ${intent.channel.name}"
+                drawerVisible = false
+                selectAndPlay(intent.channel)
+            }
+            is VoiceIntent.OpenChannelNumber -> {
+                val match = RemoteNumberKeypad.resolveChannelNumber(intent.number, latestVisibleChannels)
                 if (match != null) {
+                    toastMessage = "Giọng nói: Kênh ${match.number} · ${match.name}"
+                    drawerVisible = false
                     selectAndPlay(match)
                 } else {
-                    toastMessage = "Không có kênh số $num"
+                    toastMessage = "Không có kênh số ${intent.number}"
                 }
+            }
+            is VoiceIntent.ChannelStep -> zapRelative(intent.delta)
+            is VoiceIntent.VolumeStep -> onVolumeStep(intent.delta)
+            VoiceIntent.GoHome -> onExitToHome()
+            VoiceIntent.OpenXsmbLottery -> {
+                onStopPlayback()
+                liveContext.startActivity(MainActivity.createOpenXsmbIntent(liveContext))
+                onExitToHome()
+            }
+            VoiceIntent.OpenWeather -> {
+                onStopPlayback()
+                liveContext.startActivity(MainActivity.createOpenWeatherIntent(liveContext))
+                onExitToHome()
+            }
+            VoiceIntent.OpenFamilyGlance -> {
+                onStopPlayback()
+                liveContext.startActivity(MainActivity.createOpenFamilyDailyIntent(liveContext))
+                onExitToHome()
+            }
+            is VoiceIntent.LaunchApp -> {
+                onStopPlayback()
+                runCatching {
+                    val launchIntent = liveContext.packageManager.getLeanbackLaunchIntentForPackage(intent.packageName)
+                        ?: liveContext.packageManager.getLaunchIntentForPackage(intent.packageName)
+                    if (launchIntent != null) liveContext.startActivity(launchIntent)
+                }
+                onExitToHome()
+            }
+            else -> {
+                val lower = rawTranscript.lowercase()
+                when {
+                    lower.contains("tắt nâng nét") || lower.contains("tat nang net") ->
+                        applyLiveUpscaleSelection(VideoUpscaleMode.OFF, "Giọng nói")
+                    lower.contains("thể thao") && (lower.contains("nét") || lower.contains("2k")) ->
+                        applyLiveUpscaleSelection(VideoUpscaleMode.SPORT_2K, "Giọng nói")
+                    lower.contains("2k") || lower.contains("siêu nét") || lower.contains("sieu net") ->
+                        applyLiveUpscaleSelection(VideoUpscaleMode.QHD_2K, "Giọng nói")
+                    lower.contains("1080") || lower.contains("nâng nét") || lower.contains("nang net") ->
+                        applyLiveUpscaleSelection(VideoUpscaleMode.FHD_1080P, "Giọng nói")
+                    else -> {
+                        toastMessage = "Chưa hỗ trợ lệnh “$rawTranscript” khi đang xem TV"
+                    }
+                }
+            }
+        }
+    }
+
+    fun handleLiveVoiceTranscript(transcript: String, sessionSeq: Int) {
+        if (sessionSeq != liveVoiceSessionSeq || !liveVoiceState.visible) return
+        val parsed = VietnameseIntentParser.parse(
+            rawTranscript = transcript,
+            channels = latestAllChannels,
+            installedApps = emptyList()
+        )
+        val (badge, title) = when (parsed) {
+            is VoiceIntent.OpenChannel -> "TRUYỀN HÌNH" to "Mở kênh ${parsed.channel.name}"
+            is VoiceIntent.OpenChannelNumber -> "TRUYỀN HÌNH" to "Mở kênh số ${parsed.number}"
+            VoiceIntent.OpenXsmbLottery -> "XỔ SỐ MIỀN BẮC" to "Mở Kết quả Xổ Số Miền Bắc"
+            VoiceIntent.OpenWeather -> "THỜI TIẾT" to "Mở Dự báo Thời tiết 5 ngày"
+            VoiceIntent.OpenFamilyGlance -> "TIỆN ÍCH GIA ĐÌNH" to "Mở Lịch Âm · Giá Vàng · Xăng Dầu"
+            is VoiceIntent.ChannelStep -> "ĐIỀU KHIỂN" to if (parsed.delta > 0) "Chuyển kênh tiếp theo" else "Quay lại kênh trước"
+            is VoiceIntent.VolumeStep -> "ÂM LƯỢNG" to when {
+                parsed.delta > 0 -> "Tăng âm lượng"
+                parsed.delta < 0 -> "Giảm âm lượng"
+                else -> "Tắt / Bật tiếng"
+            }
+            VoiceIntent.GoHome -> "TRANG CHỦ" to "Về màn hình chính BMK TV"
+            is VoiceIntent.LaunchApp -> "ỨNG DỤNG" to "Mở ${parsed.label}"
+            else -> "GIỌNG NÓI" to transcript
+        }
+        liveVoiceState = liveVoiceState.copy(
+            visible = true,
+            isListening = false,
+            finalText = transcript,
+            errorText = null,
+            matchedIntent = parsed,
+            matchedBadge = badge,
+            matchedTitle = title,
+            matchedSubtitle = "Tự thực thi ngay (hoặc bấm OK)"
+        )
+        liveVoiceAutoJob?.cancel()
+        liveVoiceAutoJob = scope.launch {
+            delay(550L)
+            if (sessionSeq == liveVoiceSessionSeq) {
+                executeLiveVoiceIntent(parsed, transcript)
+            }
+        }
+    }
+
+    var activeRecognizerSeq by remember { mutableIntStateOf(0) }
+    val liveVoiceRecognizer = remember(liveContext) {
+        TvVoiceRecognizer(
+            context = liveContext,
+            onReady = {
+                if (activeRecognizerSeq == liveVoiceSessionSeq && liveVoiceState.visible) {
+                    liveVoiceState = liveVoiceState.copy(
+                        isListening = true,
+                        errorText = null,
+                        statusHint = "Nói “Bật VTV3”, “Xổ số miền Bắc”, “Kênh tiếp”…"
+                    )
+                }
+            },
+            onRmsChanged = { lvl ->
+                if (activeRecognizerSeq == liveVoiceSessionSeq && liveVoiceState.visible) {
+                    liveVoiceRms = lvl
+                }
+            },
+            onPartial = { p ->
+                if (activeRecognizerSeq == liveVoiceSessionSeq && liveVoiceState.visible) {
+                    liveVoiceState = liveVoiceState.copy(partialText = p)
+                }
+            },
+            onResult = { txt -> handleLiveVoiceTranscript(txt, activeRecognizerSeq) },
+            onError = { err ->
+                if (activeRecognizerSeq == liveVoiceSessionSeq && liveVoiceState.visible) {
+                    liveVoiceRms = 0f
+                    runCatching { player.volume = savedVolumeBeforeVoice }
+                    liveVoiceState = liveVoiceState.copy(
+                        isListening = false,
+                        errorText = err,
+                        audioLevel = 0f
+                    )
+                }
+            }
+        ).also { liveVoiceRecognizerRef = it }
+    }
+
+    DisposableEffect(liveVoiceRecognizer) {
+        onDispose {
+            liveVoiceSessionSeq++
+            liveVoiceAutoJob?.cancel()
+            liveVoiceRecognizer.stopListening()
+            runCatching { player.volume = savedVolumeBeforeVoice }
+        }
+    }
+
+    fun openLiveVoiceOverlay() {
+        digitBuffer = ""
+        drawerVisible = false
+        liveVoiceAutoJob?.cancel()
+        liveVoiceExecutionHandled = false
+        val hasAudioPerm = ContextCompat.checkSelfPermission(
+            liveContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!liveVoiceState.visible) {
+            savedVolumeBeforeVoice = runCatching { player.volume }.getOrDefault(1f)
+        }
+        val nextSeq = liveVoiceSessionSeq + 1
+        liveVoiceSessionSeq = nextSeq
+        activeRecognizerSeq = nextSeq
+        if (!hasAudioPerm) {
+            liveVoiceState = VoiceUiState(
+                visible = true,
+                isListening = false,
+                errorText = "Chưa cấp quyền Micro (RECORD_AUDIO). Hãy cấp quyền trên màn hình chính hoặc dùng Mic điện thoại qua mã QR!",
+                lanBridgeUrl = preferredRemoteUrl
+            )
+            return
+        }
+        runCatching { player.volume = 0f }
+        liveVoiceState = VoiceUiState(
+            visible = true,
+            isListening = true,
+            lanBridgeUrl = preferredRemoteUrl
+        )
+        liveVoiceRecognizer.startListening()
+    }
+
+    fun recallPreviousChannel() {
+        digitBuffer = ""
+        val prev = previousChannelId?.let { pid -> latestVisibleChannels.firstOrNull { it.id == pid } }
+        if (prev != null) {
+            drawerVisible = false
+            selectAndPlay(prev)
+        } else {
+            toastMessage = "Chưa có kênh vừa xem trước đó"
+        }
+    }
+
+    fun commitLiveDigitBuffer(raw: String) {
+        if (raw.isEmpty()) return
+        digitBuffer = ""
+        if (raw == "0") {
+            recallPreviousChannel()
+            return
+        }
+        val channelsNow = latestVisibleChannels
+        if (channelsNow.isEmpty()) {
+            toastMessage = "Đang tải danh sách kênh..."
+            return
+        }
+        val num = raw.toIntOrNull()
+        if (num != null && num > 0) {
+            val match = RemoteNumberKeypad.resolveChannelNumber(num, channelsNow)
+            if (match != null) {
+                drawerVisible = false
+                selectAndPlay(match)
+            } else {
+                toastMessage = "Không có kênh số $num"
+            }
+        }
+    }
+
+    LaunchedEffect(digitBuffer) {
+        if (digitBuffer.isNotEmpty()) {
+            val snapshot = digitBuffer
+            delay(RemoteNumberKeypad.commitDelayMs(snapshot))
+            if (digitBuffer == snapshot) {
+                commitLiveDigitBuffer(snapshot)
             }
         }
     }
@@ -1120,14 +1398,82 @@ private fun LiveTvHudScreen(
         }
     }
 
-    LaunchedEffect(drawerVisible, currentChannel, visibleChannels, activeMirrors, activeMirrorIdx) {
+    LaunchedEffect(drawerVisible, currentChannel, visibleChannels, activeMirrors, activeMirrorIdx, digitBuffer, previousChannelId, liveVoiceState.visible) {
         onRegisterKeyHandler { event ->
-            if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
             val code = event.keyCode
+            if (event.action == KeyEvent.ACTION_UP) {
+                return@onRegisterKeyHandler consumedKeyDownCodes.remove(code)
+            }
+            if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
+            if (event.repeatCount > 0 && code in consumedKeyDownCodes) {
+                return@onRegisterKeyHandler true
+            }
 
-            if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && !drawerVisible) {
-                val digit = code - KeyEvent.KEYCODE_0
-                if (digitBuffer.length < 3) digitBuffer += digit.toString()
+            if (code == KeyEvent.KEYCODE_SEARCH ||
+                code == KeyEvent.KEYCODE_VOICE_ASSIST ||
+                code == KeyEvent.KEYCODE_ASSIST
+            ) {
+                if (event.repeatCount == 0) {
+                    openLiveVoiceOverlay()
+                }
+                consumedKeyDownCodes.add(code)
+                return@onRegisterKeyHandler true
+            }
+
+            if (liveVoiceState.visible) {
+                if (RemoteNumberKeypad.isCancelKey(code)) {
+                    if (event.repeatCount == 0) dismissLiveVoice()
+                    consumedKeyDownCodes.add(code)
+                    return@onRegisterKeyHandler true
+                }
+                if (RemoteNumberKeypad.isCommitKey(code)) {
+                    if (event.repeatCount == 0) {
+                        val matched = liveVoiceState.matchedIntent
+                        if (matched != null) {
+                            executeLiveVoiceIntent(matched, liveVoiceState.finalText)
+                        } else if (!liveVoiceState.isListening) {
+                            openLiveVoiceOverlay()
+                        }
+                    }
+                    consumedKeyDownCodes.add(code)
+                    return@onRegisterKeyHandler true
+                }
+                // Consume all stray D-pad / number keys while Voice overlay is active!
+                consumedKeyDownCodes.add(code)
+                return@onRegisterKeyHandler true
+            }
+
+            val digit = RemoteNumberKeypad.extractDigit(code)
+            if (digit != null) {
+                if (event.repeatCount == 0) {
+                    digitBuffer = RemoteNumberKeypad.appendDigit(digitBuffer, digit)
+                }
+                consumedKeyDownCodes.add(code)
+                return@onRegisterKeyHandler true
+            }
+
+            if (digitBuffer.isNotEmpty()) {
+                if (RemoteNumberKeypad.isCommitKey(code)) {
+                    if (event.repeatCount == 0) {
+                        commitLiveDigitBuffer(digitBuffer)
+                    }
+                    consumedKeyDownCodes.add(code)
+                    return@onRegisterKeyHandler true
+                }
+                if (RemoteNumberKeypad.isCancelKey(code)) {
+                    if (event.repeatCount == 0) {
+                        digitBuffer = ""
+                    }
+                    consumedKeyDownCodes.add(code)
+                    return@onRegisterKeyHandler true
+                }
+            }
+
+            if (RemoteNumberKeypad.isLastChannelKey(code)) {
+                if (event.repeatCount == 0) {
+                    recallPreviousChannel()
+                }
+                consumedKeyDownCodes.add(code)
                 return@onRegisterKeyHandler true
             }
 
@@ -1289,31 +1635,21 @@ private fun LiveTvHudScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (digitBuffer.isNotEmpty()) {
-                val preview = visibleChannels.firstOrNull { it.number == digitBuffer.toIntOrNull() }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(CinemaGlassStrong)
-                        .border(0.75.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = digitBuffer.padStart(2, '0'),
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    if (preview != null) {
-                        Text(
-                            text = preview.name,
-                            color = CinemaTextSecondary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                val isZero = digitBuffer == "0"
+                val preview = if (isZero) {
+                    null
+                } else {
+                    digitBuffer.toIntOrNull()?.let { n ->
+                        RemoteNumberKeypad.resolveChannelNumber(n, visibleChannels)
                     }
                 }
+                val prevName = previousChannelId?.let { pid -> visibleChannels.firstOrNull { it.id == pid }?.name }
+                ChannelDialOsd(
+                    digitBuffer = digitBuffer,
+                    matchedChannel = preview,
+                    isRecallZero = isZero,
+                    recallLabel = if (prevName != null) "Quay lại $prevName" else "Quay lại kênh vừa xem"
+                )
             }
 
             if (toastMessage != null) {
@@ -1950,6 +2286,16 @@ private fun LiveTvHudScreen(
                 }
             }
         }
+
+        VoiceCommandOverlay(
+            state = liveVoiceState,
+            audioLevelProvider = { liveVoiceRms },
+            onRetryListen = { openLiveVoiceOverlay() },
+            onExecuteMatchedNow = {
+                liveVoiceState.matchedIntent?.let { executeLiveVoiceIntent(it, liveVoiceState.finalText) }
+            },
+            onDismiss = { dismissLiveVoice() }
+        )
     }
 }
 

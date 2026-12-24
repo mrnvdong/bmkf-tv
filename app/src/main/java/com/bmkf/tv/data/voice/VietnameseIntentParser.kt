@@ -29,6 +29,35 @@ object VietnameseIntentParser {
             """)\b"""
     )
 
+    private val XSMB_LOTTERY_REGEX = Regex(
+        """\b(""" +
+            """xo\s+so|so\s+xo|xsmb|kqxs|ket\s+qua\s+xo\s+so|ket\s+qua\s+so\s+xo|""" +
+            """lo\s+to\s+mien\s+bac|de\s+hom\s+nay|so\s+de\s+hom\s+nay|""" +
+            """de\s+ve\s+(?:con\s+gi|bao\s+nhieu|so\s+may|may)|""" +
+            """giai\s+dac\s+biet|quay\s+thuong\s+xo\s+so""" +
+            """)\b"""
+    )
+
+    private val WEATHER_REGEX = Regex(
+        """\b(""" +
+            """thoi\s+tiet|du\s+bao\s+thoi\s+tiet|nhiet\s+do|""" +
+            """troi\s+co\s+mua|hom\s+nay\s+co\s+mua|ngay\s+mai\s+co\s+mua|""" +
+            """co\s+mua\s+khong|bao\s+nhieu\s+do""" +
+            """)\b"""
+    )
+
+    private val WEATHER_MEDIA_GUARD_REGEX = Regex("""\b(phim|tap|bo|trailer|bai\s+hat|nhac|ca\s+khuc|mv|video|karaoke)\b""")
+
+    private fun isWeatherQuery(normalized: String): Boolean {
+        if (WEATHER_MEDIA_GUARD_REGEX.containsMatchIn(normalized)) return false
+        return WEATHER_REGEX.containsMatchIn(normalized)
+    }
+
+    private fun isXsmbLotteryQuery(normalized: String): Boolean {
+        if (MOVIE_GUARD_REGEX.containsMatchIn(normalized)) return false
+        return XSMB_LOTTERY_REGEX.containsMatchIn(normalized)
+    }
+
     private fun isFamilyDailyQuery(normalized: String): Boolean {
         if (MOVIE_GUARD_REGEX.containsMatchIn(normalized)) return false
         return FAMILY_DAILY_REGEX.containsMatchIn(normalized)
@@ -96,6 +125,12 @@ object VietnameseIntentParser {
         }
         if (normalized in setOf("cai dat ung dung", "cai dat bmk", "mo cai dat bmk")) {
             return VoiceIntent.OpenSettings
+        }
+        if (isWeatherQuery(normalized)) {
+            return VoiceIntent.OpenWeather
+        }
+        if (isXsmbLotteryQuery(normalized)) {
+            return VoiceIntent.OpenXsmbLottery
         }
         if (isFamilyDailyQuery(normalized)) {
             return VoiceIntent.OpenFamilyGlance

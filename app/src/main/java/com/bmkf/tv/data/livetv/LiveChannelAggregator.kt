@@ -255,7 +255,51 @@ object LiveChannelAggregator {
                 mirrors = mirrors
             )
         }
-        return vnSeeds + FreeGlobalSportsCatalog.toLiveChannels(startNumber = vnSeeds.size + 1)
+        val combined = vnSeeds + FreeGlobalSportsCatalog.toLiveChannels(startNumber = vnSeeds.size + 1)
+        return assignCanonicalNumbers(combined)
+    }
+
+    /**
+     * Canonical national channel numbers reserved for elderly-friendly remote keypad dialing:
+     * `1 = VTV1`, `2 = VTV2`, ..., `9 = VTV9`, `10 = VTV10 (VTV Cần Thơ)`.
+     */
+    val PINNED_NATIONAL_NUMBERS: Map<String, Int> = mapOf(
+        "vtv1" to 1,
+        "vtv2" to 2,
+        "vtv3" to 3,
+        "vtv4" to 4,
+        "vtv5" to 5,
+        "vtv6" to 6,
+        "vtv7" to 7,
+        "vtv8" to 8,
+        "vtv9" to 9,
+        "vtv10" to 10
+    )
+
+    /**
+     * Assigns deterministic channel numbers while strictly locking `1..10` to `VTV1..VTV10`.
+     * All other channels are numbered sequentially from `11` onward (or from `1` if the list has no pinned VTV channels).
+     */
+    fun assignCanonicalNumbers(channels: List<LiveChannel>): List<LiveChannel> {
+        if (channels.isEmpty()) return emptyList()
+        val pinnedByNum = sortedMapOf<Int, LiveChannel>()
+        val others = ArrayList<LiveChannel>(channels.size)
+        for (ch in channels) {
+            val pinnedNum = if (!ch.isDuplicateContent) PINNED_NATIONAL_NUMBERS[ch.id] else null
+            if (pinnedNum != null && !pinnedByNum.containsKey(pinnedNum)) {
+                pinnedByNum[pinnedNum] = ch.copy(number = pinnedNum)
+            } else {
+                others += ch
+            }
+        }
+        val hasPinnedNational = pinnedByNum.isNotEmpty()
+        var nextNumber = if (hasPinnedNational) 11 else 1
+        val numberedOthers = others.map { ch ->
+            val assigned = nextNumber
+            nextNumber++
+            ch.copy(number = assigned)
+        }
+        return pinnedByNum.values.toList() + numberedOthers
     }
 
     /**
@@ -409,14 +453,14 @@ object LiveChannelAggregator {
             )
         }
 
-        return merged
+        val sorted = merged
             .sortedWith(
                 compareBy<LiveChannel> {
                     VmtTvParser.CURATED_GROUP_ORDER.indexOf(it.curatedGroup).let { idx -> if (idx >= 0) idx else 99 }
                 }.thenBy { channelSortRank(it) }
                     .thenBy { it.name.lowercase() }
             )
-            .mapIndexed { idx, ch -> ch.copy(number = idx + 1) }
+        return assignCanonicalNumbers(sorted)
     }
 
     private val INTERNATIONAL_FLAGSHIP_ORDER = listOf(

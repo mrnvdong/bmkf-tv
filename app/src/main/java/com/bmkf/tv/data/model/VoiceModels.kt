@@ -22,6 +22,8 @@ sealed interface VoiceIntent {
     data object OpenLibrary : VoiceIntent
     data object OpenSettings : VoiceIntent
     data object OpenFamilyGlance : VoiceIntent
+    data object OpenXsmbLottery : VoiceIntent
+    data object OpenWeather : VoiceIntent
     data object CheckOtaUpdate : VoiceIntent
     data class ChannelStep(val delta: Int) : VoiceIntent
     data class VolumeStep(val delta: Int) : VoiceIntent

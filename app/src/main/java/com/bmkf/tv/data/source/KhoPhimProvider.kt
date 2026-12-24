@@ -12,9 +12,12 @@ import com.bmkf.tv.data.model.PagedMovies
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.StreamSource
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -42,7 +45,9 @@ class KhoPhimProvider(
 
     override val sourceId: SourceId = SourceId.KHOPHIM
 
+    @Volatile
     private var cachedGenres: List<GenreItem>? = null
+    @Volatile
     private var cachedPublicPool: List<MovieItem> = emptyList()
 
     private fun apiBase(): String =
@@ -133,7 +138,7 @@ class KhoPhimProvider(
             else -> "${webBase()}/phim-moi?page=$page"
         }
         val html = HttpClient.getString(webUrl)
-        val items = parsePublicListHtml(html)
+        val items = withContext(Dispatchers.Default) { parsePublicListHtml(html) }
         if (items.isNotEmpty() && cachedPublicPool.size < 180) {
             cachedPublicPool = (cachedPublicPool + items).distinctBy { it.id }
         }
@@ -204,7 +209,7 @@ class KhoPhimProvider(
         }
 
         val html = HttpClient.getString("${webBase()}/phim/$slug")
-        return parsePublicDetailHtml(html, slug)
+        return withContext(Dispatchers.Default) { parsePublicDetailHtml(html, slug) }
     }
 
     override suspend fun resolveStream(episode: EpisodeItem, detail: MovieDetail): List<StreamSource> {
@@ -413,24 +418,25 @@ class KhoPhimProvider(
 
     internal fun parsePublicListHtml(html: String): List<MovieItem> {
         val seen = LinkedHashMap<String, MovieItem>()
-        PUBLIC_LI_CARD_REGEX.findAll(html).forEach { m ->
-            val slug = m.groupValues[1].trim('/')
-            if (slug.isBlank() || seen.containsKey(slug)) return@forEach
-            val body = m.groupValues[2]
+        SafeRegex.forEachMatch(PUBLIC_LI_CARD_REGEX, html) { m ->
+            val slug = SafeRegex.group(m, 1).trim('/')
+            if (slug.isBlank() || seen.containsKey(slug)) return@forEachMatch
+            val body = SafeRegex.group(m, 2)
 
-            val rawImg = IMG_SRC_REGEX.find(body)?.groupValues?.getOrNull(1).orEmpty()
+            val rawImg = SafeRegex.findFirstGroup(IMG_SRC_REGEX, body, 1).orEmpty()
             val poster = optimizeTmdbImage(rawImg, isBackdrop = false)
-            val titles = SPAN_TITLE_REGEX.findAll(body)
-                .map { decodeHtmlEntities(it.groupValues[1]) }
-                .filter { it.isNotBlank() }
-                .toList()
+            val titles = ArrayList<String>(2)
+            SafeRegex.forEachMatch(SPAN_TITLE_REGEX, body) { tm ->
+                val decoded = decodeHtmlEntities(SafeRegex.group(tm, 1))
+                if (decoded.isNotBlank()) titles += decoded
+            }
             val title = titles.getOrNull(0) ?: slug.replace('-', ' ')
             val originTitle = titles.getOrNull(1).orEmpty()
 
-            val year = YEAR_SPAN_REGEX.find(body)?.groupValues?.getOrNull(1).orEmpty()
+            val year = SafeRegex.findFirstGroup(YEAR_SPAN_REGEX, body, 1).orEmpty()
             val isSeries = body.contains("Phim Bộ", ignoreCase = true)
-            val quality = QUALITY_BADGE_REGEX.find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            val epBadge = EP_BADGE_REGEX.find(body)?.groupValues?.getOrNull(1)?.let(::decodeHtmlEntities).orEmpty()
+            val quality = SafeRegex.findFirstGroup(QUALITY_BADGE_REGEX, body, 1)?.trim().orEmpty()
+            val epBadge = SafeRegex.findFirstGroup(EP_BADGE_REGEX, body, 1)?.let(::decodeHtmlEntities).orEmpty()
 
             seen[slug] = MovieItem(
                 source = SourceId.KHOPHIM,
@@ -456,7 +462,7 @@ class KhoPhimProvider(
     }
 
     internal fun parsePublicDetailHtml(html: String, slug: String): MovieDetail {
-        val title = H1_REGEX.find(html)?.groupValues?.getOrNull(1)?.let(::decodeHtmlEntities)
+        val title = SafeRegex.findFirstGroup(H1_REGEX, html, 1)?.let(::decodeHtmlEntities)
             ?.takeIf { it.isNotBlank() } ?: slug.replace('-', ' ')
         val originTitle = extractMetaField(html, "Tên gốc")
         val year = extractMetaField(html, "Năm")
@@ -464,10 +470,14 @@ class KhoPhimProvider(
         val status = extractMetaField(html, "Trạng thái")
         val epTotal = extractMetaField(html, "Số tập")
         val runtime = extractMetaField(html, "Thời lượng")
-        val description = META_DESC_REGEX.find(html)?.groupValues?.getOrNull(1)
+        val description = SafeRegex.findFirstGroup(META_DESC_REGEX, html, 1)
             ?.let(::decodeHtmlEntities).orEmpty()
 
-        val images = MEDIA_IMG_REGEX.findAll(html).map { it.value }.distinct().toList()
+        val images = ArrayList<String>(4)
+        SafeRegex.forEachMatch(MEDIA_IMG_REGEX, html) { im ->
+            val u = SafeRegex.group(im, 0)
+            if (u.isNotEmpty() && u !in images) images += u
+        }
         val backdrop = optimizeTmdbImage(images.getOrNull(0).orEmpty(), isBackdrop = true)
         val poster = optimizeTmdbImage(images.getOrNull(1) ?: images.getOrNull(0).orEmpty(), isBackdrop = false)
 
@@ -478,10 +488,10 @@ class KhoPhimProvider(
             .replace("\\u0026", "&")
             .replace("&amp;", "&")
         val episodes = mutableListOf<EpisodeItem>()
-        val epsArrayMatch = RSC_EPISODES_REGEX.find(unescaped)
-        if (epsArrayMatch != null) {
+        val epsArrayJson = SafeRegex.findFirstGroup(RSC_EPISODES_REGEX, unescaped, 1)
+        if (!epsArrayJson.isNullOrBlank()) {
             runCatching {
-                val arr = HttpClient.json.parseToJsonElement(epsArrayMatch.groupValues[1]).jsonArray
+                val arr = HttpClient.json.parseToJsonElement(epsArrayJson).jsonArray
                 arr.forEachIndexed { idx, elem ->
                     val obj = elem as? JsonObject ?: return@forEachIndexed
                     val epId = obj["id"]?.jsonPrimitive?.contentOrNull ?: "ep_${idx + 1}"
@@ -506,7 +516,7 @@ class KhoPhimProvider(
 
         // Fallback to <iframe src="...embed/..."> if RSC format ever shifts
         if (episodes.isEmpty()) {
-            IFRAME_EMBED_REGEX.find(unescaped)?.groupValues?.getOrNull(1)?.let { iframeUrl ->
+            SafeRegex.findFirstGroup(IFRAME_EMBED_REGEX, unescaped, 1)?.let { iframeUrl ->
                 episodes += EpisodeItem(
                     id = "ep_1",
                     name = "Full",
@@ -547,8 +557,10 @@ class KhoPhimProvider(
     }
 
     private fun extractMetaField(html: String, label: String): String {
-        val regex = Regex("${Regex.escape(label)}</[^>]+>\\s*<[^>]+>([^<]+)<")
-        return regex.find(html)?.groupValues?.getOrNull(1)?.let(::decodeHtmlEntities).orEmpty()
+        val regex = META_FIELD_REGEXES.getOrPut(label) {
+            Regex("${Regex.escape(label)}</[^>]+>\\s*<[^>]+>([^<]+)<")
+        }
+        return SafeRegex.findFirstGroup(regex, html, 1)?.let(::decodeHtmlEntities).orEmpty()
     }
 
     private fun optimizeTmdbImage(url: String, isBackdrop: Boolean): String {
@@ -590,6 +602,7 @@ class KhoPhimProvider(
         private val RSC_EPISODES_REGEX = Regex(""""episodes"\s*:\s*(\[\{[\s\S]*?\}\])""")
         private val IFRAME_EMBED_REGEX = Regex("""<iframe[^>]+src="(https?://[^"]+/embed/[^"]+)"""", RegexOption.IGNORE_CASE)
         private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val META_FIELD_REGEXES = java.util.concurrent.ConcurrentHashMap<String, Regex>()
 
         private val DEFAULT_GENRES = listOf(
             GenreItem("hanh-dong", "Hành Động"),

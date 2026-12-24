@@ -119,7 +119,7 @@ class AppUpdateManager(
     private var awaitingPermissionResume = false
 
     @Volatile
-    private var lastAutoCheckEpochMs = 0L
+    private var lastAutoCheckEpochMs = System.currentTimeMillis()
 
     private val _phase = MutableStateFlow<OtaPhase>(OtaPhase.Idle)
     val phase: StateFlow<OtaPhase> = _phase.asStateFlow()

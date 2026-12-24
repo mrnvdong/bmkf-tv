@@ -6,6 +6,7 @@ import com.bmkf.tv.data.model.MediaType
 import com.bmkf.tv.data.model.MovieItem
 import com.bmkf.tv.data.model.SubtitleTrack
 import com.bmkf.tv.data.network.HttpClient
+import com.bmkf.tv.data.network.SafeRegex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1067,12 +1068,11 @@ object AiSubtitleEngine {
         }
 
         val markerRegex = Regex("""\[\[\s*#\s*(\d+)\s*#\s*]]\s*([\s\S]*?)(?=\[\[\s*#\s*\d+\s*#\s*]]|$)""")
-        for (m in markerRegex.findAll(fullText)) {
-            val pos = m.groupValues[1].toIntOrNull() ?: continue
+        val pipeNewlineRegex = Regex("""\s*\|\|\|\s*""")
+        SafeRegex.forEachMatch(markerRegex, fullText) { m ->
+            val pos = SafeRegex.group(m, 1).toIntOrNull() ?: return@forEachMatch
             if (pos in batch.indices) {
-                val cleaned = m.groupValues[2]
-                    .replace(Regex("""\s*\|\|\|\s*"""), "\n")
-                    .trim()
+                val cleaned = pipeNewlineRegex.replace(SafeRegex.group(m, 2), "\n").trim()
                 if (cleaned.isNotEmpty()) {
                     out[batch[pos].first] = cleaned
                 }
