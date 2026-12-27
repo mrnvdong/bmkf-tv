@@ -193,6 +193,7 @@ fun NetworkDiagnosticsDialog(
         listOf(
             "gv" to "Gà Vàng BLV",
             "sb" to "Sút Bóng HD",
+            "sx" to "SportXZ HD",
             "xc" to "Xôi Chè · SportzX",
             "cl" to "Cola TV",
             "xl" to "Xôi Lạc BLV"
