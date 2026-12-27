@@ -143,6 +143,34 @@ class AiSubtitleController(
 
     fun hasLoadedExternalCues(): Boolean = synchronized(cuesLock) { cues.isNotEmpty() }
 
+    fun getLatestEmbeddedViText(): String = latestEmbeddedViText
+
+    fun getActiveCueAt(positionMs: Long): TimedSubtitleCue? {
+        val snapshot = synchronized(cuesLock) { cues }
+        if (snapshot.isEmpty()) return null
+        return AiSubtitleEngine.findCueAt(snapshot, positionMs)
+    }
+
+    fun getUpcomingVietnameseCues(
+        positionMs: Long,
+        lookaheadMs: Long = 50_000L,
+        maxCount: Int = 8
+    ): List<TimedSubtitleCue> {
+        val snapshot = synchronized(cuesLock) { cues }
+        if (snapshot.isEmpty() || maxCount <= 0) return emptyList()
+        val endBound = positionMs + lookaheadMs.coerceAtLeast(5_000L)
+        val out = ArrayList<TimedSubtitleCue>(maxCount)
+        for (cue in snapshot) {
+            if (cue.endMs < positionMs - 250L) continue
+            if (cue.startMs > endBound) break
+            if (cue.viText.isNotBlank()) {
+                out.add(cue)
+                if (out.size >= maxCount) break
+            }
+        }
+        return out
+    }
+
     /**
      * O(log N) binary lookup for the active subtitle cue at [positionMs] (<0.002ms per tick).
      */

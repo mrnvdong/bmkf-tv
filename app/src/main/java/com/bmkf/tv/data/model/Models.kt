@@ -321,6 +321,42 @@ enum class DialogueBoostMode(
 
 @Immutable
 @Serializable
+enum class AiDubbingMode(
+    val label: String,
+    val shortBadge: String,
+    val relayVoice: String
+) {
+    OFF("Tắt thuyết minh", "", ""),
+    MALE("Nam trầm (Thuyết minh)", "TM NAM", "male"),
+    FEMALE("Nữ truyền cảm", "TM NỮ", "female"),
+    DUAL_AUTO("2 giọng tự phân vai Nam·Nữ", "TM 2 GIỌNG", "auto");
+
+    fun next(): AiDubbingMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
+@Immutable
+@Serializable
+enum class AiDubbingDuckLevel(
+    val label: String,
+    val duckVolume: Float
+) {
+    LOW("Rất nhỏ (15%)", 0.15f),
+    CINEMA("Chuẩn rạp (25%)", 0.25f),
+    BALANCED("Vừa nghe (40%)", 0.40f);
+
+    fun next(): AiDubbingDuckLevel {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
+const val DEFAULT_DUB_RELAY_URL = "http://192.168.1.33:8791"
+
+@Immutable
+@Serializable
 enum class HomeGoldPreference(val label: String) {
     SJC("Vàng miếng SJC"),
     RING_9999("Vàng nhẫn 9999");
@@ -447,6 +483,9 @@ data class AppSettings(
     val skippedUpdateVersionCode: Int = 0,
     val aiAutoTranslateSubtitles: Boolean = true,
     val defaultDialogueBoostMode: DialogueBoostMode = DialogueBoostMode.OFF,
+    val defaultAiDubbingMode: AiDubbingMode = AiDubbingMode.OFF,
+    val aiDubbingDuckLevel: AiDubbingDuckLevel = AiDubbingDuckLevel.CINEMA,
+    val dubRelayUrl: String = DEFAULT_DUB_RELAY_URL,
     val watchSyncCode: String = "",
     val lastWatchSyncEpochMs: Long = 0L,
     val showFamilyGlanceBar: Boolean = true,

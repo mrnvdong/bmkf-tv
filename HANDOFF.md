@@ -1,35 +1,31 @@
-# HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói & AI Dịch Phụ đề Việt)
+# HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói, AI Dịch Phụ đề & Thuyết minh AI)
 
 ## 1. Trạng thái hiện tại
-- **Ngày cập nhật:** `2026-12-24` — **Phiên bản:** `v4.6.0` (`versionCode = 34`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
-- **Build, Test & Unslop Audit (`colab-build-guard` RAM-capped + dọn sạch daemon):**
-  - `unslop-anything/scripts/detect.js` (`--platform mobile --json`): **`0` phát hiện (`exit 0`, 91 files)**.
-  - **100% Unit Tests PASSED** (bổ sung `SafeRegexAndStabilityTest`, `RemoteNumberKeypadTest`, `XsmbLotteryTest`, `WeatherAndTizenTubeTest`) + `lintVitalRelease` sạch `0` lỗi + R8 `assembleRelease` → **`/Users/dongnv/Downloads/BMKF-TV.apk`** & **[bmkf-tv-v4.6.0-release.apk](file:///Users/dongnv/Downloads/BMKF/dist_builds/bmkf-tv-v4.6.0-release.apk)** (`4.8 MB`, ký key Mac `fc875114...`, SHA-256 `2065170b4264df878db65a424944f740e7be0a882549186347826bdcaa6859ab`).
-- **Triển khai & Đo thực tế trên VINATV 4K (`192.168.1.31:5555`, Android 9, 2 GB RAM):**
-  - Đã cài live cả **BMKF TV `v4.6.0`** (`-m speed-profile`) lẫn **BMK TV Home `v3.5.6`** (`-m speed`), `0` crash trong `logcat`.
-  - **Hiệu năng RAM Android 9 đo trực tiếp (`dumpsys meminfo com.bmkf.tv`):** `Native Heap = 65.0 MB`, `TOTAL PSS = 99.7 MB` (diệt sạch đỉnh `704 MB` do `Regex.findAll()` trước đây!).
+- **Cập nhật:** `2026-12-27` — **Phiên bản:** `v4.7.0` (`versionCode = 35`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
+- **Kiểm thử & Build:**
+  - `unslop-anything` mobile audit (`TvPlayerActivity.kt`, `SettingsScreen.kt`): **`0` findings (`exit 0`)**.
+  - Android 9 safety greps: **`0` `Regex.findAll()`**, **`0` `Modifier.blur()`**.
+  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34`): **`./gradlew testDebugUnitTest assembleDebug` BUILD SUCCESSFUL (100% PASS gồm `AiDubbingEngineTest`)**.
+  - **Cần ký bản Release & cài TV từ Mac** (do release keystore `fc875114...` chỉ lưu trên Mac và VINATV 4K đang tắt).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
 
-## 2. Đã hoàn thành (`v4.6.0` — Đồng bộ 100% tính năng & bản vá `v3.5.3–v3.5.6` từ BMK TV Home)
-1. **Chống tràn Native Heap & ANR Android 9 (`SafeRegex.kt`, `BmkfTvApp.kt`, toàn bộ parser HTML/RSS/Subtitle):**
-   - Thay sạch 100% `Regex.findAll()` (`0` lệnh gọi còn lại trong toàn app), đẩy toàn bộ parser/flow nặng ra `Dispatchers.IO`, giãn khởi động nguội 3 tầng (`0ms` cache đĩa → `2.5s` sync/playlist → `5.5–8.3s` 4 kho tiện ích → `12s` EPG XMLTV).
-2. **Bàn phím số cho người lớn tuổi (`RemoteNumberKeypad.kt`, `LiveChannelAggregator.kt`, `LiveTvActivity.kt`, `AppNavigation.kt`):**
-   - Khóa cứng `1=VTV1 .. 10=VTV10`, phím `0` quay lại kênh vừa xem, hỗ trợ `KEYCODE_0..9` + `NUMPAD_0..9` + `CH±` + OSD `40sp` ngay từ Trang chủ lẫn Live TV.
-3. **Giọng nói Remote trong cả Live TV & Sửa lỗi P0 hậu kiểm (`TvVoiceRecognizer.kt`, `VietnameseIntentParser.kt`, `MainActivity.kt`, `AppNavigation.kt`):**
-   - Allowlist dịch vụ nhận diện Google chính chủ (`Katniss`, `TTS`, `GoogleQuickSearchBox`, `AS`), tích hợp `VoiceCommandOverlay` thẳng trong `LiveTvActivity` (tự giảm/khôi phục âm lượng TV).
-   - Vá lỗi P0: `handleRecognizedTranscript` đọc StateFlow kênh sống (hết closure rỗng lúc cold-boot), thêm `voiceSessionId` chặn callback trễ, `quickPlayJob` + `quickPlayGen` chống double-launch, hợp nhất `goHome()` + chuyển 3 bảng tiện ích sang in-Activity overlay (`zIndex=24f`, cùng Window với `MainActivity`) để nút HOME cứng/Voice/Remote điện thoại ăn 100% và trả focus về đúng ô khi đóng.
-4. **Thanh Tiện ích 3 Ô + Bảng XSMB 27 giải + Dự báo Thời tiết 5 ngày (`XsmbLotteryRepository.kt`, `XsmbLotteryDialog.kt`, `WeatherForecastRepository.kt`, `WeatherForecastDialog.kt`, `FamilyDailyGlanceComponents.kt`):**
-   - Thanh Trang chủ 3 ô chữ lớn không cắt: `Âm Lịch/SJC/Xăng` (55%) | `Thời tiết 10 tỉnh/thành VN` (25%) | `Xổ Số Miền Bắc · ĐB` (20%). Mở bằng 1 chạm hoặc giọng nói (*"xổ số miền bắc"*, *"dự báo thời tiết"*, có guard chống nhầm phim/bài hát).
-5. **Kệ #1 Bóng đá + SportzX & Kệ #2 Video Gợi Ý TizenTube (`HomeScreen.kt`, `TizenTubeSuggestRepository.kt`, `AndroidManifest.xml`):**
-   - Kệ Bóng đá trực tiếp đưa lên đầu kèm thẻ 1 chạm **`Mở SportzX Live`** (`com.sportzx.live`) và **`Xem tất cả Thể thao`**.
-   - Kệ **`TizenTube · Video YouTube Gợi Ý`** (Thời sự VTV24 · Highlight Bóng đá · Nhạc Bolero, chạy tuần tự tiết kiệm RAM 3x + fallback Atom XML), bấm OK mở thẳng không quảng cáo vào **TizenTube Cobalt (`io.gh.reisxd.tizentube.cobalt`)**.
+## 2. Đã hoàn thành (`v4.7.0` — Đồng bộ 100% tính năng Thuyết minh AI tự động với BMK TV Home `v3.5.7`)
+1. **Động cơ Thuyết minh AI tự động (`AiDubbingController.kt`, `AiSubtitleEngine.kt`, `Models.kt`, `AiDubbingEngineTest.kt`):**
+   - 4 chế độ giọng đọc (`Tắt`, `Nam trầm`, `Nữ truyền cảm`, `2 giọng tự phân vai Nam·Nữ` hỗ trợ nhãn `[M]`/`[F]`, tách thoại 2 người theo dấu `-` và đại từ tiếng Việt) + 3 mức hạ tiếng nền (`15%`, `25%`, `40%`).
+   - Kết nối siêu tốc **Note 8 Dubbing LAN (`http://192.168.1.33:8791`, `v1.1.1`)** đọc cuốn chiếu trước `+45s` và tự dự phòng sang Android `TextToSpeech` (`vi-VN`) khi dùng ở TV nhà khác ngoài LAN.
+   - Tối ưu tuyệt đối cho VINATV 4K (Android 9, 2 GB RAM): 1 `MediaPlayer` audio-only (`prepareAsync()`), cache đĩa tối đa `6 MB`, khóa cache FNV-1a chống lẫn thoại giữa các tập, ducking mượt `140ms / 450ms hold / 360ms` kèm watchdog chống kẹt âm lượng.
+2. **Giao diện tvOS Trình phát & Cài đặt (`TvPlayerActivity.kt`, `SettingsScreen.kt`):**
+   - Thêm điều khiển **`Thuyết minh AI tự động`** và **`Âm lượng phim gốc khi thuyết minh`** ngay đầu tab `Phụ đề & Thuyết minh` + nhãn HUD `TM NAM` / `TM NỮ` / `TM 2 GIỌNG`.
+   - Hỗ trợ tự tìm/dịch phụ đề để đọc khi phim chưa có phụ đề Việt, tự tạm tắt trên server đã có Thuyết minh gốc, cho phép ẩn phụ đề chữ mà vẫn nghe thuyết minh AI, và cấu hình mặc định trong `Cài đặt → Phụ đề & AI`.
+- **Cột mốc cũ ổn định (`v4.6.0`):** `SafeRegex.kt` Android 9 (`99.7 MB` PSS), phím số `1..10=VTV1..10` + `0`, Voice Live TV, XSMB 27 giải, Thời tiết 5 ngày, Kệ Bóng đá/SportzX & TizenTube gợi ý.
 
 ## 3. Quyết định đã chốt & Bẫy cần tránh
-- **Build & Daemon Hygiene:** Chạy tuần tự `testDebugUnitTest` → `lintVitalRelease assembleRelease` với `--max-workers=1 --no-daemon -Xmx1536m` qua `~/.local/bin/colab-build-guard`, ký key Mac `fc875114...`, giữ repo `mrnvdong/bmkf-tv` `--private`.
-- **Android 9 TV (`Mali-470 MP`, 2 GB RAM) invariants:** Cấm `Modifier.blur()`; cấm `Regex.findAll()`; bảng toàn màn hình render in-Activity overlay cùng Window; tất cả refresh repository chạy trên `appScope` + `try/finally`.
+- **Thuyết minh AI:** Chỉ dùng 1 `MediaPlayer` audio-only (`prepareAsync()`), trần cache 6 MB, tuyệt đối không tạo ExoPlayer thứ 2; luôn trả `exoPlayer.volume = 1.0f` khi tắt/seek/pause/dispose.
+- **Android 9 TV (`Mali-470 MP`, 2 GB RAM) invariants:** Cấm `Modifier.blur()`; cấm `Regex.findAll()`; bảng toàn màn hình render in-Activity overlay cùng Window; giữ repo `mrnvdong/bmkf-tv` `--private`.
 
-## 4. Lệnh cài / phát hành OTA & Link chia sẻ cố định
+## 4. Lệnh build Release từ Mac, cài TV & phát hành OTA
 ```bash
-adb -s 192.168.1.31:5555 install -r -g dist_builds/bmkf-tv-v4.6.0-release.apk
-./scripts/publish_ota.sh --notes "Đồng bộ SafeRegex Android 9, phím số 1-10 VTV, Voice Live TV, XSMB, Thời tiết 5 ngày, Bóng đá/SportzX & TizenTube gợi ý" --telegram
+git pull --ff-only && ./gradlew testDebugUnitTest lintVitalRelease assembleRelease --no-daemon --max-workers=1
+adb -s 192.168.1.31:5555 install -r -g app/build/outputs/apk/release/app-release.apk
+./scripts/publish_ota.sh --notes "v4.7.0: Thêm Thuyết minh AI tự động cho Phim (Nam trầm / Nữ / 2 giọng Nam-Nữ, tự hạ tiếng nền êm ái qua Note 8 LAN + TTS TV)" --telegram
 ```

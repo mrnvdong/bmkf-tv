@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bmkf.tv.BmkfTvApp
 import com.bmkf.tv.BuildConfig
+import com.bmkf.tv.data.model.AiDubbingMode
 import com.bmkf.tv.data.model.SourceId
 import com.bmkf.tv.data.model.VideoUpscaleMode
 import com.bmkf.tv.data.network.MovieSpeedRegistry
@@ -297,6 +298,26 @@ fun SettingsScreen(
                 isHighlighted = settings.aiAutoTranslateSubtitles,
                 onActivate = {
                     storage.updateSettings { it.copy(aiAutoTranslateSubtitles = !it.aiAutoTranslateSubtitles) }
+                }
+            ),
+            TvSettingItemSpec(
+                key = "ai_dubbing_mode",
+                title = "Thuyết minh AI tự động cho Phim",
+                subtitle = "Tự đọc lời thoại Tiếng Việt qua Note 8 Dubbing LAN (giọng Nam, Nữ hoặc 2 giọng phân vai) + dự phòng TTS.",
+                valueLabel = settings.defaultAiDubbingMode.label,
+                isHighlighted = settings.defaultAiDubbingMode != AiDubbingMode.OFF,
+                onActivate = {
+                    storage.updateSettings { it.copy(defaultAiDubbingMode = it.defaultAiDubbingMode.next()) }
+                }
+            ),
+            TvSettingItemSpec(
+                key = "ai_dubbing_duck",
+                title = "Âm lượng phim gốc khi thuyết minh",
+                subtitle = "Độ hạ tiếng nền gốc mỗi khi giọng đọc thuyết minh vang lên (tự tăng lại mượt sau khi ngắt câu).",
+                valueLabel = settings.aiDubbingDuckLevel.label,
+                isHighlighted = null,
+                onActivate = {
+                    storage.updateSettings { it.copy(aiDubbingDuckLevel = it.aiDubbingDuckLevel.next()) }
                 }
             ),
             TvSettingItemSpec(

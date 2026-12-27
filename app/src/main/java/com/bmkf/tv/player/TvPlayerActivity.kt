@@ -92,6 +92,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -141,6 +142,8 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.bmkf.tv.BmkfTvApp
+import com.bmkf.tv.data.model.AiDubbingDuckLevel
+import com.bmkf.tv.data.model.AiDubbingMode
 import com.bmkf.tv.data.model.DialogueBoostMode
 import com.bmkf.tv.data.model.EpisodeItem
 import com.bmkf.tv.data.model.MovieDetail
@@ -154,6 +157,8 @@ import com.bmkf.tv.data.network.HttpClient
 import com.bmkf.tv.data.network.MovieSpeedRegistry
 import com.bmkf.tv.data.network.StreamSpeedTester
 import com.bmkf.tv.data.subtitle.ActiveAiCaption
+import com.bmkf.tv.data.subtitle.AiDubbingController
+import com.bmkf.tv.data.subtitle.AiDubbingStatus
 import com.bmkf.tv.data.subtitle.AiSubDisplayMode
 import com.bmkf.tv.data.subtitle.AiSubtitleController
 import com.bmkf.tv.data.subtitle.AiSubtitleEngine
@@ -850,6 +855,15 @@ private fun TvPlayerHudOverlay(
     var lastAutoSubSetupKey by remember { mutableStateOf("") }
     val aiController = remember { AiSubtitleController(app.cacheDir, scope) }
     val aiStatus by aiController.status.collectAsState()
+    val dubbingController = remember { AiDubbingController(app, app.cacheDir, scope) }
+    var aiDubbingMode by remember {
+        mutableStateOf(if (!isLiveSport) settings.defaultAiDubbingMode else AiDubbingMode.OFF)
+    }
+    var aiDubbingDuckLevel by remember { mutableStateOf(settings.aiDubbingDuckLevel) }
+    var aiDubbingManuallyChosen by remember { mutableStateOf(false) }
+    var dubCueJob by remember { mutableStateOf<Job?>(null) }
+    val dubStatus by dubbingController.status.collectAsState()
+    val latestExoPlayer by rememberUpdatedState(exoPlayer)
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var embeddedTextTracks by remember { mutableStateOf<List<EmbeddedTextTrackOption>>(emptyList()) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
@@ -986,13 +1000,21 @@ private fun TvPlayerHudOverlay(
         if (!enabled) {
             useDirectExternalSubtitleOverlay = false
             selectedEmbeddedTextId = null
-            aiController.reset()
             playerView.subtitleView?.visibility = View.GONE
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                .buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .build()
-            if (showToast) toastBadgeText = "Đã tắt phụ đề"
+            if (aiDubbingMode == AiDubbingMode.OFF) {
+                aiController.reset()
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            }
+            if (showToast) {
+                toastBadgeText = if (aiDubbingMode != AiDubbingMode.OFF) {
+                    "Đã ẩn chữ phụ đề · Vẫn giữ thuyết minh AI"
+                } else {
+                    "Đã tắt phụ đề"
+                }
+            }
             return
         }
 
@@ -1246,7 +1268,17 @@ private fun TvPlayerHudOverlay(
         if (stopSignal > 0) {
             benchmarkJob?.cancel()
             benchmarkJob = null
+            dubCueJob?.cancel()
+            dubCueJob = null
             isBenchmarking = false
+            dubbingController.onSeekOrEpisodeReset { runCatching { latestExoPlayer.volume = 1.0f } }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            dubCueJob?.cancel()
+            dubbingController.release { runCatching { latestExoPlayer.volume = 1.0f } }
         }
     }
 
@@ -1289,7 +1321,7 @@ private fun TvPlayerHudOverlay(
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                if (subtitlesEnabled && aiDisplayMode != null && !aiController.hasLoadedExternalCues()) {
+                if (((subtitlesEnabled && aiDisplayMode != null) || aiDubbingMode != AiDubbingMode.OFF) && !aiController.hasLoadedExternalCues()) {
                     val combined = cueGroup.cues
                         .mapNotNull { it.text?.toString()?.trim() }
                         .filter { it.isNotEmpty() }
@@ -1429,6 +1461,7 @@ private fun TvPlayerHudOverlay(
         app.updateRemoteNowPlaying(payload.movie.title)
         onDispose {
             aiController.reset()
+            dubbingController.onSeekOrEpisodeReset { runCatching { boundPlayer.volume = 1.0f } }
             runCatching { persistProgress(boundPlayer) }
             runCatching { boundPlayer.removeListener(listener) }
             onReleaseRetiredPlayer(boundPlayer)
@@ -1516,6 +1549,94 @@ private fun TvPlayerHudOverlay(
         }
     }
 
+    fun ensureCuesLoadedForDubbing() {
+        if (isLiveSport || isLiveBroadcast()) return
+        val currentSrc = streams.getOrNull(activeStreamIndex) ?: return
+        if (currentSrc.isWebViewFallback || aiController.hasLoadedExternalCues()) return
+        val generationKey = "${serverIndex}_${episodeIndex}_${activeStreamIndex}_${currentSrc.url}"
+        dubCueJob?.cancel()
+        dubCueJob = scope.launch {
+            val outcome = AiSubtitleEngine.discoverSubtitlesForMovie(
+                movie = payload.movie,
+                episode = currentEpisode,
+                knownImdbId = payload.imdbId,
+                existingTracks = currentSrc.subtitles
+            )
+            // Generation guard: discard result if episode/server/stream switched while discovering
+            val liveSrc = streams.getOrNull(activeStreamIndex)
+            val liveKey = "${serverIndex}_${episodeIndex}_${activeStreamIndex}_${liveSrc?.url.orEmpty()}"
+            if (liveKey != generationKey || aiController.hasLoadedExternalCues()) return@launch
+
+            when (outcome) {
+                is SubtitleDiscoveryOutcome.HumanVietsubFound -> {
+                    if (outcome.allTracks.size > currentSrc.subtitles.size) {
+                        streams = streams.mapIndexed { idx, st ->
+                            if (idx == activeStreamIndex) st.copy(subtitles = outcome.allTracks) else st
+                        }
+                    }
+                    aiController.loadDirectExternalTrack(outcome.allTracks[outcome.bestViIndex])
+                }
+
+                is SubtitleDiscoveryOutcome.ForeignTrackReadyForAi -> {
+                    if (outcome.allTracks.size > currentSrc.subtitles.size) {
+                        streams = streams.mapIndexed { idx, st ->
+                            if (idx == activeStreamIndex) st.copy(subtitles = outcome.allTracks) else st
+                        }
+                    }
+                    aiController.startTranslatingTrack(
+                        sourceTrack = outcome.sourceTrack,
+                        movieTitle = payload.movie.originTitle.ifBlank { payload.movie.title },
+                        currentPositionMsProvider = { latestExoPlayer.currentPosition.coerceAtLeast(0L) }
+                    )
+                }
+
+                SubtitleDiscoveryOutcome.NoneFound -> {
+                    latestExoPlayer.trackSelectionParameters = latestExoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .build()
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(aiDubbingMode, aiDubbingDuckLevel, isLiveSport) {
+        val effectiveMode = if (isLiveSport) AiDubbingMode.OFF else aiDubbingMode
+        dubbingController.configure(
+            nextMode = effectiveMode,
+            nextDuckLevel = aiDubbingDuckLevel,
+            nextRelayUrl = settings.dubRelayUrl,
+            onRestoreVolume = { runCatching { exoPlayer.volume = 1.0f } }
+        )
+        if (effectiveMode != AiDubbingMode.OFF && !isResolving) {
+            ensureCuesLoadedForDubbing()
+        }
+    }
+
+    LaunchedEffect(aiDubbingMode, exoPlayer, isPlaying, subtitleOffsetMs, playbackSpeed, isLiveSport) {
+        if (aiDubbingMode == AiDubbingMode.OFF || isLiveSport) {
+            runCatching { exoPlayer.volume = 1.0f }
+            return@LaunchedEffect
+        }
+        while (true) {
+            if (isLiveBroadcast(exoPlayer)) {
+                runCatching { exoPlayer.volume = 1.0f }
+                delay(500L)
+                continue
+            }
+            val rawPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+            dubbingController.onPlaybackTick(
+                rawPositionMs = rawPos,
+                subtitleOffsetMs = subtitleOffsetMs,
+                isPlaying = isPlaying && !isBuffering,
+                playbackSpeed = playbackSpeed,
+                aiController = aiController,
+                onApplyPlayerVolume = { vol -> runCatching { exoPlayer.volume = vol } }
+            )
+            delay(65L)
+        }
+    }
+
     // Automatic zero-reload Vietsub / AI Vietsub setup whenever a VOD stream starts
     LaunchedEffect(serverIndex, episodeIndex, activeStreamIndex, isResolving) {
         if (isResolving || isLiveSport) return@LaunchedEffect
@@ -1526,11 +1647,25 @@ private fun TvPlayerHudOverlay(
         lastAutoSubSetupKey = setupKey
 
         aiController.reset()
+        dubbingController.onSeekOrEpisodeReset { runCatching { exoPlayer.volume = 1.0f } }
         aiDisplayMode = null
         useDirectExternalSubtitleOverlay = false
 
+        val isDubbed = AiSubtitleEngine.isVietnameseDubbedContext(
+            movieLang = payload.movie.lang,
+            serverName = currentServer?.serverName.orEmpty(),
+            streamName = src.name
+        )
+        if (isDubbed && aiDubbingMode != AiDubbingMode.OFF && !aiDubbingManuallyChosen) {
+            aiDubbingMode = AiDubbingMode.OFF
+            toastBadgeText = "Phim đã có Thuyết minh gốc — tạm tắt AI Thuyết minh"
+        }
+
         if (!subtitlesEnabled) {
             applyZeroReloadSubtitleSelection(enabled = false)
+            if (aiDubbingMode != AiDubbingMode.OFF) {
+                ensureCuesLoadedForDubbing()
+            }
             return@LaunchedEffect
         }
         if (AiSubtitleEngine.hasHumanVietnameseTrack(src.subtitles)) {
@@ -1541,12 +1676,7 @@ private fun TvPlayerHudOverlay(
             return@LaunchedEffect
         }
 
-        val isDubbed = AiSubtitleEngine.isVietnameseDubbedContext(
-            movieLang = payload.movie.lang,
-            serverName = currentServer?.serverName.orEmpty(),
-            streamName = src.name
-        )
-        if (!isDubbed && settings.aiAutoTranslateSubtitles) {
+        if ((!isDubbed && settings.aiAutoTranslateSubtitles) || aiDubbingMode != AiDubbingMode.OFF) {
             activateAiSubtitle(AiSubDisplayMode.VI_ONLY, fromAutoCheck = true)
         } else if (src.subtitles.isNotEmpty()) {
             applyZeroReloadSubtitleSelection(enabled = true, externalTrackIdx = 0)
@@ -1557,6 +1687,8 @@ private fun TvPlayerHudOverlay(
 
     LaunchedEffect(serverIndex, episodeIndex) {
         val ep = currentEpisode ?: return@LaunchedEffect
+        dubCueJob?.cancel()
+        aiDubbingManuallyChosen = false
         isResolving = true
         errorMessage = null
         nextEpisodeCountdown = -1
@@ -1675,6 +1807,7 @@ private fun TvPlayerHudOverlay(
         val basePos = exoPlayer.currentPosition.takeIf { it > 0L } ?: resumeGuard.currentConfirmedMs()
         val target = (basePos + deltaMs).coerceIn(0L, maxTarget)
         resumeGuard.onUserSeek(target)
+        dubbingController.onSeekOrEpisodeReset { runCatching { exoPlayer.volume = 1.0f } }
         exoPlayer.seekTo(target)
         val sec = deltaMs / 1000L
         toastBadgeText = if (sec > 0) "+${sec}s" else "${sec}s"
@@ -2107,7 +2240,9 @@ private fun TvPlayerHudOverlay(
                         }
                     }
                     val sleepBadge = sleepSnapshot.remainingBadge(sleepTickMs)
-                    val extraBadge = dialogueBoostMode.takeIf { it != DialogueBoostMode.OFF }?.shortBadge
+                    val dubBadge = aiDubbingMode.takeIf { it != AiDubbingMode.OFF && !isPureLive && !isLiveSport }?.shortBadge
+                    val extraBadge = dubBadge
+                        ?: dialogueBoostMode.takeIf { it != DialogueBoostMode.OFF }?.shortBadge
                         ?: playbackSpeed.takeIf { it != 1.0f && !isPureLive }?.let { "${it}x" }
                         ?: "SW".takeIf { preferSoftwareDecoder }
 
@@ -2142,7 +2277,9 @@ private fun TvPlayerHudOverlay(
                             AppleTvFormatBadge(text = "LIVE", isLive = true)
                         }
                         AppleTvFormatBadge(text = qualityTag)
-                        if (subtitlesEnabled && !isPureLive) {
+                        if (dubBadge != null) {
+                            AppleTvFormatBadge(text = dubBadge)
+                        } else if (subtitlesEnabled && !isPureLive) {
                             AppleTvFormatBadge(text = if (aiDisplayMode != null) "AI VI" else "CC")
                         } else if (extraBadge != null) {
                             AppleTvFormatBadge(text = extraBadge)
@@ -2243,6 +2380,7 @@ private fun TvPlayerHudOverlay(
                                 TvosTransportPillButton(
                                     icon = Icons.Default.ClosedCaption,
                                     label = when {
+                                        aiDubbingMode != AiDubbingMode.OFF && !isLiveSport -> "Thuyết minh AI"
                                         !subtitlesEnabled -> "Phụ đề: Tắt"
                                         aiDisplayMode != null -> "Phụ đề · AI"
                                         else -> "Phụ đề"
@@ -2293,6 +2431,9 @@ private fun TvPlayerHudOverlay(
                 subtitleScale = subtitleScale,
                 aiDisplayMode = aiDisplayMode,
                 aiStatus = aiStatus,
+                aiDubbingMode = aiDubbingMode,
+                aiDubbingDuckLevel = aiDubbingDuckLevel,
+                dubStatus = dubStatus,
                 audioTracks = audioTracks,
                 playbackSpeed = playbackSpeed,
                 scaleMode = scaleMode,
@@ -2384,6 +2525,22 @@ private fun TvPlayerHudOverlay(
                 onSelectAiSubMode = { mode ->
                     activateAiSubtitle(mode, fromAutoCheck = false)
                     activeSheet = TvosPlayerSheet.NONE
+                },
+                onSelectAiDubbingMode = { nextDub ->
+                    aiDubbingManuallyChosen = true
+                    aiDubbingMode = nextDub
+                    app.storage.updateSettings { it.copy(defaultAiDubbingMode = nextDub) }
+                    if (nextDub == AiDubbingMode.OFF) {
+                        toastBadgeText = "Đã tắt Thuyết minh AI"
+                    } else {
+                        ensureCuesLoadedForDubbing()
+                        toastBadgeText = "Thuyết minh AI: ${nextDub.label}"
+                    }
+                },
+                onSelectAiDubbingDuckLevel = { nextDuck ->
+                    aiDubbingDuckLevel = nextDuck
+                    app.storage.updateSettings { it.copy(aiDubbingDuckLevel = nextDuck) }
+                    toastBadgeText = "Âm lượng phim gốc: ${nextDuck.label}"
                 },
                 onAdjustSubtitleOffset = { deltaMs, resetToZero ->
                     val next = if (resetToZero) 0L else (subtitleOffsetMs + deltaMs).coerceIn(-15_000L, 15_000L)
@@ -2586,6 +2743,9 @@ private fun TvosPlayerBottomSheet(
     subtitleScale: Float,
     aiDisplayMode: AiSubDisplayMode?,
     aiStatus: AiSubtitleStatus,
+    aiDubbingMode: AiDubbingMode,
+    aiDubbingDuckLevel: AiDubbingDuckLevel,
+    dubStatus: AiDubbingStatus,
     audioTracks: List<AudioTrackOption>,
     playbackSpeed: Float,
     scaleMode: VideoScaleMode,
@@ -2602,6 +2762,8 @@ private fun TvosPlayerBottomSheet(
     onToggleSubtitles: (Boolean, Int) -> Unit,
     onSelectEmbeddedText: (EmbeddedTextTrackOption?) -> Unit,
     onSelectAiSubMode: (AiSubDisplayMode) -> Unit,
+    onSelectAiDubbingMode: (AiDubbingMode) -> Unit,
+    onSelectAiDubbingDuckLevel: (AiDubbingDuckLevel) -> Unit,
     onAdjustSubtitleOffset: (deltaMs: Long, resetToZero: Boolean) -> Unit,
     onSelectSubtitleScale: (Float, String) -> Unit,
     onSelectSpeed: (Float) -> Unit,
@@ -2628,7 +2790,7 @@ private fun TvosPlayerBottomSheet(
                 add(TvosPlayerSheet.EPISODES to if (isLiveSport) "Trận & Kênh" else "Tập & Máy chủ")
             }
             if (!isPureLive) {
-                add(TvosPlayerSheet.SUBTITLES to "Phụ đề & AI Dịch")
+                add(TvosPlayerSheet.SUBTITLES to if (isLiveSport) "Phụ đề & AI Dịch" else "Phụ đề & Thuyết minh")
             }
             add(TvosPlayerSheet.STREAMS to "Nguồn phát (${maxOf(streams.size, payload.servers.size)})")
             add(TvosPlayerSheet.OPTIONS to "Hình ảnh & Âm thanh")
@@ -2659,20 +2821,7 @@ private fun TvosPlayerBottomSheet(
                 runCatching { episodeGridState.scrollToItem(0) }
             }
         } else if (effectiveTab == TvosPlayerSheet.SUBTITLES) {
-            val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
-            val targetSubRow = when {
-                !subtitlesEnabled -> 0
-                aiDisplayMode == AiSubDisplayMode.VI_ONLY -> 1
-                aiDisplayMode == AiSubDisplayMode.BILINGUAL -> 2
-                activeSubs.isNotEmpty() && selectedEmbeddedTextId == null ->
-                    3 + selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
-                embeddedTextTracks.isNotEmpty() -> {
-                    val embIdx = embeddedTextTracks.indexOfFirst { it.id == selectedEmbeddedTextId || it.selected }.coerceAtLeast(0)
-                    3 + activeSubs.size + embIdx
-                }
-                else -> 3
-            }
-            runCatching { subtitleListState.scrollToItem((targetSubRow - 1).coerceAtLeast(0)) }
+            runCatching { subtitleListState.scrollToItem(0) }
         }
     }
 
@@ -2683,20 +2832,7 @@ private fun TvosPlayerBottomSheet(
             val localActive = (episodeIndex - chunkStart).coerceAtLeast(0)
             runCatching { episodeGridState.scrollToItem((localActive - 4).coerceAtLeast(0)) }
         } else if (effectiveTab == TvosPlayerSheet.SUBTITLES) {
-            val activeSubs = streams.getOrNull(activeStreamIndex)?.subtitles.orEmpty()
-            val targetSubRow = when {
-                !subtitlesEnabled -> 0
-                aiDisplayMode == AiSubDisplayMode.VI_ONLY -> 1
-                aiDisplayMode == AiSubDisplayMode.BILINGUAL -> 2
-                activeSubs.isNotEmpty() && selectedEmbeddedTextId == null ->
-                    3 + selectedSubtitleIdx.coerceIn(0, activeSubs.lastIndex)
-                embeddedTextTracks.isNotEmpty() -> {
-                    val embIdx = embeddedTextTracks.indexOfFirst { it.id == selectedEmbeddedTextId || it.selected }.coerceAtLeast(0)
-                    3 + activeSubs.size + embIdx
-                }
-                else -> 3
-            }
-            runCatching { subtitleListState.scrollToItem((targetSubRow - 1).coerceAtLeast(0)) }
+            runCatching { subtitleListState.scrollToItem(0) }
         }
         delay(60L)
         val landed = runCatching { firstRightFocus.requestFocus() }.isSuccess
@@ -2908,18 +3044,56 @@ private fun TvosPlayerBottomSheet(
                     }.takeIf { it >= 0 } ?: 1
                     val currentScaleLabel = PLAYER_SUBTITLE_SCALES[scaleIdx].second
 
+                    val dubSubtitleDesc = when {
+                        aiDubbingMode == AiDubbingMode.OFF ->
+                            "Tự đọc thuyết minh Tiếng Việt + hạ tiếng phim gốc êm ái (nhấn OK đổi giọng)"
+                        dubStatus.relayOnline ->
+                            "${dubStatus.engineLabel} · Đã nạp sẵn ${dubStatus.prefetchedCount} câu đọc mượt"
+                        dubStatus.engineLabel.isNotBlank() ->
+                            "${dubStatus.engineLabel} · Đang tự động thuyết minh theo lời thoại phim"
+                        else ->
+                            "Đang chuẩn bị giọng đọc thuyết minh Tiếng Việt…"
+                    }
+
                     LazyColumn(
                         state = subtitleListState,
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.weight(1f)
                     ) {
+                        if (!isLiveSport) {
+                            item(key = "dub_mode_cycle") {
+                                TvosSheetValueRow(
+                                    title = "Thuyết minh AI tự động",
+                                    subtitle = dubSubtitleDesc,
+                                    valueLabel = aiDubbingMode.label,
+                                    leftTarget = activeTabFocusRequester,
+                                    modifier = Modifier.focusRequester(firstRightFocus),
+                                    onCycle = { onSelectAiDubbingMode(aiDubbingMode.next()) }
+                                )
+                            }
+                            if (aiDubbingMode != AiDubbingMode.OFF) {
+                                item(key = "dub_duck_cycle") {
+                                    TvosSheetValueRow(
+                                        title = "Âm lượng phim gốc khi thuyết minh",
+                                        subtitle = "Tự hạ nhẹ âm thanh gốc lúc giọng đọc vang lên và tăng lại êm ái",
+                                        valueLabel = aiDubbingDuckLevel.label,
+                                        leftTarget = activeTabFocusRequester,
+                                        onCycle = { onSelectAiDubbingDuckLevel(aiDubbingDuckLevel.next()) }
+                                    )
+                                }
+                            }
+                        }
                         item(key = "sub_off") {
                             TvosSheetChoiceRow(
                                 title = "Tắt phụ đề",
-                                subtitle = "Ẩn phụ đề tức thì (0ms, không tải lại video)",
+                                subtitle = if (aiDubbingMode != AiDubbingMode.OFF) {
+                                    "Ẩn chữ trên màn hình nhưng vẫn giữ giọng thuyết minh AI"
+                                } else {
+                                    "Ẩn phụ đề tức thì (0ms, không tải lại video)"
+                                },
                                 selected = !subtitlesEnabled,
                                 leftTarget = activeTabFocusRequester,
-                                modifier = if (!subtitlesEnabled) Modifier.focusRequester(firstRightFocus) else Modifier,
+                                modifier = if (isLiveSport) Modifier.focusRequester(firstRightFocus) else Modifier,
                                 onClick = { onToggleSubtitles(false, 0) }
                             )
                         }
@@ -2930,7 +3104,6 @@ private fun TvosPlayerBottomSheet(
                                 subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.VI_ONLY.subtitle,
                                 selected = isSel,
                                 leftTarget = activeTabFocusRequester,
-                                modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
                                 onClick = { onSelectAiSubMode(AiSubDisplayMode.VI_ONLY) }
                             )
                         }
@@ -2941,7 +3114,6 @@ private fun TvosPlayerBottomSheet(
                                 subtitle = if (isSel && aiProgressNote != null) aiProgressNote else AiSubDisplayMode.BILINGUAL.subtitle,
                                 selected = isSel,
                                 leftTarget = activeTabFocusRequester,
-                                modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
                                 onClick = { onSelectAiSubMode(AiSubDisplayMode.BILINGUAL) }
                             )
                         }
@@ -2954,7 +3126,6 @@ private fun TvosPlayerBottomSheet(
                                     subtitle = "${sub.language.uppercase()} · Nạp tức thì không tải lại video",
                                     selected = isSel,
                                     leftTarget = activeTabFocusRequester,
-                                    modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
                                     onClick = { onToggleSubtitles(true, idx) }
                                 )
                             }
@@ -2967,7 +3138,6 @@ private fun TvosPlayerBottomSheet(
                                     subtitle = "Phụ đề nhúng sẵn trong luồng video",
                                     selected = isSel,
                                     leftTarget = activeTabFocusRequester,
-                                    modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
                                     onClick = { onSelectEmbeddedText(emb) }
                                 )
                             }
@@ -2979,7 +3149,6 @@ private fun TvosPlayerBottomSheet(
                                     subtitle = "Hiển thị nguyên bản phụ đề trong luồng video",
                                     selected = isSel,
                                     leftTarget = activeTabFocusRequester,
-                                    modifier = if (isSel) Modifier.focusRequester(firstRightFocus) else Modifier,
                                     onClick = { onSelectEmbeddedText(null) }
                                 )
                             }
