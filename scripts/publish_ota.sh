@@ -10,7 +10,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-CARHUB_DIR="/Users/dongnv/Documents/Carhub"
+if [ -d "/root/workspace/carhub-vf5" ]; then
+  CARHUB_DIR="/root/workspace/carhub-vf5"
+elif [ -d "$HOME/Documents/Carhub" ]; then
+  CARHUB_DIR="$HOME/Documents/Carhub"
+else
+  CARHUB_DIR="/Users/dongnv/Documents/Carhub"
+fi
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] && [ -f "$HOME/.gemini/config/cloudflare-api-token" ]; then
+  export CLOUDFLARE_API_TOKEN="$(tr -d '\r\n' < "$HOME/.gemini/config/cloudflare-api-token")"
+fi
 KV_NAMESPACE_ID="599ef998d13140c2b85552e48c5b9b60"
 
 GRADLE_FILE="$PROJECT_DIR/app/build.gradle.kts"
@@ -69,8 +78,16 @@ if [ ! -f "$APK_PATH" ]; then
   exit 1
 fi
 
-SIZE_BYTES="$(stat -f%z "$APK_PATH")"
-SHA256="$(shasum -a 256 "$APK_PATH" | awk '{print $1}')"
+if stat --version >/dev/null 2>&1; then
+  SIZE_BYTES="$(stat -c%s "$APK_PATH")"
+else
+  SIZE_BYTES="$(stat -f%z "$APK_PATH")"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+else
+  SHA256="$(shasum -a 256 "$APK_PATH" | awk '{print $1}')"
+fi
 PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 TMP_MANIFEST="$(mktemp /tmp/bmkf-ota-manifest-XXXXXX.json)"
