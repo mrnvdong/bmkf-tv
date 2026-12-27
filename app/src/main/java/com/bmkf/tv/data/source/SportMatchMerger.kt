@@ -87,6 +87,7 @@ object SportMatchMerger {
     fun providerShortKeyForId(itemId: String): String = when {
         GaVangClient.isGaVangId(itemId) -> "gv"
         SutBongClient.isSutBongId(itemId) -> "sb"
+        SportXzClient.isSportXzId(itemId) -> "sx"
         XoiCheClient.isXoiCheId(itemId) -> "xc"
         ColaTvClient.isColaTvId(itemId) -> "cl"
         XoiLacClient.isXoiLacId(itemId) -> "xl"
@@ -96,6 +97,7 @@ object SportMatchMerger {
     fun providerDisplayNameForId(itemId: String): String = when {
         GaVangClient.isGaVangId(itemId) -> "Gà Vàng BLV"
         SutBongClient.isSutBongId(itemId) -> "Sút Bóng HD"
+        SportXzClient.isSportXzId(itemId) -> "SportXZ Quốc tế HD"
         XoiCheClient.isXoiCheId(itemId) -> "Xôi Chè · SportzX"
         ColaTvClient.isColaTvId(itemId) -> "Cola TV BLV"
         XoiLacClient.isXoiLacId(itemId) -> "Xôi Lạc BLV"
@@ -105,6 +107,7 @@ object SportMatchMerger {
     fun providerCompactName(shortKey: String): String = when (shortKey) {
         "gv" -> "Gà Vàng"
         "sb" -> "Sút Bóng"
+        "sx" -> "SportXZ"
         "xc" -> "Xôi Chè"
         "cl" -> "ColaTV"
         "xl" -> "Xôi Lạc"
@@ -385,7 +388,7 @@ object SportMatchMerger {
         val memberIds = decodeMemberIds(mergedId)
         val orderedMemberIds = memberIds.sortedBy { id ->
             val key = providerShortKeyForId(id)
-            MovieSpeedRegistry.sortSportShortKeys(listOf("gv", "sb", "xc", "cl", "xl"))
+            MovieSpeedRegistry.sortSportShortKeys(listOf("gv", "sb", "sx", "xc", "cl", "xl"))
                 .indexOf(key)
                 .let { if (it < 0) 99 else it }
         }

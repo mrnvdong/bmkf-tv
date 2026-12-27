@@ -43,7 +43,8 @@ class SourceDirectorySyncTest {
                 "gavang": { "healthy": true, "url": "https://gavangtv2026b.com" },
                 "xoiche": { "healthy": true, "url": "https://xoiche.live" },
                 "cola": { "healthy": true, "url": "https://colatvwsk.cc", "webUrl": "https://colatvwsk.cc", "apiUrl": "https://api.cltvlv.net" },
-                "sutbong": { "healthy": true, "url": "https://sutbongtv.tv", "webUrl": "https://sutbongtv.live", "apiUrl": "https://biz.vnres.co/api/live/livingRoom" }
+                "sutbong": { "healthy": true, "url": "https://sutbongtv.tv", "webUrl": "https://sutbongtv.live", "apiUrl": "https://biz.vnres.co/api/live/livingRoom" },
+                "sportxz": { "healthy": true, "url": "https://sportxz.bond", "webUrl": "https://sportxz.bond", "apiUrl": "https://sportxz.bond" }
               }
             }
         """.trimIndent()
@@ -69,11 +70,13 @@ class SourceDirectorySyncTest {
         assertEquals("https://api.cltvlv.net", next.colaTvApiUrl)
         assertEquals("https://sutbongtv.live", next.sutBongUrl)
         assertEquals("https://biz.vnres.co/api/live/livingRoom", next.sutBongApiUrl)
+        assertEquals("https://sportxz.bond", next.sportXzUrl)
         assertEquals(9999L, next.lastSourceSyncEpochMs)
         assertTrue(res.changedFields.contains("kkPhimBaseUrl"))
         assertTrue(res.changedFields.contains("colaTvUrl"))
         assertTrue(res.changedFields.contains("colaTvApiUrl"))
         assertTrue(res.changedFields.contains("sutBongUrl"))
+        assertTrue(res.changedFields.contains("sportXzUrl"))
     }
 
     @Test

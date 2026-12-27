@@ -88,7 +88,8 @@ class MovieRepository(
         colaTvUrlProvider = { storage.settings.value.colaTvUrl },
         colaTvApiUrlProvider = { storage.settings.value.colaTvApiUrl },
         sutBongUrlProvider = { storage.settings.value.sutBongUrl },
-        sutBongApiUrlProvider = { storage.settings.value.sutBongApiUrl }
+        sutBongApiUrlProvider = { storage.settings.value.sutBongApiUrl },
+        sportXzUrlProvider = { storage.settings.value.sportXzUrl }
     )
 
     val circuitBreaker = SourceCircuitBreaker()
@@ -1001,7 +1002,7 @@ class MovieRepository(
 
     private fun homeCacheKey(): String {
         val s = storage.settings.value
-        return "${s.enabledSources.joinToString(",")}|adult=${s.hideAdultContent}|${s.k20ManifestUrl}|${s.showBoxManifestUrl}|${s.khoPhimApiBaseUrl}|${s.khoPhimApiKey}|${s.khoPhimWebBaseUrl}|${s.sportTvUrl}|${s.highFlySportUrl}|${s.xoiLacUrl}|${s.gaVangUrl}|${s.xoiCheUrl}|${s.colaTvUrl}|${s.colaTvApiUrl}|${s.sutBongUrl}|${s.sutBongApiUrl}|${s.kkPhimBaseUrl}|${s.vsMovBaseUrl}|${s.coBeApiBaseUrl}|${s.coBeWebBaseUrl}"
+        return "${s.enabledSources.joinToString(",")}|adult=${s.hideAdultContent}|${s.k20ManifestUrl}|${s.showBoxManifestUrl}|${s.khoPhimApiBaseUrl}|${s.khoPhimApiKey}|${s.khoPhimWebBaseUrl}|${s.sportTvUrl}|${s.highFlySportUrl}|${s.xoiLacUrl}|${s.gaVangUrl}|${s.xoiCheUrl}|${s.colaTvUrl}|${s.colaTvApiUrl}|${s.sutBongUrl}|${s.sutBongApiUrl}|${s.sportXzUrl}|${s.kkPhimBaseUrl}|${s.vsMovBaseUrl}|${s.coBeApiBaseUrl}|${s.coBeWebBaseUrl}"
     }
 
     internal fun isSameMovieForCrossUpgrade(primary: MovieDetail, candidate: MovieDetail): Boolean {

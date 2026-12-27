@@ -8,6 +8,7 @@ import com.bmkf.tv.data.model.DEFAULT_GAVANG_URL
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_API_BASE
 import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_WEB_BASE
 import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
+import com.bmkf.tv.data.model.DEFAULT_SPORTXZ_URL
 import com.bmkf.tv.data.model.DEFAULT_SUTBONG_API_URL
 import com.bmkf.tv.data.model.DEFAULT_SUTBONG_URL
 import com.bmkf.tv.data.model.DEFAULT_VMTTV_URL
@@ -150,6 +151,7 @@ object SourceDirectorySync {
         val clApiRemote = sourceField("cola", "apiUrl", fallbackField = "apiUrl")
         val sbWebRemote = sourceField("sutbong", "webUrl")
         val sbApiRemote = sourceField("sutbong", "apiUrl", fallbackField = "apiUrl")
+        val sxRemote = sourceField("sportxz", "url")
 
         val nextKk = resolveUpdatedUrl("kkPhimBaseUrl", current.kkPhimBaseUrl, kkRemote, LEGACY_KKPHIM)
         val nextVs = resolveUpdatedUrl("vsMovBaseUrl", current.vsMovBaseUrl, vsRemote, LEGACY_VSMOV)
@@ -173,6 +175,7 @@ object SourceDirectorySync {
         val nextClApi = resolveUpdatedUrl("colaTvApiUrl", current.colaTvApiUrl, clApiRemote, LEGACY_COLA_API)
         val nextSbWeb = resolveUpdatedUrl("sutBongUrl", current.sutBongUrl, sbWebRemote, LEGACY_SUTBONG_WEB)
         val nextSbApi = resolveUpdatedUrl("sutBongApiUrl", current.sutBongApiUrl, sbApiRemote, LEGACY_SUTBONG_API)
+        val nextSx = resolveUpdatedUrl("sportXzUrl", current.sportXzUrl, sxRemote, LEGACY_SPORTXZ)
         val vmttvRemote = MovieSpeedRegistry.latestResolvedVmttvUrl()
             ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
         val nextVmttv = resolveUpdatedUrl("vmttvUrl", current.vmttvUrl, vmttvRemote, LEGACY_VMTTV)
@@ -193,6 +196,7 @@ object SourceDirectorySync {
             colaTvApiUrl = nextClApi,
             sutBongUrl = nextSbWeb,
             sutBongApiUrl = nextSbApi,
+            sportXzUrl = nextSx,
             lastSourceSyncEpochMs = nowMs,
             lastAutoSyncedUrls = nextLastAuto
         )
@@ -278,6 +282,13 @@ object SourceDirectorySync {
         normalizeCompare(DEFAULT_SUTBONG_API_URL),
         "https://biz.vnres.co/api/live/livingRoom",
         "biz.vnres.co"
+    )
+    private val LEGACY_SPORTXZ = setOf(
+        normalizeCompare(DEFAULT_SPORTXZ_URL),
+        "https://sportxz.fun",
+        "https://sportxz.bond",
+        "sportxz.fun",
+        "sportxz.bond"
     )
     private val LEGACY_VMTTV = setOf(
         normalizeCompare(DEFAULT_VMTTV_URL),

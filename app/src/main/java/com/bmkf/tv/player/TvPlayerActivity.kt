@@ -136,8 +136,11 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.bmkf.tv.data.livetv.ClearKeyDashManifestParser
+import com.bmkf.tv.data.livetv.ClearKeyDrmHelper
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -1074,12 +1077,18 @@ private fun TvPlayerHudOverlay(
             setDefaultRequestProperties(headers)
         }
         val strippingFactory = TsDisguiseStrippingDataSource.Factory(okHttpFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(strippingFactory)
+        val drmManager = ClearKeyDrmHelper.buildDrmSessionManager(source.clearKey)
+        val mediaSourceFactory = DefaultMediaSourceFactory(strippingFactory).apply {
+            if (drmManager != null) {
+                setDrmSessionManagerProvider { drmManager }
+            }
+        }
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(source.url))
 
-        if (source.isDash || source.url.contains(".mpd", ignoreCase = true)) {
+        val isDashStream = source.isDash || source.url.contains(".mpd", ignoreCase = true)
+        if (isDashStream) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
         } else if (source.isHls || source.url.contains(".m3u8", ignoreCase = true)) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -1100,7 +1109,20 @@ private fun TvPlayerHudOverlay(
         val showNativeEmbeddedSubView = subtitlesEnabled && aiDisplayMode == null && source.subtitles.isEmpty()
         playerView.subtitleView?.visibility = if (showNativeEmbeddedSubView) View.VISIBLE else View.GONE
 
-        val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
+        val mediaItem = mediaItemBuilder.build()
+        val mediaSource = if (isDashStream && source.subtitles.isEmpty()) {
+            DashMediaSource.Factory(okHttpFactory).apply {
+                val ckSpec = source.clearKey
+                if (ckSpec != null && ckSpec.isValid) {
+                    setManifestParser(ClearKeyDashManifestParser(ckSpec))
+                }
+                if (drmManager != null) {
+                    setDrmSessionManagerProvider { drmManager }
+                }
+            }.createMediaSource(mediaItem)
+        } else {
+            mediaSourceFactory.createMediaSource(mediaItem)
+        }
         if (!isLiveSport && startPositionMs > PlayerResumeGuard.MIN_VALID_RESUME_MS) {
             targetPlayer.setMediaSource(mediaSource, startPositionMs)
         } else {

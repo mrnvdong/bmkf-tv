@@ -52,7 +52,7 @@ enum class SourceId(
         displayName = "Sport TV",
         shortLabel = "SPORT",
         accentHex = 0xFFFF6B00,
-        description = "BLV tiếng Việt + 28 Kênh Thể thao Quốc tế FAST 24/7 & Highlights"
+        description = "Gộp 6 Đài BLV & SportXZ Quốc tế HD + 40+ Kênh Thể thao 24/7 & Highlights"
     )
 }
 
@@ -199,6 +199,7 @@ data class StreamSource(
     val isDash: Boolean = false,
     val isWebViewFallback: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
+    val clearKey: ClearKeySpec? = null,
     val subtitles: List<SubtitleTrack> = emptyList(),
     val qualityLabel: String = ""
 )
@@ -425,6 +426,7 @@ const val DEFAULT_COLATV_URL = "https://colatvwsk.cc/"
 const val DEFAULT_COLATV_API_URL = "https://api.cltvlv.com"
 const val DEFAULT_SUTBONG_URL = "https://sutbongtv.tv"
 const val DEFAULT_SUTBONG_API_URL = "https://biz.vnres.co/api/live/livingRoom"
+const val DEFAULT_SPORTXZ_URL = "https://sportxz.fun"
 const val DEFAULT_COBE_WEB_URL = "https://cobephim.rest"
 const val DEFAULT_NGUONC_API_URL = "https://phim.nguonc.com/api"
 const val DEFAULT_KHOPHIM_API_BASE = "https://kp.streamhub.solutions/publisher"
@@ -467,6 +469,7 @@ data class AppSettings(
     val colaTvApiUrl: String = DEFAULT_COLATV_API_URL,
     val sutBongUrl: String = DEFAULT_SUTBONG_URL,
     val sutBongApiUrl: String = DEFAULT_SUTBONG_API_URL,
+    val sportXzUrl: String = DEFAULT_SPORTXZ_URL,
     val autoSyncSourceDomains: Boolean = true,
     val lastSourceSyncEpochMs: Long = 0L,
     val lastAutoSyncedUrls: Map<String, String> = emptyMap(),

@@ -1,5 +1,7 @@
 package com.bmkf.tv.data.network
 
+import com.bmkf.tv.data.livetv.ClearKeyDashManifestParser
+import com.bmkf.tv.data.livetv.ClearKeyDrmHelper
 import com.bmkf.tv.data.model.StreamSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -48,8 +50,12 @@ data class StreamProbeResult(
                 else -> 0.0
             }
             val latencyPenalty = (latencyMs.coerceAtMost(4000L) / 25.0)
-            val hlsBonus = if (original.isHls || original.url.contains(".m3u8", ignoreCase = true)) 40.0 else 0.0
-            return stabilityBonus + hlsBonus + (ratio.coerceAtMost(4.0) * 100.0) + (throughputMbps.coerceAtMost(20.0) * 5.0) - latencyPenalty
+            val adaptiveBonus = when {
+                original.isHls || original.url.contains(".m3u8", ignoreCase = true) -> 40.0
+                original.isDash || original.url.contains(".mpd", ignoreCase = true) -> 36.0
+                else -> 0.0
+            }
+            return stabilityBonus + adaptiveBonus + (ratio.coerceAtMost(4.0) * 100.0) + (throughputMbps.coerceAtMost(20.0) * 5.0) - latencyPenalty
         }
 
     fun toAnnotatedStream(): StreamSource {
@@ -143,9 +149,41 @@ object StreamSpeedTester {
                 val firstLatencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 val body = resp.body ?: return StreamProbeResult(source, reachable = false)
 
+                val contentType = resp.header("Content-Type").orEmpty()
+                val isDashManifest = source.isDash ||
+                    source.url.contains(".mpd", ignoreCase = true) ||
+                    contentType.contains("dash+xml", ignoreCase = true)
+
+                if (isDashManifest) {
+                    val mpdStart = System.nanoTime()
+                    val mpdText = readBoundedUtf8(body.byteStream(), MAX_PLAYLIST_BYTES)
+                    val mpdReadMs = ((System.nanoTime() - mpdStart) / 1_000_000L).coerceAtLeast(1L)
+                    if (!mpdText.contains("<MPD", ignoreCase = true)) {
+                        return StreamProbeResult(source, reachable = false, statusNote = "Invalid MPD")
+                    }
+                    val ck = source.clearKey
+                    if (ck != null && ck.isValid) {
+                        val mpdKids = ClearKeyDashManifestParser.extractDefaultKids(mpdText)
+                        if (mpdKids.isNotEmpty() && !ClearKeyDrmHelper.matchesAnyKid(ck, mpdKids)) {
+                            return StreamProbeResult(source, reachable = false, statusNote = "ClearKey mismatch")
+                        }
+                    }
+                    val estMbps = maxOf(
+                        (mpdText.length * 8.0) / (mpdReadMs * 1000.0),
+                        if (firstLatencyMs <= 320L) 7.5 else if (firstLatencyMs <= 750L) 4.8 else 3.2
+                    )
+                    return StreamProbeResult(
+                        original = source,
+                        reachable = true,
+                        latencyMs = firstLatencyMs,
+                        throughputMbps = estMbps,
+                        requiredBitrateMbps = 3.5
+                    )
+                }
+
                 val isPlaylist = source.isHls ||
                     source.url.contains(".m3u8", ignoreCase = true) ||
-                    (resp.header("Content-Type")?.contains("mpegurl", ignoreCase = true) == true)
+                    contentType.contains("mpegurl", ignoreCase = true)
 
                 if (!isPlaylist) {
                     // Raw progressive / MPEG-TS live stream (e.g. media.ts): measure direct byte throughput

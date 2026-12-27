@@ -80,6 +80,7 @@ object MovieSpeedRegistry {
 
     private val DEFAULT_SPORT_SCORES: Map<String, Int> = mapOf(
         "gv" to 90,
+        "sx" to 89,
         "sb" to 88,
         "cl" to 86,
         "xc" to 84,
@@ -132,6 +133,7 @@ object MovieSpeedRegistry {
         )
         val jsonToSportShort = mapOf(
             "gavang" to "gv",
+            "sportxz" to "sx",
             "sutbong" to "sb",
             "xoiche" to "xc",
             "cola" to "cl",

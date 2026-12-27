@@ -219,12 +219,20 @@ fun SportTvScreen(
 
     val railEntries = remember(catalogTabs, vnSport247Channels.size, globalFastSportChannels.size) {
         buildList {
-            catalogTabs
+            val eligible = catalogTabs
                 .filterNot { it.id.contains("fast", ignoreCase = true) && globalFastSportChannels.isNotEmpty() }
-                .take(7)
-                .forEach { tab ->
-                    add(SportRailEntry(id = tab.id, label = compactSportRailLabel(tab.title)))
+            val seenBroadcasters = HashSet<String>()
+            val primaryTabs = ArrayList<CatalogTab>(8)
+            for (tab in eligible) {
+                if (primaryTabs.size >= 8) break
+                val prefix = if (tab.id.startsWith("all|")) tab.id else tab.id.substringBefore('|')
+                if (seenBroadcasters.add(prefix)) {
+                    primaryTabs += tab
                 }
+            }
+            primaryTabs.forEach { tab ->
+                add(SportRailEntry(id = tab.id, label = compactSportRailLabel(tab.title)))
+            }
             if (vnSport247Channels.isNotEmpty()) {
                 add(SportRailEntry(id = RAIL_ID_VN_247, label = "Kênh Thể thao VN", countBadge = vnSport247Channels.size.toString()))
             }
@@ -450,7 +458,7 @@ fun SportTvScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(34.dp)
+                                .height(32.dp)
                                 .then(if (selected) Modifier.focusRequester(contentFocusRequester) else Modifier)
                                 .focusProperties {
                                     if (hasRightContent) {

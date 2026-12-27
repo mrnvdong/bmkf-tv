@@ -14,6 +14,7 @@ import com.bmkf.tv.data.model.DEFAULT_KHOPHIM_WEB_BASE
 import com.bmkf.tv.data.model.DEFAULT_NGUONC_API_URL
 import com.bmkf.tv.data.model.DEFAULT_SHOWBOX_MANIFEST_URL
 import com.bmkf.tv.data.model.DEFAULT_SPORT_TV_URL
+import com.bmkf.tv.data.model.DEFAULT_SPORTXZ_URL
 import com.bmkf.tv.data.model.DEFAULT_SUTBONG_API_URL
 import com.bmkf.tv.data.model.DEFAULT_SUTBONG_URL
 import com.bmkf.tv.data.model.DEFAULT_VMTTV_URL
@@ -566,7 +567,8 @@ class LocalStorage(context: Context) {
                 colaTvUrl = if (clNeedsUpgrade) DEFAULT_COLATV_URL else decoded.colaTvUrl,
                 colaTvApiUrl = decoded.colaTvApiUrl.ifBlank { DEFAULT_COLATV_API_URL },
                 sutBongUrl = decoded.sutBongUrl.ifBlank { DEFAULT_SUTBONG_URL },
-                sutBongApiUrl = decoded.sutBongApiUrl.ifBlank { DEFAULT_SUTBONG_API_URL }
+                sutBongApiUrl = decoded.sutBongApiUrl.ifBlank { DEFAULT_SUTBONG_API_URL },
+                sportXzUrl = decoded.sportXzUrl.ifBlank { DEFAULT_SPORTXZ_URL }
             )
         }
     }
