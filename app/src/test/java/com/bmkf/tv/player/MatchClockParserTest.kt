@@ -16,12 +16,32 @@ class MatchClockParserTest {
         assertEquals(5_650_000L, MatchClockParser.parseClockMs("90:00+04:10"))  // 94:10
         assertEquals(920_000L, MatchClockParser.parseClockMs("15;2O"))          // common OCR glitch
 
-        // Minute-only, decimal odds, or invalid clocks MUST be rejected
+        // Single-frame strict parse still rejects minute-only, decimal odds, or invalid clocks
         assertNull(MatchClockParser.parseClockMs("45+2"))
         assertNull(MatchClockParser.parseClockMs("67'"))
         assertNull(MatchClockParser.parseClockMs("15.20"))
         assertNull(MatchClockParser.parseClockMs("15:65"))
         assertNull(MatchClockParser.parseClockMs("199:10"))
+    }
+
+    @Test
+    fun `blurry colon fallback passes multi-frame ticking validation while rejecting static odds`() {
+        val blurryTicking = listOf(
+            FrameOcrTokens(10_000L, listOf(OcrTokenBox("15.20", 0.14f, 0.10f, 0.05f), OcrTokenBox("28.12", 0.85f, 0.10f, 0.05f))),
+            FrameOcrTokens(11_400L, listOf(OcrTokenBox("15.21", 0.141f, 0.10f, 0.05f), OcrTokenBox("28.12", 0.85f, 0.10f, 0.05f))),
+            FrameOcrTokens(12_800L, listOf(OcrTokenBox("15.23", 0.14f, 0.101f, 0.05f), OcrTokenBox("28.12", 0.85f, 0.10f, 0.05f)))
+        )
+        val track = MatchClockParser.validateTickingClock(blurryTicking, evalWallMs = 12_800L)
+        assertNotNull(track)
+        assertEquals(3, track!!.sampleCount)
+        assertTrue(track.clockAtEvalMs in 922_800L..924_000L)
+
+        // Static decimal odds / dates NEVER tick -> always rejected
+        val staticOdds = listOf(
+            FrameOcrTokens(10_000L, listOf(OcrTokenBox("1.85", 0.14f, 0.10f, 0.05f), OcrTokenBox("28.12", 0.85f, 0.10f, 0.05f))),
+            FrameOcrTokens(11_500L, listOf(OcrTokenBox("1.85", 0.14f, 0.10f, 0.05f), OcrTokenBox("28.12", 0.85f, 0.10f, 0.05f)))
+        )
+        assertNull(MatchClockParser.validateTickingClock(staticOdds, evalWallMs = 11_500L))
     }
 
     @Test
@@ -54,16 +74,16 @@ class MatchClockParserTest {
     }
 
     @Test
-    fun `non-seekable FLV video hold caps finalOffset at -15s so next scan stays accurate`() {
+    fun `non-seekable FLV video hold caps finalOffset at -30s so next scan stays accurate`() {
         val flvCap = MatchClockParser.computeSyncDecision(
-            videoClockAtEvalMs = 930_000L,
-            audioSpeakerClockAtEvalMs = 910_000L, // -20s needed
+            videoClockAtEvalMs = 950_000L,
+            audioSpeakerClockAtEvalMs = 910_000L, // -40s needed
             currentOffsetMs = 0L,
             isVideoSeekable = false
         )
         assertTrue(flvCap is MatchClockSyncDecision.ApplyOffset)
         val applied = flvCap as MatchClockSyncDecision.ApplyOffset
-        assertEquals(-15_000L, applied.newOffsetMs)
+        assertEquals(-30_000L, applied.newOffsetMs)
         assertNotNull(applied.cappedWarning)
     }
 
@@ -73,7 +93,7 @@ class MatchClockParserTest {
             FrameOcrTokens(
                 captureWallMs = 10_000L,
                 tokens = listOf(
-                    OcrTokenBox("21:45", 0.90f, 0.08f, 0.06f), // static wall clock (must reject!)
+                    OcrTokenBox("21:45", 0.90f, 0.08f, 0.06f), // static wall clock
                     OcrTokenBox("15:20", 0.14f, 0.09f, 0.05f), // live ticking match clock
                     OcrTokenBox("2-1", 0.25f, 0.09f, 0.05f)
                 )
@@ -97,7 +117,6 @@ class MatchClockParserTest {
         val track = MatchClockParser.validateTickingClock(frames, evalWallMs = 13_400L)
         assertNotNull(track)
         assertEquals(3, track!!.sampleCount)
-        // Projected to t=13_400ms with +500ms floor center: ~923_900ms (15:23.9)
         assertTrue(track.clockAtEvalMs in 923_400L..924_400L)
     }
 
@@ -118,53 +137,49 @@ class MatchClockParserTest {
     }
 
     @Test
-    fun `user exact scenario video 15 20 vs audio 15 30 delays audio by +10 seconds`() {
-        val decision = MatchClockParser.computeSyncDecision(
-            videoClockAtEvalMs = 920_000L,      // 15:20
-            audioSpeakerClockAtEvalMs = 930_000L, // 15:30
-            currentOffsetMs = 0L
-        )
-        assertTrue(decision is MatchClockSyncDecision.ApplyOffset)
-        val apply = decision as MatchClockSyncDecision.ApplyOffset
-        assertEquals(10_000L, apply.newOffsetMs)
-        assertEquals(10_000L, LiveSyncMath.audioDelayForOffset(apply.newOffsetMs))
-        assertEquals(0L, LiveSyncMath.videoDelayForOffset(apply.newOffsetMs))
-    }
-
-    @Test
-    fun `cumulative re-sync adds residual onto existing offset instead of overwriting`() {
-        // Already delaying audio by +5.0s, and audio is STILL 2.0s ahead (15:22 vs 15:20) -> must become +7.0s!
-        val decision = MatchClockParser.computeSyncDecision(
+    fun `handles real-world 45s and up to 180s audio lag while rejecting over 3 minutes`() {
+        // User's exact observed case: video 15:20 vs BLV audio 16:05 (45s ahead) -> delay audio +45s!
+        val lag45 = MatchClockParser.computeSyncDecision(
             videoClockAtEvalMs = 920_000L,
-            audioSpeakerClockAtEvalMs = 922_000L,
-            currentOffsetMs = 5_000L
-        )
-        assertTrue(decision is MatchClockSyncDecision.ApplyOffset)
-        assertEquals(7_000L, (decision as MatchClockSyncDecision.ApplyOffset).newOffsetMs)
-    }
-
-    @Test
-    fun `video ahead of audio delays video with negative offset and rejects diffs over 25s`() {
-        val reverse = MatchClockParser.computeSyncDecision(
-            videoClockAtEvalMs = 925_000L,        // 15:25
-            audioSpeakerClockAtEvalMs = 918_000L, // 15:18
+            audioSpeakerClockAtEvalMs = 965_000L,
             currentOffsetMs = 0L
         )
-        assertTrue(reverse is MatchClockSyncDecision.ApplyOffset)
-        assertEquals(-7_000L, (reverse as MatchClockSyncDecision.ApplyOffset).newOffsetMs)
+        assertTrue(lag45 is MatchClockSyncDecision.ApplyOffset)
+        assertEquals(45_000L, (lag45 as MatchClockSyncDecision.ApplyOffset).newOffsetMs)
 
+        // Up to 180s (3 full minutes) supported!
+        val lag150 = MatchClockParser.computeSyncDecision(
+            videoClockAtEvalMs = 900_000L,
+            audioSpeakerClockAtEvalMs = 1_050_000L,
+            currentOffsetMs = 0L
+        )
+        assertTrue(lag150 is MatchClockSyncDecision.ApplyOffset)
+        assertEquals(150_000L, (lag150 as MatchClockSyncDecision.ApplyOffset).newOffsetMs)
+
+        // Over 3 minutes (210s) -> OutOfRange (wrong match / wrong half)
         val tooFar = MatchClockParser.computeSyncDecision(
-            videoClockAtEvalMs = 920_000L,
-            audioSpeakerClockAtEvalMs = 965_000L, // 45s mismatch -> wrong half / wrong match
+            videoClockAtEvalMs = 900_000L,
+            audioSpeakerClockAtEvalMs = 1_110_000L,
             currentOffsetMs = 0L
         )
         assertTrue(tooFar is MatchClockSyncDecision.OutOfRange)
 
         val synced = MatchClockParser.computeSyncDecision(
             videoClockAtEvalMs = 920_000L,
-            audioSpeakerClockAtEvalMs = 920_400L, // 0.4s -> already synced!
+            audioSpeakerClockAtEvalMs = 920_400L,
             currentOffsetMs = 0L
         )
         assertTrue(synced is MatchClockSyncDecision.AlreadySynced)
+    }
+
+    @Test
+    fun `cumulative re-sync adds residual onto existing offset instead of overwriting`() {
+        val decision = MatchClockParser.computeSyncDecision(
+            videoClockAtEvalMs = 920_000L,
+            audioSpeakerClockAtEvalMs = 922_000L,
+            currentOffsetMs = 45_000L
+        )
+        assertTrue(decision is MatchClockSyncDecision.ApplyOffset)
+        assertEquals(47_000L, (decision as MatchClockSyncDecision.ApplyOffset).newOffsetMs)
     }
 }

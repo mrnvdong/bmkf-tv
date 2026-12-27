@@ -63,10 +63,16 @@ sealed interface MatchClockSyncDecision {
 object MatchClockParser {
 
     // Strict colon separator (`MM:SS`, optional `+MM:SS` stoppage time) so decimal odds (`1.85`)
-    // and calendar dates (`28.12`) never masquerade as match clocks.
+    // and calendar dates (`28.12`) never masquerade as match clocks on single-frame parses.
     // Always scanned via single-pass `.find(input, startIndex)` — NEVER `Regex.findAll()`.
     private val CLOCK_MM_SS_REGEX = Regex(
         """(?<![0-9:])(\d{1,3})\s*:\s*([0-5]\d)(?:\s*\+\s*(\d{1,2})\s*:\s*([0-5]\d))?(?![0-9:])"""
+    )
+    // Fallback separator (`MM.SS` or `MM SS`) used ONLY inside multi-frame ticking validation when
+    // blurry low-bitrate scorebugs drop the thin colon pixels; static odds (`1.85`) or dates (`28.12`)
+    // are STILL 100% rejected by the strict +1s/s live-ticking slope check!
+    private val CLOCK_LOOSE_FALLBACK_REGEX = Regex(
+        """(?<![0-9:.,])(\d{2,3})[.\s]([0-5]\d)(?![0-9:.,])"""
     )
     private val STANDALONE_STOPPAGE_REGEX = Regex(
         """^\s*\+\s*(\d{1,2})\s*:\s*([0-5]\d)\s*$"""
@@ -165,6 +171,31 @@ object MatchClockParser {
                     heightNorm = tok.heightNorm,
                     rawText = label
                 )
+            }
+        }
+        // Fallback for blurry scorebugs where thin colon pixels dropped into `.` or space (`15.20`, `15 20`).
+        // Safe because `validateTickingClock` STILL enforces strict +1s/s progression at same bbox!
+        if (out.isEmpty()) {
+            for (tok in frame.tokens) {
+                val normalized = normalizeOcrDigits(tok.text)
+                if (normalized.isEmpty()) continue
+                var searchIdx = 0
+                while (searchIdx < normalized.length) {
+                    val m = CLOCK_LOOSE_FALLBACK_REGEX.find(normalized, searchIdx) ?: break
+                    searchIdx = m.range.last + 1
+                    val baseMin = m.groupValues[1].toIntOrNull() ?: continue
+                    val baseSec = m.groupValues[2].toIntOrNull() ?: continue
+                    if (baseMin !in 0..MAX_MATCH_MINUTES || baseSec !in 0..59) continue
+                    val parsed = (baseMin * 60L + baseSec) * 1_000L
+                    out += ClockObservation(
+                        clockMs = parsed - frame.pcmDelayAtCaptureMs,
+                        captureWallMs = frame.captureWallMs,
+                        centerXNorm = tok.centerXNorm,
+                        centerYNorm = tok.centerYNorm,
+                        heightNorm = tok.heightNorm,
+                        rawText = m.value.trim()
+                    )
+                }
             }
         }
         return out
@@ -278,7 +309,7 @@ object MatchClockParser {
             finalOffset = -LiveSyncMath.MAX_SINGLE_HOLD_MS
             cappedNote = String.format(
                 Locale.US,
-                "Giữ hình FLV tối đa 15s/lần (còn lệch ~%.1fs, bấm quét lại sau khi ổn định)",
+                "Giữ hình FLV tối đa ${LiveSyncMath.MAX_SINGLE_HOLD_MS / 1000}s/lần (còn lệch ~%.1fs, bấm quét lại sau khi ổn định)",
                 remainSec
             )
         }

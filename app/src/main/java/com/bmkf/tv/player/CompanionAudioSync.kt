@@ -10,8 +10,8 @@ import kotlin.math.abs
  * Pure-Kotlin state contracts, sign convention, volume arbitration, and broadcaster-pair
  * offset memory for Live Sport Split Audio ("Hình Đài A + Tiếng BLV Đài B").
  *
- * Sign convention (`offsetMs` in `-25_000L..+25_000L`):
- *  - `offsetMs > 0L` -> Audio (e.g. Xôi Lạc) is AHEAD of Video (e.g. Gà Vàng) -> delay AUDIO via PCM ring buffer.
+ * Sign convention (`offsetMs` in `-180_000L..+180_000L`, up to 3 minutes):
+ *  - `offsetMs > 0L` -> Audio (e.g. Xôi Lạc) is AHEAD of Video (e.g. SportXZ) -> delay AUDIO via rolling-history PCM ring buffer.
  *  - `offsetMs < 0L` -> Video (e.g. Gà Vàng) is AHEAD of Audio (e.g. Xôi Lạc) -> delay VIDEO via DVR seek or pause-hold.
  *  - `offsetMs == 0L` -> No artificial offset on either side.
  *
@@ -81,11 +81,13 @@ data class CompanionAudioUiState(
 }
 
 object LiveSyncMath {
-    const val MIN_OFFSET_MS = -25_000L
-    const val MAX_OFFSET_MS = 25_000L
+    const val MIN_OFFSET_MS = -180_000L
+    const val MAX_OFFSET_MS = 180_000L
     const val STEP_FINE_MS = 500L
-    const val STEP_COARSE_MS = 1_500L
-    const val MAX_SINGLE_HOLD_MS = 15_000L
+    const val STEP_COARSE_MS = 2_000L
+    const val STEP_FAST_MS = 5_000L
+    const val STEP_TURBO_MS = 10_000L
+    const val MAX_SINGLE_HOLD_MS = 30_000L
     const val DVR_SEEK_MARGIN_MS = 6_000L
 
     fun clampOffset(offsetMs: Long): Long = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
@@ -94,15 +96,38 @@ object LiveSyncMath {
 
     fun videoDelayForOffset(offsetMs: Long): Long = (-clampOffset(offsetMs)).coerceAtLeast(0L)
 
+    /**
+     * Progressive D-pad step acceleration so users can fine-tune ±0.5s AND reach 45s..180s swiftly.
+     */
+    fun acceleratedStepMs(consecutiveRapidPresses: Int): Long = when {
+        consecutiveRapidPresses >= 14 -> STEP_TURBO_MS
+        consecutiveRapidPresses >= 8 -> STEP_FAST_MS
+        consecutiveRapidPresses >= 3 -> STEP_COARSE_MS
+        else -> STEP_FINE_MS
+    }
+
+    fun formatDurationCompact(absMs: Long): String {
+        val secTotal = absMs / 1000.0
+        if (secTotal < 60.0) {
+            return String.format(Locale.US, "%.1fs", secTotal)
+        }
+        val wholeMin = (absMs / 60_000L).toInt()
+        val remSec = (absMs % 60_000L) / 1000.0
+        return if (abs(remSec - remSec.toInt()) < 0.05) {
+            String.format(Locale.US, "%dp%02ds", wholeMin, remSec.toInt())
+        } else {
+            String.format(Locale.US, "%dp%04.1fs", wholeMin, remSec)
+        }
+    }
+
     fun formatOffsetLabel(offsetMs: Long): String {
         val clamped = clampOffset(offsetMs)
         if (clamped == 0L) return "Mặc định (0.0s)"
-        val sec = abs(clamped) / 1000.0
-        val secStr = String.format(Locale.US, "%.1fs", sec)
+        val dur = formatDurationCompact(abs(clamped))
         return if (clamped > 0L) {
-            "Tiếng chậm hơn $secStr"
+            "Tiếng chậm hơn $dur"
         } else {
-            "Hình chậm hơn $secStr"
+            "Hình chậm hơn $dur"
         }
     }
 
@@ -111,9 +136,8 @@ object LiveSyncMath {
     fun formatShortBadge(offsetMs: Long): String {
         val clamped = clampOffset(offsetMs)
         if (clamped == 0L) return "0.0s"
-        val sec = abs(clamped) / 1000.0
-        val secStr = String.format(Locale.US, "%.1fs", sec)
-        return if (clamped > 0L) "Tiếng lùi $secStr" else "Hình lùi $secStr"
+        val dur = formatDurationCompact(abs(clamped))
+        return if (clamped > 0L) "Tiếng lùi $dur" else "Hình lùi $dur"
     }
 
     fun nextAmbientMixRatio(current: Float): Float = when {

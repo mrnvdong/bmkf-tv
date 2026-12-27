@@ -5,21 +5,31 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Sample-accurate circular PCM16 delay line (0..25,000 ms) designed for live TV football
- * Split-Audio sync. Works identically on HLS, MPEG-DASH, and non-seekable HTTP-FLV streams.
+ * Rolling-History Linear-PCM16 Audio Delay Engine (0 .. 180,000 ms / 3 minutes) built for
+ * 2 GB RAM Android 9 TV boxes (192 MB Java Dalvik heap limit).
  *
- * Guarantees:
- *  - Lazily allocates ring buffer ONLY when targetDelayMs > 0 (0 B RAM when delay == 0).
- *  - Hard memory cap (~6.5 MB) with dynamic effective-delay clamping so unusual 96 kHz / 4-ch
- *    formats can NEVER break ring capacity invariants or corrupt buffered PCM.
- *  - Preserves unaligned partial-frame tail bytes across calls so odd chunk sizes never shift channels.
- *  - Exposes [isPrimed] so the controller keeps original video audio audible until delayed PCM
- *    actually begins emerging (zero initial silence gap!).
+ * Key engineering invariants:
+ *  - **Zero Java Heap pressure:** History tape lives inside lazily allocated, pooled native
+ *    [ByteBuffer.allocateDirect] slabs (~1.44 MB per 15s slab @ 24 kHz stereo, max 13 slabs =
+ *    ~18.7 MB native RAM for a full 195s tape -> **180s usable delay + 15s wrap headroom**).
+ *    Slabs are REUSED across flushes/channel switches (no Android 9 DirectByteBuffer Cleaner leak!).
+ *  - **Zero ADPCM distortion:** Uses linear 16-bit PCM with 2:1 box-filter decimation for
+ *    44.1/48 kHz streams (22.05/24 kHz true stereo = 12 kHz broadcast bandwidth, immune to
+ *    commentator shout / referee whistle slope-overload!) and 2x linear interpolation on read.
+ *    At `delay == 0`, output passes through 100% untouched native 48 kHz PCM while quietly recording
+ *    rolling history in the background.
+ *  - **Instant History Rewind:** Because the tape records continuously while companion audio plays,
+ *    jumping from `0s` -> `+45s` after listening for 50s rewinds inside already-recorded history
+ *    in **15 ms with crossfade** — ZERO 45-second wait!
+ *  - **Thread-safe & Wrap-safe:** Uses monotonic `Int64` frame counters (`globalWrittenStoredFrames`),
+ *    strict 1-slab writer-vs-reader safety margin, and applies `setTargetDelayMs()` atomically
+ *    on the audio thread with 15 ms anti-click crossfading.
  */
 class PcmDelayRingBuffer(
     private val maxDelayMs: Int = MAX_AUDIO_DELAY_MS
@@ -27,112 +37,180 @@ class PcmDelayRingBuffer(
     private var sampleRate: Int = 48_000
     private var channelCount: Int = 2
     private var bytesPerFrame: Int = 4
-    private var requestedDelayMs: Int = 0
-    private var effectiveDelayMs: Int = 0
-    private var targetDelayBytes: Int = 0
+    private var decimation: Int = 2
+    private var storedSampleRate: Int = 24_000
+    private var inputAlignmentBytes: Int = 8
 
-    private var ring: ByteArray? = null
-    private var readPos: Int = 0
-    private var writePos: Int = 0
-    private var bufferedBytes: Int = 0
+    // Slab pool geometry (exact integer stored frames per slab — never splits a frame across slabs)
+    private var framesPerSlab: Int = 24_000 * SLAB_DURATION_SEC
+    private var slabByteSize: Int = framesPerSlab * 4
+    private var maxSlabs: Int = MAX_TOTAL_SLABS
+    private var usableHistoryFrames: Long = (MAX_TOTAL_SLABS - HEADROOM_SLABS).toLong() * framesPerSlab
+    private var totalRingCapacityFrames: Long = MAX_TOTAL_SLABS.toLong() * framesPerSlab
+    private var slabs: Array<ByteBuffer?> = arrayOfNulls(MAX_TOTAL_SLABS)
+
+    @Volatile
+    private var requestedDelayMs: Int = 0
+    @Volatile
+    private var effectiveDelayMs: Int = 0
+    @Volatile
+    private var targetDelayStoredFrames: Long = 0L
+
+    // Audio-thread owned timeline state (monotonic Int64 stored-frame counters)
+    @Volatile
+    private var globalWrittenStoredFrames: Long = 0L
+    private var appliedDelayStoredFrames: Long = 0L
     private var wasEmittingSilence: Boolean = false
     private var lastFrameSamples: ShortArray = ShortArray(2)
-    private var crossfadeScratch: ByteArray = ByteArray(0)
+    private var prevUpsampleFrame: ShortArray = ShortArray(2)
+    private var hasPrevUpsampleFrame: Boolean = false
 
-    // Partial-frame carry-over buffer (at most bytesPerFrame - 1 bytes)
-    private var carryOver: ByteArray = ByteArray(16)
+    // Scratch buffers (audio thread only)
+    private var carryOver: ByteArray = ByteArray(32)
     private var carryOverLen: Int = 0
     private var mergedScratch: ByteArray = ByteArray(0)
+    private var storedWriteScratch: ByteArray = ByteArray(0)
+    private var storedReadScratch: ByteArray = ByteArray(0)
+    private var crossfadeReadScratch: ByteArray = ByteArray(0)
+    private var crossfadeOutScratch: ByteArray = ByteArray(0)
 
     val currentSampleRate: Int get() = sampleRate
     val currentChannelCount: Int get() = channelCount
     val currentTargetDelayMs: Int get() = effectiveDelayMs
+
     val maxSupportedDelayMs: Int
         get() {
-            val bytesPerSec = sampleRate.toLong() * bytesPerFrame.toLong()
-            if (bytesPerSec <= 0L) return maxDelayMs
-            val usableCap = (MAX_RING_HARD_CAP_BYTES - RING_HEADROOM_BYTES).coerceAtLeast(bytesPerFrame)
-            return ((usableCap.toLong() * 1000L) / bytesPerSec).toInt().coerceIn(0, maxDelayMs)
+            if (storedSampleRate <= 0) return maxDelayMs
+            val capMs = ((usableHistoryFrames * 1000L) / storedSampleRate.toLong()).toInt()
+            return capMs.coerceIn(0, maxDelayMs)
         }
-    val currentBufferedMs: Int
-        get() = if (sampleRate <= 0 || bytesPerFrame <= 0) 0
-        else ((bufferedBytes.toLong() * 1000L) / (sampleRate.toLong() * bytesPerFrame)).toInt()
 
     /**
-     * True once delayed audio is actually ready to emerge (no longer filling initial silence).
+     * Effective buffered delay currently available in the history tape toward [currentTargetDelayMs].
+     * When `targetDelay == 0`, returns 0 (pass-through). When `targetDelay > 0`, returns
+     * `min(recordedHistoryMs, targetDelayMs)` so priming countdown UI stays 100% accurate.
+     */
+    val currentBufferedMs: Int
+        get() {
+            val target = effectiveDelayMs
+            if (target <= 0 || storedSampleRate <= 0) return 0
+            val availMs = currentHistoryMs
+            return min(availMs, target)
+        }
+
+    /**
+     * Total contiguous rolling history currently captured on tape (up to [maxSupportedDelayMs]).
+     */
+    val currentHistoryMs: Int
+        get() {
+            if (storedSampleRate <= 0) return 0
+            val availFrames = min(globalWrittenStoredFrames, usableHistoryFrames)
+            return ((availFrames * 1000L) / storedSampleRate.toLong()).toInt()
+        }
+
+    /**
+     * True once delayed audio can emerge immediately (either delay == 0 or rolling tape already
+     * contains >= targetDelayMs of recorded audio).
      */
     val isPrimed: Boolean
-        get() = targetDelayBytes == 0 || bufferedBytes >= targetDelayBytes
+        get() {
+            val target = targetDelayStoredFrames
+            return target <= 0L || globalWrittenStoredFrames >= target
+        }
 
     fun configure(sampleRate: Int, channelCount: Int) {
         val safeRate = sampleRate.coerceIn(8_000, 192_000)
         val safeCh = channelCount.coerceIn(1, 8)
         val formatChanged = safeRate != this.sampleRate || safeCh != this.channelCount
+
         this.sampleRate = safeRate
         this.channelCount = safeCh
         this.bytesPerFrame = safeCh * 2
+        this.decimation = when {
+            safeRate > 56_000 -> 4
+            safeRate > 24_000 -> 2
+            else -> 1
+        }
+        this.storedSampleRate = (safeRate / decimation).coerceAtLeast(8_000)
+        this.inputAlignmentBytes = bytesPerFrame * decimation
+
+        // Compute slab geometry respecting strict native RAM hard cap (~19.5 MB max)
+        val perSlabFrames = storedSampleRate * SLAB_DURATION_SEC
+        val perSlabBytes = perSlabFrames * bytesPerFrame
+        val maxAffordableSlabs = (MAX_DIRECT_POOL_BYTES / perSlabBytes.coerceAtLeast(1))
+            .coerceIn(HEADROOM_SLABS + 1, MAX_TOTAL_SLABS)
+
+        val geometryChanged = formatChanged ||
+            perSlabFrames != this.framesPerSlab ||
+            perSlabBytes != this.slabByteSize ||
+            maxAffordableSlabs != this.maxSlabs
+
+        this.framesPerSlab = perSlabFrames
+        this.slabByteSize = perSlabBytes
+        this.maxSlabs = maxAffordableSlabs
+        this.totalRingCapacityFrames = maxAffordableSlabs.toLong() * perSlabFrames.toLong()
+        this.usableHistoryFrames = (maxAffordableSlabs - HEADROOM_SLABS).toLong() * perSlabFrames.toLong()
+
         if (lastFrameSamples.size != safeCh) {
             lastFrameSamples = ShortArray(safeCh)
         }
-        if (carryOver.size < bytesPerFrame) {
-            carryOver = ByteArray(bytesPerFrame)
+        if (prevUpsampleFrame.size != safeCh) {
+            prevUpsampleFrame = ShortArray(safeCh)
         }
-        recomputeTargetBytes()
-        if (formatChanged) {
-            ring = null
-            readPos = 0
-            writePos = 0
-            bufferedBytes = 0
-            carryOverLen = 0
-            wasEmittingSilence = false
-            lastFrameSamples.fill(0)
+        if (carryOver.size < inputAlignmentBytes) {
+            carryOver = ByteArray(inputAlignmentBytes)
         }
+
+        if (geometryChanged) {
+            // Only drop/resize slab pool when byte geometry actually changes
+            if (slabs.size != maxAffordableSlabs || slabs.any { it != null && it.capacity() != perSlabBytes }) {
+                slabs = arrayOfNulls(maxAffordableSlabs)
+            }
+            resetCursorsOnly()
+        }
+        recomputeTargetFrames()
     }
 
     fun setTargetDelayMs(delayMs: Int) {
         val clamped = delayMs.coerceIn(0, maxDelayMs)
         if (clamped == requestedDelayMs) return
         requestedDelayMs = clamped
-        recomputeTargetBytes()
+        recomputeTargetFrames()
     }
 
+    /**
+     * Resets stream playback cursors while REUSING already-allocated native direct slabs
+     * (prevents Android 9 DirectByteBuffer Cleaner GC thrashing on channel switches!).
+     */
     fun clear() {
-        readPos = 0
-        writePos = 0
-        bufferedBytes = 0
-        carryOverLen = 0
-        wasEmittingSilence = false
-        lastFrameSamples.fill(0)
-        if (targetDelayBytes == 0) {
-            ring = null
-        }
+        resetCursorsOnly()
     }
 
+    /**
+     * Releases all native direct slabs when the player/activity is permanently torn down.
+     */
     fun release() {
-        ring = null
-        crossfadeScratch = ByteArray(0)
+        resetCursorsOnly()
+        slabs.fill(null)
         mergedScratch = ByteArray(0)
-        readPos = 0
-        writePos = 0
-        bufferedBytes = 0
-        carryOverLen = 0
-        wasEmittingSilence = false
-        lastFrameSamples.fill(0)
+        storedWriteScratch = ByteArray(0)
+        storedReadScratch = ByteArray(0)
+        crossfadeReadScratch = ByteArray(0)
+        crossfadeOutScratch = ByteArray(0)
     }
 
     /**
      * Processes [length] PCM16 bytes from [input] into [output] (offset 0), preserving any
-     * non-frame-aligned tail bytes in [carryOver] for the next call.
-     * Returns exact number of frame-aligned bytes written into [output].
+     * non-aligned tail bytes in [carryOver] for the next call.
+     * Returns exact number of aligned bytes written into [output].
      */
     fun process(input: ByteArray, length: Int, output: ByteArray): Int {
         val safeInLen = min(length, input.size).coerceAtLeast(0)
         if (safeInLen == 0) return 0
 
         val totalAvail = carryOverLen + safeInLen
-        val alignedLen = alignDown(min(totalAvail, output.size), bytesPerFrame)
+        val alignedLen = alignDown(min(totalAvail, output.size), inputAlignmentBytes)
         if (alignedLen <= 0) {
-            // Still less than 1 full frame: stash in carryOver and wait for more bytes
             System.arraycopy(input, 0, carryOver, carryOverLen, safeInLen)
             carryOverLen += safeInLen
             return 0
@@ -149,7 +227,6 @@ class PcmDelayRingBuffer(
             if (takeFromInput > 0) {
                 System.arraycopy(input, 0, mergedScratch, takeFromCarry, takeFromInput)
             }
-            // Save remaining unaligned tail from input
             val newTailLen = safeInLen - takeFromInput
             if (newTailLen > 0) {
                 System.arraycopy(input, takeFromInput, carryOver, 0, newTailLen)
@@ -165,167 +242,339 @@ class PcmDelayRingBuffer(
             srcBuf = input
         }
 
-        // Zero-overhead pass-through when no delay is active and ring is already drained
-        if (targetDelayBytes == 0 && bufferedBytes == 0) {
+        val inFrames = alignedLen / bytesPerFrame
+        val storedFramesThisChunk = inFrames / decimation
+        if (storedFramesThisChunk <= 0) return 0
+
+        // 1. Always append decimated linear PCM into our rolling direct-memory history tape
+        val writeStartFrame = globalWrittenStoredFrames
+        appendDecimatedToHistory(srcBuf, storedFramesThisChunk)
+        val writeEndFrame = writeStartFrame + storedFramesThisChunk
+        globalWrittenStoredFrames = writeEndFrame
+
+        // 2. Snapshot target delay atomically on audio thread
+        val desiredDelay = targetDelayStoredFrames.coerceIn(0L, usableHistoryFrames)
+        val prevApplied = appliedDelayStoredFrames
+
+        // Case A: Delay == 0 -> emit untouched native-rate input directly!
+        if (desiredDelay == 0L) {
             System.arraycopy(srcBuf, 0, output, 0, alignedLen)
             if (wasEmittingSilence) {
                 applyFadeIn(output, 0, alignedLen)
                 wasEmittingSilence = false
+            } else if (prevApplied > 0L) {
+                // Smoothly crossfade out of previous delayed audio into live 0ms audio
+                val fadeBytes = min(fadeWindowBytes(), alignedLen)
+                val oldChunk = renderCrossfadeTailFromHistory(
+                    writeStartFrame = writeStartFrame,
+                    writeEndFrame = writeEndFrame,
+                    oldDelayFrames = prevApplied,
+                    fadeBytes = fadeBytes
+                )
+                if (oldChunk != null) {
+                    applyCrossfade(oldChunk, output, fadeBytes)
+                }
             }
+            appliedDelayStoredFrames = 0L
+            hasPrevUpsampleFrame = false
             captureLastFrame(output, alignedLen)
             return alignedLen
         }
 
-        val buf = ensureRingCapacity(max(targetDelayBytes, bufferedBytes) + alignedLen * 2)
-
-        // Clamp targetDelayBytes strictly below buf.size - alignedLen so invariant bufferedBytes <= buf.size always holds
-        val safeTarget = min(targetDelayBytes, alignDown((buf.size - alignedLen).coerceAtLeast(0), bytesPerFrame))
-
-        val freeSpace = buf.size - bufferedBytes
-        if (alignedLen > freeSpace) {
-            val drop = alignUp(alignedLen - freeSpace, bytesPerFrame).coerceAtMost(bufferedBytes)
-            advanceRead(drop, buf.size)
-        }
-
-        writeToRing(buf, srcBuf, alignedLen)
-
-        val desiredPop = bufferedBytes - safeTarget
-        return when {
-            desiredPop <= 0 -> {
+        // Case B: History tape hasn't accumulated `desiredDelay` yet -> emit clean silence while priming
+        val readStart = writeStartFrame - desiredDelay
+        if (readStart < 0L) {
+            val readyFramesInChunk = (writeEndFrame - desiredDelay).coerceAtLeast(0L).toInt()
+                .coerceAtMost(storedFramesThisChunk)
+            if (readyFramesInChunk <= 0) {
                 output.fill(0, 0, alignedLen)
                 if (!wasEmittingSilence) {
                     writeDecayFromLastFrame(output, alignedLen)
                     wasEmittingSilence = true
                 }
                 lastFrameSamples.fill(0)
-                alignedLen
+                appliedDelayStoredFrames = desiredDelay
+                hasPrevUpsampleFrame = false
+                return alignedLen
             }
 
-            desiredPop < alignedLen -> {
-                val popBytes = alignDown(desiredPop, bytesPerFrame)
-                val silenceBytes = alignedLen - popBytes
-                if (silenceBytes > 0) {
-                    output.fill(0, 0, silenceBytes)
-                    if (!wasEmittingSilence) {
-                        writeDecayFromLastFrame(output, silenceBytes)
-                    }
+            // Transition chunk: partial silence followed by first primed delayed samples
+            val readyOutBytes = readyFramesInChunk * decimation * bytesPerFrame
+            val silenceBytes = (alignedLen - readyOutBytes).coerceAtLeast(0)
+            if (silenceBytes > 0) {
+                output.fill(0, 0, silenceBytes)
+                if (!wasEmittingSilence) {
+                    writeDecayFromLastFrame(output, silenceBytes)
                 }
-                if (popBytes > 0) {
-                    readFromRing(buf, output, silenceBytes, popBytes)
-                    applyFadeIn(output, silenceBytes, popBytes)
-                    wasEmittingSilence = false
-                    captureLastFrame(output, alignedLen)
-                } else {
-                    wasEmittingSilence = true
-                    lastFrameSamples.fill(0)
-                }
-                alignedLen
             }
+            hasPrevUpsampleFrame = false
+            readAndUpsampleFromHistory(
+                startStoredFrame = 0L,
+                storedFrames = readyFramesInChunk,
+                dst = output,
+                dstOffset = silenceBytes
+            )
+            applyFadeIn(output, silenceBytes, readyOutBytes)
+            wasEmittingSilence = false
+            appliedDelayStoredFrames = desiredDelay
+            captureLastFrame(output, alignedLen)
+            return alignedLen
+        }
 
-            desiredPop == alignedLen -> {
-                readFromRing(buf, output, 0, alignedLen)
-                if (wasEmittingSilence) {
-                    applyFadeIn(output, 0, alignedLen)
-                    wasEmittingSilence = false
+        // Case C: Fully primed! Read exact delayed frames from history tape (instant rewind!)
+        val jumpedDelay = prevApplied != desiredDelay
+        var oldCrossfadeBuf: ByteArray? = null
+        val fadeBytes = if (jumpedDelay && !wasEmittingSilence) min(fadeWindowBytes(), alignedLen) else 0
+        if (fadeBytes > 0) {
+            oldCrossfadeBuf = if (prevApplied == 0L) {
+                if (crossfadeOutScratch.size < fadeBytes) {
+                    crossfadeOutScratch = ByteArray(fadeBytes)
                 }
-                captureLastFrame(output, alignedLen)
-                alignedLen
-            }
-
-            else -> {
-                val excess = alignDown(desiredPop - alignedLen, bytesPerFrame)
-                val fadeBytes = min(fadeWindowBytes(), min(excess, alignedLen))
-                if (fadeBytes > 0) {
-                    if (crossfadeScratch.size < fadeBytes) {
-                        crossfadeScratch = ByteArray(fadeBytes)
-                    }
-                    readFromRing(buf, crossfadeScratch, 0, fadeBytes)
-                    val restDrop = excess - fadeBytes
-                    if (restDrop > 0) advanceRead(restDrop, buf.size)
-                } else if (excess > 0) {
-                    advanceRead(excess, buf.size)
-                }
-
-                readFromRing(buf, output, 0, alignedLen)
-                if (fadeBytes > 0) {
-                    applyCrossfade(crossfadeScratch, output, fadeBytes)
-                }
-                wasEmittingSilence = false
-                captureLastFrame(output, alignedLen)
-                if (safeTarget == 0 && bufferedBytes == 0) {
-                    ring = null
-                    readPos = 0
-                    writePos = 0
-                }
-                alignedLen
+                System.arraycopy(srcBuf, 0, crossfadeOutScratch, 0, fadeBytes)
+                crossfadeOutScratch
+            } else {
+                renderCrossfadeTailFromHistory(
+                    writeStartFrame = writeStartFrame,
+                    writeEndFrame = writeEndFrame,
+                    oldDelayFrames = prevApplied,
+                    fadeBytes = fadeBytes
+                )
             }
         }
+
+        if (jumpedDelay) {
+            hasPrevUpsampleFrame = false
+        }
+        readAndUpsampleFromHistory(
+            startStoredFrame = readStart,
+            storedFrames = storedFramesThisChunk,
+            dst = output,
+            dstOffset = 0
+        )
+
+        if (wasEmittingSilence) {
+            applyFadeIn(output, 0, alignedLen)
+            wasEmittingSilence = false
+        } else if (oldCrossfadeBuf != null && fadeBytes > 0) {
+            applyCrossfade(oldCrossfadeBuf, output, fadeBytes)
+        }
+
+        appliedDelayStoredFrames = desiredDelay
+        captureLastFrame(output, alignedLen)
+        return alignedLen
     }
 
-    private fun recomputeTargetBytes() {
+    private fun resetCursorsOnly() {
+        globalWrittenStoredFrames = 0L
+        appliedDelayStoredFrames = 0L
+        carryOverLen = 0
+        wasEmittingSilence = false
+        lastFrameSamples.fill(0)
+        prevUpsampleFrame.fill(0)
+        hasPrevUpsampleFrame = false
+    }
+
+    private fun recomputeTargetFrames() {
         effectiveDelayMs = requestedDelayMs.coerceIn(0, maxSupportedDelayMs)
-        val rawBytes = ((effectiveDelayMs.toLong() * sampleRate.toLong()) / 1000L) * bytesPerFrame.toLong()
-        targetDelayBytes = alignDown(rawBytes.coerceIn(0L, (MAX_RING_HARD_CAP_BYTES - RING_HEADROOM_BYTES).toLong()).toInt(), bytesPerFrame)
+        val rawFrames = (effectiveDelayMs.toLong() * storedSampleRate.toLong()) / 1000L
+        targetDelayStoredFrames = rawFrames.coerceIn(0L, usableHistoryFrames)
     }
 
-    private fun ensureRingCapacity(minRequiredBytes: Int): ByteArray {
-        val maxCapBytes = alignDown(MAX_RING_HARD_CAP_BYTES, bytesPerFrame)
-        val needed = alignUp(minRequiredBytes, bytesPerFrame).coerceAtMost(maxCapBytes)
-        val existing = ring
-        if (existing != null && existing.size >= needed) {
-            return existing
-        }
-        val targetCap = max(needed, min(maxCapBytes, max(needed * 2, sampleRate * bytesPerFrame * 6)))
-            .let { alignDown(min(it, maxCapBytes), bytesPerFrame) }
-            .coerceAtLeast(bytesPerFrame * 64)
-        val grown = ByteArray(targetCap)
-        if (existing != null && bufferedBytes > 0) {
-            val copyLen = min(bufferedBytes, grown.size)
-            val firstPart = min(copyLen, existing.size - readPos)
-            System.arraycopy(existing, readPos, grown, 0, firstPart)
-            if (copyLen > firstPart) {
-                System.arraycopy(existing, 0, grown, firstPart, copyLen - firstPart)
-            }
-            readPos = 0
-            writePos = copyLen % grown.size
-            bufferedBytes = copyLen
+    private fun getOrAllocSlab(slabIdx: Int): ByteBuffer {
+        val existing = slabs[slabIdx]
+        if (existing != null) return existing
+        val created = ByteBuffer.allocateDirect(slabByteSize).order(ByteOrder.LITTLE_ENDIAN)
+        slabs[slabIdx] = created
+        return created
+    }
+
+    private fun appendDecimatedToHistory(srcPcm: ByteArray, storedFrames: Int) {
+        val storedBytes = storedFrames * bytesPerFrame
+        val packed: ByteArray
+        if (decimation == 1) {
+            packed = srcPcm
         } else {
-            readPos = 0
-            writePos = 0
-            bufferedBytes = 0
+            if (storedWriteScratch.size < storedBytes) {
+                storedWriteScratch = ByteArray(storedBytes)
+            }
+            val dec = decimation
+            val ch = channelCount
+            val bpf = bytesPerFrame
+            var dstPos = 0
+            for (sf in 0 until storedFrames) {
+                val groupBase = sf * dec * bpf
+                for (c in 0 until ch) {
+                    var sum = 0
+                    val chOff = c * 2
+                    for (k in 0 until dec) {
+                        sum += readShortLe(srcPcm, groupBase + k * bpf + chOff).toInt()
+                    }
+                    val avg = (sum / dec).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    writeShortLe(storedWriteScratch, dstPos, avg)
+                    dstPos += 2
+                }
+            }
+            packed = storedWriteScratch
         }
-        ring = grown
-        return grown
+
+        var remaining = storedFrames
+        var srcByteOffset = 0
+        var frameCursor = globalWrittenStoredFrames
+        while (remaining > 0) {
+            val ringFrame = (frameCursor % totalRingCapacityFrames).toInt()
+            val slabIdx = ringFrame / framesPerSlab
+            val frameInSlab = ringFrame % framesPerSlab
+            val framesHere = min(remaining, framesPerSlab - frameInSlab)
+            val bytesHere = framesHere * bytesPerFrame
+            val slab = getOrAllocSlab(slabIdx)
+            slab.position(frameInSlab * bytesPerFrame)
+            slab.put(packed, srcByteOffset, bytesHere)
+            srcByteOffset += bytesHere
+            frameCursor += framesHere
+            remaining -= framesHere
+        }
     }
 
-    private fun writeToRing(buf: ByteArray, src: ByteArray, len: Int) {
-        val firstPart = min(len, buf.size - writePos)
-        System.arraycopy(src, 0, buf, writePos, firstPart)
-        if (len > firstPart) {
-            System.arraycopy(src, firstPart, buf, 0, len - firstPart)
+    private fun readStoredFramesFromHistory(startStoredFrame: Long, storedFrames: Int, dst: ByteArray) {
+        var remaining = storedFrames
+        var dstByteOffset = 0
+        var frameCursor = startStoredFrame
+        // Keep a 2-second write-wrap guard inside the 15s headroom slab so exact 180s delay
+        // (`readStart = writeEnd - chunk - 180s`) STILL has ~13 full seconds of valid readable margin!
+        val writeWrapGuardFrames = (storedSampleRate * 2L).coerceAtMost(framesPerSlab.toLong() / 2L)
+        val oldestReadable = max(0L, globalWrittenStoredFrames - totalRingCapacityFrames + writeWrapGuardFrames)
+        while (remaining > 0) {
+            if (frameCursor < oldestReadable || frameCursor >= globalWrittenStoredFrames) {
+                val bytesZero = remaining * bytesPerFrame
+                dst.fill(0, dstByteOffset, dstByteOffset + bytesZero)
+                return
+            }
+            val ringFrame = (frameCursor % totalRingCapacityFrames).toInt()
+            val slabIdx = ringFrame / framesPerSlab
+            val frameInSlab = ringFrame % framesPerSlab
+            val framesHere = min(remaining, framesPerSlab - frameInSlab)
+            val bytesHere = framesHere * bytesPerFrame
+            val slab = slabs[slabIdx]
+            if (slab == null) {
+                dst.fill(0, dstByteOffset, dstByteOffset + bytesHere)
+            } else {
+                slab.position(frameInSlab * bytesPerFrame)
+                slab.get(dst, dstByteOffset, bytesHere)
+            }
+            dstByteOffset += bytesHere
+            frameCursor += framesHere
+            remaining -= framesHere
         }
-        writePos = (writePos + len) % buf.size
-        bufferedBytes += len
     }
 
-    private fun readFromRing(buf: ByteArray, dst: ByteArray, dstOffset: Int, len: Int) {
-        val firstPart = min(len, buf.size - readPos)
-        System.arraycopy(buf, readPos, dst, dstOffset, firstPart)
-        if (len > firstPart) {
-            System.arraycopy(buf, 0, dst, dstOffset + firstPart, len - firstPart)
+    private fun readAndUpsampleFromHistory(
+        startStoredFrame: Long,
+        storedFrames: Int,
+        dst: ByteArray,
+        dstOffset: Int
+    ) {
+        if (storedFrames <= 0) return
+        val storedBytes = storedFrames * bytesPerFrame
+        if (decimation == 1) {
+            if (dstOffset == 0) {
+                readStoredFramesFromHistory(startStoredFrame, storedFrames, dst)
+            } else {
+                if (storedReadScratch.size < storedBytes) storedReadScratch = ByteArray(storedBytes)
+                readStoredFramesFromHistory(startStoredFrame, storedFrames, storedReadScratch)
+                System.arraycopy(storedReadScratch, 0, dst, dstOffset, storedBytes)
+            }
+            return
         }
-        readPos = (readPos + len) % buf.size
-        bufferedBytes -= len
+
+        if (storedReadScratch.size < storedBytes) {
+            storedReadScratch = ByteArray(storedBytes)
+        }
+        readStoredFramesFromHistory(startStoredFrame, storedFrames, storedReadScratch)
+
+        val dec = decimation
+        val ch = channelCount
+        val bpf = bytesPerFrame
+        var outPos = dstOffset
+
+        for (sf in 0 until storedFrames) {
+            val curBase = sf * bpf
+            for (k in 0 until dec) {
+                // Linear interpolation between previous stored frame and current stored frame
+                val fracNum = k + 1
+                for (c in 0 until ch) {
+                    val curSample = readShortLe(storedReadScratch, curBase + c * 2).toInt()
+                    val prevSample = if (hasPrevUpsampleFrame) prevUpsampleFrame[c].toInt() else curSample
+                    val interp = prevSample + ((curSample - prevSample) * fracNum) / dec
+                    writeShortLe(
+                        dst,
+                        outPos,
+                        interp.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    )
+                    outPos += 2
+                }
+            }
+            for (c in 0 until ch) {
+                prevUpsampleFrame[c] = readShortLe(storedReadScratch, curBase + c * 2)
+            }
+            hasPrevUpsampleFrame = true
+        }
     }
 
-    private fun advanceRead(bytes: Int, capacity: Int) {
-        readPos = (readPos + bytes) % capacity
-        bufferedBytes = (bufferedBytes - bytes).coerceAtLeast(0)
+    private fun renderCrossfadeTailFromHistory(
+        writeStartFrame: Long,
+        writeEndFrame: Long,
+        oldDelayFrames: Long,
+        fadeBytes: Int
+    ): ByteArray? {
+        val alignedFadeBytes = alignDown(fadeBytes, inputAlignmentBytes)
+        if (alignedFadeBytes <= 0) return null
+        val oldStart = writeStartFrame - oldDelayFrames
+        val fadeStoredFrames = (alignedFadeBytes / bytesPerFrame) / decimation
+        val writeWrapGuardFrames = (storedSampleRate * 2L).coerceAtMost(framesPerSlab.toLong() / 2L)
+        val oldestReadable = max(0L, writeEndFrame - totalRingCapacityFrames + writeWrapGuardFrames)
+        if (oldStart < oldestReadable || oldStart + fadeStoredFrames > writeEndFrame) {
+            return null
+        }
+        val storedBytes = fadeStoredFrames * bytesPerFrame
+        if (crossfadeReadScratch.size < storedBytes) {
+            crossfadeReadScratch = ByteArray(storedBytes)
+        }
+        if (crossfadeOutScratch.size < alignedFadeBytes) {
+            crossfadeOutScratch = ByteArray(alignedFadeBytes)
+        }
+        readStoredFramesFromHistory(oldStart, fadeStoredFrames, crossfadeReadScratch)
+
+        if (decimation == 1) {
+            System.arraycopy(crossfadeReadScratch, 0, crossfadeOutScratch, 0, alignedFadeBytes)
+        } else {
+            val dec = decimation
+            val ch = channelCount
+            val bpf = bytesPerFrame
+            var outPos = 0
+            for (sf in 0 until fadeStoredFrames) {
+                val curBase = sf * bpf
+                val nextBase = min(sf + 1, fadeStoredFrames - 1) * bpf
+                for (k in 0 until dec) {
+                    for (c in 0 until ch) {
+                        val s0 = readShortLe(crossfadeReadScratch, curBase + c * 2).toInt()
+                        val s1 = readShortLe(crossfadeReadScratch, nextBase + c * 2).toInt()
+                        val v = s0 + ((s1 - s0) * k) / dec
+                        writeShortLe(
+                            crossfadeOutScratch,
+                            outPos,
+                            v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        )
+                        outPos += 2
+                    }
+                }
+            }
+        }
+        return crossfadeOutScratch
     }
 
     private fun fadeWindowBytes(): Int {
         val frames = ((sampleRate.toLong() * FADE_MS) / 1000L).toInt().coerceAtLeast(1)
-        return frames * bytesPerFrame
+        return alignUp(frames * bytesPerFrame, inputAlignmentBytes)
     }
 
     private fun applyFadeIn(buf: ByteArray, offset: Int, len: Int) {
@@ -338,7 +587,12 @@ class PcmDelayRingBuffer(
             for (c in 0 until channelCount) {
                 val idx = base + c * 2
                 val sample = readShortLe(buf, idx)
-                writeShortLe(buf, idx, (sample * gain).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+                writeShortLe(
+                    buf,
+                    idx,
+                    (sample * gain).roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                )
             }
         }
     }
@@ -360,7 +614,8 @@ class PcmDelayRingBuffer(
     }
 
     private fun applyCrossfade(fadeOutBuf: ByteArray, targetInOut: ByteArray, fadeBytes: Int) {
-        val frames = fadeBytes / bytesPerFrame
+        val safeBytes = min(fadeBytes, min(fadeOutBuf.size, targetInOut.size))
+        val frames = safeBytes / bytesPerFrame
         if (frames <= 1) return
         for (f in 0 until frames) {
             val t = f.toFloat() / frames.toFloat()
@@ -385,11 +640,13 @@ class PcmDelayRingBuffer(
     }
 
     companion object {
-        const val MAX_AUDIO_DELAY_MS = 25_000
+        const val MAX_AUDIO_DELAY_MS = 180_000
+        private const val SLAB_DURATION_SEC = 15
+        private const val HEADROOM_SLABS = 1
+        // 13 slabs * 15s = 195s tape -> 180s usable delay + 15s safety wrap headroom (~18.7 MB direct RAM)
+        private const val MAX_TOTAL_SLABS = 13
+        private const val MAX_DIRECT_POOL_BYTES = 20_000_000
         private const val FADE_MS = 15L
-        private const val RING_HEADROOM_BYTES = 256 * 1024
-        // Hard cap ~6.5 MB to protect 2 GB RAM Android 9 TV boxes even on unusual 96 kHz / 4ch streams
-        private const val MAX_RING_HARD_CAP_BYTES = 6_500_000
 
         private fun alignDown(value: Int, alignment: Int): Int {
             if (alignment <= 1) return value.coerceAtLeast(0)
@@ -439,6 +696,9 @@ class PcmDelayAudioProcessor(
     val bufferedMs: Int
         get() = synchronized(lock) { ringBuffer.currentBufferedMs }
 
+    val historyMs: Int
+        get() = synchronized(lock) { ringBuffer.currentHistoryMs }
+
     val maxSupportedDelayMs: Int
         get() = synchronized(lock) { ringBuffer.maxSupportedDelayMs }
 
@@ -468,12 +728,12 @@ class PcmDelayAudioProcessor(
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
 
-        val outputBuffer = replaceOutputBuffer(remaining + 32)
+        val outputBuffer = replaceOutputBuffer(remaining + 64)
         synchronized(lock) {
             if (inScratch.size < remaining) {
                 inScratch = ByteArray(remaining)
             }
-            val neededOut = remaining + 32
+            val neededOut = remaining + 64
             if (outScratch.size < neededOut) {
                 outScratch = ByteArray(neededOut)
             }

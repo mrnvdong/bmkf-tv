@@ -961,6 +961,8 @@ private fun TvPlayerHudOverlay(
     var showCompanionSyncCapsule by remember { mutableStateOf(false) }
     var companionSyncCapsuleTick by remember { mutableLongStateOf(0L) }
     var lastSyncKeyMs by remember { mutableLongStateOf(0L) }
+    var lastSyncKeyDir by remember { mutableIntStateOf(0) }
+    var syncTapStreak by remember { mutableIntStateOf(0) }
 
     val currentVideoBroadcasterKey = remember(currentEpisode?.k20VideoId, currentEpisode?.id, payload.movie.id) {
         val rawId = currentEpisode?.k20VideoId.orEmpty().ifBlank { currentEpisode?.id.orEmpty() }.ifBlank { payload.movie.id }
@@ -1315,6 +1317,7 @@ private fun TvPlayerHudOverlay(
         isBuffering = true
         audioTracks = emptyList()
         embeddedTextTracks = emptyList()
+        companionAudioController.setCurrentMainStreamSource(source)
 
         val mediaSource = SportMediaSourceFactory.build(
             source = source,
@@ -2172,8 +2175,14 @@ private fun TvPlayerHudOverlay(
                     if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
                         if (isLiveBroadcast() && companionState.isActive) {
                             val now = System.currentTimeMillis()
-                            val step = if (now - lastSyncKeyMs < 320L) LiveSyncMath.STEP_COARSE_MS else LiveSyncMath.STEP_FINE_MS
+                            if (now - lastSyncKeyMs < 420L && lastSyncKeyDir == -1) {
+                                syncTapStreak++
+                            } else {
+                                syncTapStreak = 0
+                            }
                             lastSyncKeyMs = now
+                            lastSyncKeyDir = -1
+                            val step = LiveSyncMath.acceleratedStepMs(syncTapStreak)
                             companionAudioController.adjustOffsetBy(-step)
                             showCompanionSyncCapsule = true
                             companionSyncCapsuleTick = now
@@ -2192,8 +2201,14 @@ private fun TvPlayerHudOverlay(
                     if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
                         if (isLiveBroadcast() && companionState.isActive) {
                             val now = System.currentTimeMillis()
-                            val step = if (now - lastSyncKeyMs < 320L) LiveSyncMath.STEP_COARSE_MS else LiveSyncMath.STEP_FINE_MS
+                            if (now - lastSyncKeyMs < 420L && lastSyncKeyDir == 1) {
+                                syncTapStreak++
+                            } else {
+                                syncTapStreak = 0
+                            }
                             lastSyncKeyMs = now
+                            lastSyncKeyDir = 1
+                            val step = LiveSyncMath.acceleratedStepMs(syncTapStreak)
                             companionAudioController.adjustOffsetBy(+step)
                             showCompanionSyncCapsule = true
                             companionSyncCapsuleTick = now
@@ -2358,9 +2373,10 @@ private fun TvPlayerHudOverlay(
             }
         }
 
-        // Discreet floating Mini Sync Capsule when adjusting Split-Audio offset via D-pad ◀/▶ (or holding video)
+        // Discreet floating Mini Sync Capsule when adjusting Split-Audio offset via D-pad ◀/▶ (or holding video / priming delay)
+        val isPrimingAudioDelay = companionState.phase == CompanionPhase.BUFFERING && companionState.audioDelayMs > 0L
         AnimatedVisibility(
-            visible = (showCompanionSyncCapsule || companionState.videoHoldRemainingSec > 0) &&
+            visible = (showCompanionSyncCapsule || companionState.videoHoldRemainingSec > 0 || isPrimingAudioDelay) &&
                 companionState.isActive &&
                 !showControls &&
                 activeSheet == TvosPlayerSheet.NONE,
@@ -2389,10 +2405,12 @@ private fun TvPlayerHudOverlay(
                     text = when {
                         companionState.videoHoldRemainingSec > 0 ->
                             "Đang giữ hình ${companionState.videoHoldRemainingSec}s để khớp tiếng · Nhấn BACK để hủy"
+                        isPrimingAudioDelay && !companionState.statusNote.isNullOrBlank() ->
+                            companionState.statusNote!!
                         companionState.passthroughUnsupported ->
                             "Cảnh báo: Luồng âm thanh passthrough không hỗ trợ chỉnh trễ PCM"
                         else ->
-                            "◀ Tiếng sớm hơn (-0.5s)   ·   Tiếng chậm hơn (+0.5s) ▶"
+                            "◀ Tiếng sớm hơn  ·  Tiếng chậm hơn ▶  (bấm liên tục tăng tốc ±2s / ±5s / ±10s, tối đa 3 phút)"
                     },
                     color = CinemaGold,
                     fontSize = 12.5.sp,
@@ -3561,21 +3579,26 @@ private fun TvosPlayerBottomSheet(
                                         )
                                         Text(
                                             text = companionState.statusNote
-                                                ?: "Ẩn bảng xong có thể bấm trực tiếp ◀ / ▶ trên remote để chỉnh ±0.5s",
+                                                ?: "Hỗ trợ lùi tiếng tới 3 phút (180s) · Ẩn bảng bấm ◀ / ▶ để chỉnh tinh ±0.5s",
                                             color = if (companionState.rebufferDriftWarning) CinemaGold else CinemaTextMuted,
                                             fontSize = 12.sp,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                         TvosSheetOptionPill(
-                                            label = "Sớm -0.5s",
+                                            label = "-10s",
                                             selected = false,
                                             modifier = Modifier
                                                 .focusRequester(firstRightFocus)
                                                 .focusProperties { left = activeTabFocusRequester },
-                                            onClick = { onAdjustCompanionOffset(-500L, false) }
+                                            onClick = { onAdjustCompanionOffset(-10_000L, false) }
+                                        )
+                                        TvosSheetOptionPill(
+                                            label = "-1s",
+                                            selected = false,
+                                            onClick = { onAdjustCompanionOffset(-1_000L, false) }
                                         )
                                         TvosSheetOptionPill(
                                             label = LiveSyncMath.formatShortBadge(companionState.offsetMs),
@@ -3583,9 +3606,14 @@ private fun TvosPlayerBottomSheet(
                                             onClick = { onAdjustCompanionOffset(0L, true) }
                                         )
                                         TvosSheetOptionPill(
-                                            label = "Chậm +0.5s",
+                                            label = "+1s",
                                             selected = false,
-                                            onClick = { onAdjustCompanionOffset(+500L, false) }
+                                            onClick = { onAdjustCompanionOffset(+1_000L, false) }
+                                        )
+                                        TvosSheetOptionPill(
+                                            label = "+10s",
+                                            selected = false,
+                                            onClick = { onAdjustCompanionOffset(+10_000L, false) }
                                         )
                                     }
                                 }
@@ -3603,7 +3631,7 @@ private fun TvosPlayerBottomSheet(
                                         !ocrSyncState.lastResultSummary.isNullOrBlank() ->
                                             ocrSyncState.lastResultSummary!!
                                         else ->
-                                            "Quét đồng hồ MM:SS trên 2 nguồn (VD: Hình 15:20 · Tiếng 15:30 → tự lùi tiếng 10s)"
+                                            "Quét đồng hồ MM:SS trên 2 nguồn (hỗ trợ lệch tới 3 phút, VD: Hình 15:20 · Tiếng 16:05 → tự lùi tiếng 45s)"
                                     },
                                     selected = ocrSyncState.isScanning,
                                     leadingIcon = Icons.Default.Sync,

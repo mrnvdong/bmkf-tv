@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.PixelCopy
 import android.view.SurfaceView
 import androidx.compose.runtime.Immutable
@@ -48,11 +49,13 @@ data class MatchClockOcrUiState(
 
 /**
  * Hardened 1-tap Scoreboard Match-Clock Auto-Sync ("Quét đồng hồ khớp tiếng OCR"):
- *  - Monotonic [scanToken] + serialized cancellation prevent overlapping scans or stuck `isScanning=true`.
- *  - Safe async native ownership: never recycles a [Bitmap] or closes [TextRecognizer] while `PixelCopy`
- *    or an ML Kit `Task` is still in flight; always rethrows [CancellationException].
- *  - Uses `holder.surfaceFrame` for `PixelCopy`, 3 overlapping top scoreboard crops (left/center/right),
- *    strict total deadline (16 s), and aborts without applying if user offset or playback state changed mid-scan.
+ *  - Works on BOTH standard GPU-composited TVs (`PixelCopy`) AND Hardware Sideband TV boxes
+ *    (Realtek RTD2851 VINATV 4K, where `PixelCopy` returns all-black `[0,0,0]` -> automatic
+ *    sequential software stream probe with live-offset reconciliation, max 1 SW decoder at a time!).
+ *  - Supports up to 180s (3 minutes) audio delay with instant rolling-history rewind!
+ *  - Smart Lock-On OCR scans Top-Left/Right/Center + Bottom fallback on Frame #1, then locks onto
+ *    the winning scoreboard region for Frames #2–3 (~4x faster on Android 9 TV CPUs).
+ *  - Always notifies via `onToast` on every terminal outcome and logs breadcrumbs under `MatchClockOcr`.
  */
 @UnstableApi
 class MatchClockOcrSyncController(
@@ -69,22 +72,22 @@ class MatchClockOcrSyncController(
     private var scanJob: Job? = null
     private var scanToken: Long = 0L
 
+    private data class LockedRegionHint(
+        val useBottomStrip: Boolean,
+        val regionIndex: Int,
+        val invert: Boolean
+    )
+
     fun startClockSyncScan() {
         val blockedReason = companionAudioController.checkClockSyncPreconditions()
         if (blockedReason != null) {
+            Log.w(LOG_TAG, "Scan blocked: $blockedReason")
             _state.value = MatchClockOcrUiState(
                 isScanning = false,
                 lastResultSummary = blockedReason,
                 isError = true
             )
             onToast(blockedReason)
-            return
-        }
-
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-            val msg = "Thiết bị Android < 7 không hỗ trợ chụp khung hình PixelCopy"
-            _state.value = MatchClockOcrUiState(isScanning = false, lastResultSummary = msg, isError = true)
-            onToast(msg)
             return
         }
 
@@ -98,13 +101,14 @@ class MatchClockOcrSyncController(
             isScanning = true,
             stageLabel = "Đang chuẩn bị quét đồng hồ trận đấu…"
         )
+        onToast("Đang quét đồng hồ MM:SS trên 2 nguồn (mất ~10–15 giây)…")
+        Log.i(LOG_TAG, "=== START OCR SCAN token=$myToken gen=$boundGen initOffset=${initialOffsetSnapshot}ms ===")
 
         scanJob = scope.launch {
-            // Serialize against any cancelling previous scan so SW video / ImageReader never overlap!
             previousJob?.cancelAndJoin()
             if (myToken != scanToken) return@launch
 
-            val videoBitmaps = mutableListOf<Pair<Bitmap, Long>>()
+            var videoStrips: List<CompanionCapturedStrip> = emptyList()
             var audioStrips: List<CompanionCapturedStrip> = emptyList()
             var recognizer: TextRecognizer? = null
             val pendingMlKitTasks = AtomicInteger(0)
@@ -115,7 +119,7 @@ class MatchClockOcrSyncController(
                 if (myToken != scanToken) return false
                 if (boundGen != companionAudioController.currentGenerationId) return false
                 val compState = companionAudioController.state.value
-                if (compState.phase != CompanionPhase.PLAYING) return false
+                if (!compState.isActive) return false
                 if (compState.offsetMs != initialOffsetSnapshot) return false
                 if (companionAudioController.currentDiscontinuityCount != initialDiscontinuity) return false
                 return true
@@ -123,61 +127,83 @@ class MatchClockOcrSyncController(
 
             try {
                 val scanResult = withTimeoutOrNull(TOTAL_SCAN_DEADLINE_MS) {
-                    // Phase 1: Capture 3 top-strip frames from Video A via PixelCopy (spaced 1.7s apart)
-                    for (i in 1..CAPTURE_FRAME_COUNT) {
-                        if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
-                        if (myToken == scanToken) {
-                            _state.value = MatchClockOcrUiState(
-                                isScanning = true,
-                                stageLabel = "Đang đọc đồng hồ luồng HÌNH ($i/$CAPTURE_FRAME_COUNT)…"
-                            )
-                        }
-                        val sv = surfaceViewProvider()
-                        if (sv == null || !sv.holder.surface.isValid) {
-                            return@withTimeoutOrNull "err:Không chụp được khung hình luồng video (Surface không hợp lệ)"
-                        }
-                        val cap = captureSurfaceTopStrip(sv)
-                        if (cap != null) {
-                            videoBitmaps += cap
-                        }
-                        if (i < CAPTURE_FRAME_COUNT) {
-                            delay(FRAME_SPACING_MS)
-                        }
-                    }
-
-                    if (videoBitmaps.size < 2) {
-                        return@withTimeoutOrNull "err:Không chụp được khung hình video (luồng có bảo vệ DRM hoặc đang tải)"
-                    }
-                    if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
-
-                    // Phase 2: Capture 3 top-strip grayscale frames from Companion B via SW-only decoder
+                    // Phase 1: Capture Video A scoreboard strips (fast PixelCopy probe first,
+                    // automatic SW stream probe fallback on Realtek / Sideband TV boxes!)
                     if (myToken == scanToken) {
                         _state.value = MatchClockOcrUiState(
                             isScanning = true,
-                            stageLabel = "Đang đọc đồng hồ luồng TIẾNG BLV (3 khung)…"
+                            stageLabel = "Bước 1/3: Đang đọc đồng hồ luồng HÌNH…"
+                        )
+                    }
+
+                    val pixelCopyResult = tryCaptureVideoViaPixelCopy(
+                        isStillValid = ::isScanStillValid,
+                        onProgress = { idx ->
+                            if (myToken == scanToken) {
+                                _state.value = MatchClockOcrUiState(
+                                    isScanning = true,
+                                    stageLabel = "Bước 1/3: Đang chụp luồng HÌNH ($idx/$CAPTURE_FRAME_COUNT)…"
+                                )
+                            }
+                        }
+                    )
+
+                    if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
+
+                    videoStrips = if (pixelCopyResult.size >= 2) {
+                        Log.i(LOG_TAG, "Phase 1 PixelCopy OK: ${pixelCopyResult.size} strips")
+                        pixelCopyResult
+                    } else {
+                        pixelCopyResult.forEach { it.recycleAll() }
+                        Log.i(LOG_TAG, "Phase 1 PixelCopy black/unavailable -> switching to Sideband SW probe")
+                        if (myToken == scanToken) {
+                            _state.value = MatchClockOcrUiState(
+                                isScanning = true,
+                                stageLabel = "Bước 1/3: Quét luồng HÌNH (chế độ TV 4K Sideband)…"
+                            )
+                        }
+                        companionAudioController.captureMainVideoSoftwareSnapshots(
+                            expectedGeneration = boundGen,
+                            targetCount = CAPTURE_FRAME_COUNT,
+                            spacingMs = FRAME_SPACING_MS,
+                            timeoutMs = 10_500L
+                        )
+                    }
+
+                    if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
+                    if (videoStrips.size < 2) {
+                        return@withTimeoutOrNull "err:Không đọc được hình từ luồng Video A (luồng chặn 2 kết nối hoặc DRM) — chỉnh tay bằng +10s / ◀ ▶"
+                    }
+
+                    // Phase 2: Capture Companion B scoreboard strips via standby SW-only decoder
+                    // (strictly sequential after Video A SW probe has torn down -> max 1 SW decoder!)
+                    if (myToken == scanToken) {
+                        _state.value = MatchClockOcrUiState(
+                            isScanning = true,
+                            stageLabel = "Bước 2/3: Đang đọc đồng hồ luồng TIẾNG BLV…"
                         )
                     }
                     audioStrips = companionAudioController.captureSoftwareVideoSnapshots(
                         expectedGeneration = boundGen,
                         targetCount = CAPTURE_FRAME_COUNT,
                         spacingMs = FRAME_SPACING_MS,
-                        timeoutMs = 8_500L
+                        timeoutMs = 10_500L
                     )
                     if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
 
                     if (audioStrips.size < 2) {
-                        return@withTimeoutOrNull "err:Luồng tiếng BLV không có video đồng hồ hoặc giải mã chậm — hãy chỉnh tay ◀ ▶"
+                        return@withTimeoutOrNull "err:Luồng tiếng BLV không có khung hình đồng hồ hoặc giải mã chậm — chỉnh nhanh +10s / ◀ ▶"
                     }
 
-                    // Brief 120ms breather so SW codec releases native buffers before ML Kit allocates
+                    // Brief breather so SW codec finishes releasing native memory before ML Kit runs
                     delay(120L)
                     if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
 
-                    // Phase 3: Run bundled offline ML Kit OCR sequentially
+                    // Phase 3: Fast Smart Lock-On ML Kit OCR
                     if (myToken == scanToken) {
                         _state.value = MatchClockOcrUiState(
                             isScanning = true,
-                            stageLabel = "Đang nhận diện số đồng hồ trận đấu (OCR)…"
+                            stageLabel = "Bước 3/3: Đang nhận diện số đồng hồ MM:SS (OCR)…"
                         )
                     }
 
@@ -185,26 +211,58 @@ class MatchClockOcrSyncController(
                     recognizer = rec
 
                     val videoFramesOcr = withContext(Dispatchers.Default) {
-                        videoBitmaps.map { (bmp, ts) ->
-                            val tokens = recognizeScoreboardTokens(rec, bmp, pendingMlKitTasks, deferCloseRecognizer)
-                            FrameOcrTokens(captureWallMs = ts, tokens = tokens, pcmDelayAtCaptureMs = 0L)
-                        }
-                    }
-                    if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
-
-                    val audioFramesOcr = withContext(Dispatchers.Default) {
-                        audioStrips.map { strip ->
-                            val tokens = recognizeScoreboardTokens(rec, strip.bitmap, pendingMlKitTasks, deferCloseRecognizer)
+                        var lockHint: LockedRegionHint? = null
+                        videoStrips.mapIndexed { idx, strip ->
+                            val (tokens, foundHint) = recognizeStripSmart(
+                                recognizer = rec,
+                                strip = strip,
+                                hint = lockHint,
+                                pendingTasks = pendingMlKitTasks,
+                                deferClose = deferCloseRecognizer
+                            )
+                            if (foundHint != null && lockHint == null) {
+                                lockHint = foundHint
+                            }
+                            Log.i(
+                                LOG_TAG,
+                                "Video frame[$idx] shift=${strip.timelineOffsetMs}ms tokens=${tokens.joinToString(" | ") { it.text }.take(120)}"
+                            )
                             FrameOcrTokens(
                                 captureWallMs = strip.captureWallMs,
                                 tokens = tokens,
-                                pcmDelayAtCaptureMs = strip.pcmDelayAtCaptureMs
+                                pcmDelayAtCaptureMs = strip.timelineOffsetMs
                             )
                         }
                     }
                     if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
 
-                    // Phase 4: Validate live ticking clocks on BOTH sides and apply cumulative S_new!
+                    val audioFramesOcr = withContext(Dispatchers.Default) {
+                        var lockHint: LockedRegionHint? = null
+                        audioStrips.mapIndexed { idx, strip ->
+                            val (tokens, foundHint) = recognizeStripSmart(
+                                recognizer = rec,
+                                strip = strip,
+                                hint = lockHint,
+                                pendingTasks = pendingMlKitTasks,
+                                deferClose = deferCloseRecognizer
+                            )
+                            if (foundHint != null && lockHint == null) {
+                                lockHint = foundHint
+                            }
+                            Log.i(
+                                LOG_TAG,
+                                "Audio frame[$idx] pcmDelay=${strip.timelineOffsetMs}ms tokens=${tokens.joinToString(" | ") { it.text }.take(120)}"
+                            )
+                            FrameOcrTokens(
+                                captureWallMs = strip.captureWallMs,
+                                tokens = tokens,
+                                pcmDelayAtCaptureMs = strip.timelineOffsetMs
+                            )
+                        }
+                    }
+                    if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
+
+                    // Phase 4: Validate ticking clocks on BOTH sides and apply cumulative S_new (up to 180s!)
                     val evalWallMs = SystemClock.elapsedRealtime()
                     val videoTrack = MatchClockParser.validateTickingClock(
                         frames = videoFramesOcr,
@@ -217,14 +275,20 @@ class MatchClockOcrSyncController(
                         outputLatencyCompensationMs = MatchClockParser.NOMINAL_AUDIO_OUTPUT_LATENCY_MS
                     )
 
+                    Log.i(
+                        LOG_TAG,
+                        "Validated tracks -> video=${videoTrack?.let { "${MatchClockParser.formatMatchClock(it.clockAtEvalMs)} (${it.lastRawText})" } ?: "NONE"}, " +
+                            "audio=${audioTrack?.let { "${MatchClockParser.formatMatchClock(it.clockAtEvalMs)} (${it.lastRawText})" } ?: "NONE"}"
+                    )
+
                     if (videoTrack == null && audioTrack == null) {
                         return@withTimeoutOrNull "err:Không thấy đồng hồ MM:SS đang chạy ở cả 2 nguồn (có thể nghỉ giữa hiệp / phát lại)"
                     }
                     if (videoTrack == null) {
-                        return@withTimeoutOrNull "err:Không đọc được đồng hồ MM:SS trên luồng HÌNH (đang ẩn bảng tỷ số hoặc phát lại)"
+                        return@withTimeoutOrNull "err:Không đọc được đồng hồ MM:SS trên luồng HÌNH (đang ẩn bảng tỷ số / quảng cáo)"
                     }
                     if (audioTrack == null) {
-                        return@withTimeoutOrNull "err:Không đọc được đồng hồ MM:SS trên luồng TIẾNG BLV (bị che logo hoặc chỉ hiện phút)"
+                        return@withTimeoutOrNull "err:Không đọc được đồng hồ MM:SS trên luồng TIẾNG BLV (bị che logo hoặc không hiện giây)"
                     }
 
                     if (!isScanStillValid()) return@withTimeoutOrNull "aborted_state"
@@ -237,6 +301,7 @@ class MatchClockOcrSyncController(
                         isVideoSeekable = companionAudioController.isMainVideoSeekable
                     )
 
+                    val approxVideo = videoStrips.any { it.isApproximateProbe }
                     when (decision) {
                         is MatchClockSyncDecision.AlreadySynced -> {
                             val vStr = MatchClockParser.formatMatchClock(decision.videoClockMs)
@@ -245,34 +310,44 @@ class MatchClockOcrSyncController(
                         }
 
                         is MatchClockSyncDecision.ApplyOffset -> {
+                            val hadEnoughHistory = decision.newOffsetMs <= 0L ||
+                                companionAudioController.recordedHistoryMs >= decision.newOffsetMs
                             companionAudioController.setOffsetMs(decision.newOffsetMs)
                             val vStr = MatchClockParser.formatMatchClock(decision.videoClockMs)
                             val aStr = MatchClockParser.formatMatchClock(decision.audioClockMs)
                             val offsetLabel = LiveSyncMath.formatOffsetLabel(decision.newOffsetMs)
-                            val suffix = decision.cappedWarning?.let { " · $it" } ?: " · bấm ◀ ▶ chỉnh tinh"
-                            "ok:Khớp đồng hồ: Hình $vStr · Tiếng $aStr → $offsetLabel$suffix"
+                            val extra = when {
+                                decision.cappedWarning != null -> " · ${decision.cappedWarning}"
+                                !hadEnoughHistory -> " · đang nạp đệm lịch sử (giữ tiếng gốc)"
+                                approxVideo -> " · khớp tức thì! Bấm ◀ ▶ tinh chỉnh ±1s nếu cần"
+                                else -> " · khớp tức thì! Bấm ◀ ▶ chỉnh tinh"
+                            }
+                            Log.i(LOG_TAG, "APPLIED sync offset=${decision.newOffsetMs}ms (V=$vStr A=$aStr approx=$approxVideo instant=$hadEnoughHistory)")
+                            "ok:Khớp đồng hồ: Hình $vStr · Tiếng $aStr → $offsetLabel$extra"
                         }
 
                         is MatchClockSyncDecision.OutOfRange -> {
                             val vStr = MatchClockParser.formatMatchClock(decision.videoClockMs)
                             val aStr = MatchClockParser.formatMatchClock(decision.audioClockMs)
                             val diffSec = abs(decision.rawNewOffsetMs) / 1000L
-                            "err:Lệch quá lớn (${diffSec}s: Hình $vStr · Tiếng $aStr) — kiểm tra đúng trận/hiệp rồi thử lại"
+                            "err:Lệch quá 3 phút (${diffSec}s: Hình $vStr · Tiếng $aStr) — kiểm tra đúng trận/hiệp rồi thử lại"
                         }
                     }
                 }
 
                 finalUiState = when {
-                    scanResult == null -> MatchClockOcrUiState(
-                        isScanning = false,
-                        lastResultSummary = "Quá thời gian quét đồng hồ (16s) — hãy thử lại hoặc chỉnh tay ◀ ▶",
-                        isError = true
-                    )
-                    scanResult == "aborted_state" -> MatchClockOcrUiState(
-                        isScanning = false,
-                        lastResultSummary = "Đã hủy quét do luồng phát hoặc độ lệch vừa thay đổi",
-                        isError = false
-                    )
+                    scanResult == null -> {
+                        val msg = "Quá thời gian quét đồng hồ (30s) — thử lại hoặc chỉnh nhanh +10s / ◀ ▶"
+                        Log.w(LOG_TAG, "OCR scan timed out at ${TOTAL_SCAN_DEADLINE_MS}ms")
+                        onToast(msg)
+                        MatchClockOcrUiState(isScanning = false, lastResultSummary = msg, isError = true)
+                    }
+                    scanResult == "aborted_state" -> {
+                        val msg = "Đã dừng quét do luồng phát hoặc độ lệch vừa thay đổi"
+                        Log.w(LOG_TAG, "OCR scan aborted due to state change")
+                        onToast(msg)
+                        MatchClockOcrUiState(isScanning = false, lastResultSummary = msg, isError = false)
+                    }
                     scanResult.startsWith("ok:") -> {
                         val msg = scanResult.removePrefix("ok:")
                         onToast(msg)
@@ -280,6 +355,7 @@ class MatchClockOcrSyncController(
                     }
                     else -> {
                         val msg = scanResult.removePrefix("err:")
+                        Log.w(LOG_TAG, "OCR scan error: $msg")
                         onToast(msg)
                         MatchClockOcrUiState(isScanning = false, lastResultSummary = msg, isError = true)
                     }
@@ -294,10 +370,10 @@ class MatchClockOcrSyncController(
                 throw ce
             } catch (t: Throwable) {
                 val msg = "Lỗi quét đồng hồ OCR: ${t.message?.take(48) ?: t.javaClass.simpleName}"
+                Log.e(LOG_TAG, msg, t)
                 onToast(msg)
                 finalUiState = MatchClockOcrUiState(isScanning = false, lastResultSummary = msg, isError = true)
             } finally {
-                // Safe deferred close so an abandoned ML Kit Task never crashes native JNI!
                 val rec = recognizer
                 if (rec != null) {
                     if (pendingMlKitTasks.get() == 0) {
@@ -309,8 +385,8 @@ class MatchClockOcrSyncController(
                         }
                     }
                 }
-                videoBitmaps.forEach { (b, _) -> runCatching { b.recycle() } }
-                audioStrips.forEach { s -> runCatching { s.bitmap.recycle() } }
+                videoStrips.forEach { it.recycleAll() }
+                audioStrips.forEach { it.recycleAll() }
                 if (myToken == scanToken) {
                     _state.value = finalUiState ?: MatchClockOcrUiState(isScanning = false)
                     if (scanJob?.isCompleted == true || scanJob?.isCancelled == true) {
@@ -342,16 +418,78 @@ class MatchClockOcrSyncController(
         scope.cancel()
     }
 
-    private suspend fun captureSurfaceTopStrip(surfaceView: SurfaceView): Pair<Bitmap, Long>? {
+    /**
+     * Quickly probes PixelCopy (up to 2 attempts spaced 320ms so a single genuine black cut doesn't
+     * trigger unnecessary fallback). On Realtek sideband TV boxes, both probes return `[0,0,0]`
+     * in ~350ms and immediately fall back to the software stream probe!
+     */
+    private suspend fun tryCaptureVideoViaPixelCopy(
+        isStillValid: () -> Boolean,
+        onProgress: (Int) -> Unit
+    ): List<CompanionCapturedStrip> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return emptyList()
+        val results = mutableListOf<CompanionCapturedStrip>()
+
+        // Quick 2-shot probe to verify PixelCopy produces non-black pixels on this TV box
+        var firstStrip: CompanionCapturedStrip? = null
+        for (attempt in 1..2) {
+            if (!isStillValid()) return emptyList()
+            val sv = surfaceViewProvider() ?: return emptyList()
+            if (!sv.holder.surface.isValid) return emptyList()
+            firstStrip = captureSurfaceStrips(sv)
+            if (firstStrip != null) break
+            if (attempt == 1) delay(320L)
+        }
+        if (firstStrip == null) return emptyList()
+
+        results += firstStrip
+        onProgress(1)
+        for (i in 2..CAPTURE_FRAME_COUNT) {
+            delay(FRAME_SPACING_MS)
+            if (!isStillValid()) {
+                results.forEach { it.recycleAll() }
+                return emptyList()
+            }
+            onProgress(i)
+            val sv = surfaceViewProvider() ?: break
+            if (!sv.holder.surface.isValid) break
+            val next = captureSurfaceStrips(sv)
+            if (next != null) {
+                results += next
+            }
+        }
+        return results
+    }
+
+    private suspend fun captureSurfaceStrips(surfaceView: SurfaceView): CompanionCapturedStrip? {
         val frameRect = surfaceView.holder.surfaceFrame
         val sw = frameRect.width().takeIf { it > 0 } ?: surfaceView.width
         val sh = frameRect.height().takeIf { it > 0 } ?: surfaceView.height
         if (sw < 120 || sh < 120) return null
-        val cropH = (sh * 0.28f).toInt().coerceIn(64, sh)
-        val outW = sw.coerceAtMost(960)
-        val outH = ((cropH.toLong() * outW.toLong()) / sw.toLong()).toInt().coerceAtLeast(32)
+
+        val topCropH = (sh * 0.28f).toInt().coerceIn(64, sh)
+        val topBmp = pixelCopyRect(surfaceView, Rect(0, 0, sw, topCropH), sw, topCropH) ?: return null
+        val botStart = (sh * 0.74f).toInt().coerceIn(0, (sh - 64).coerceAtLeast(0))
+        val botH = (sh - botStart).coerceIn(64, sh)
+        val botBmp = pixelCopyRect(surfaceView, Rect(0, botStart, sw, sh), sw, botH)
+        return CompanionCapturedStrip(
+            topStrip = topBmp,
+            bottomStrip = botBmp,
+            captureWallMs = SystemClock.elapsedRealtime(),
+            timelineOffsetMs = 0L,
+            isApproximateProbe = false
+        )
+    }
+
+    private suspend fun pixelCopyRect(
+        surfaceView: SurfaceView,
+        srcRect: Rect,
+        srcW: Int,
+        srcH: Int
+    ): Bitmap? {
+        val outW = srcW.coerceAtMost(960)
+        val outH = ((srcH.toLong() * outW.toLong()) / srcW.toLong()).toInt().coerceAtLeast(32)
         val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val srcRect = Rect(0, 0, sw, cropH)
         val deferred = CompletableDeferred<Int>()
         val abandoned = AtomicBoolean(false)
 
@@ -374,16 +512,15 @@ class MatchClockOcrSyncController(
                 bmp.recycle()
                 return null
             }
-            val copyResult = withTimeoutOrNull(1_600L) { deferred.await() }
+            val copyResult = withTimeoutOrNull(1_400L) { deferred.await() }
             if (copyResult == null) {
-                // PixelCopy still in flight -> hand ownership to callback instead of racing recycle()!
                 abandoned.set(true)
                 null
             } else if (copyResult != PixelCopy.SUCCESS || isMostlyBlack(bmp)) {
                 bmp.recycle()
                 null
             } else {
-                bmp to SystemClock.elapsedRealtime()
+                bmp
             }
         } catch (ce: CancellationException) {
             abandoned.set(true)
@@ -415,12 +552,103 @@ class MatchClockOcrSyncController(
     }
 
     /**
-     * Crops 3 overlapping top regions (left `0..46%`, center `27..73%`, right `54..100%`) so scorebugs
-     * positioned at top-left, top-center, or top-right are NEVER sliced in half!
+     * Smart Lock-On OCR:
+     *  - If [hint] is present (from Frame #1), tries that EXACT region + polarity first (~1 ML Kit call!).
+     *  - Otherwise scans top-left, top-right, top-center, and bottom-left/right (if top found no clock).
      */
-    private suspend fun recognizeScoreboardTokens(
+    private suspend fun recognizeStripSmart(
+        recognizer: TextRecognizer,
+        strip: CompanionCapturedStrip,
+        hint: LockedRegionHint?,
+        pendingTasks: AtomicInteger,
+        deferClose: AtomicBoolean
+    ): Pair<List<OcrTokenBox>, LockedRegionHint?> {
+        if (hint != null) {
+            val targetBmp = if (hint.useBottomStrip) strip.bottomStrip else strip.topStrip
+            if (targetBmp != null) {
+                val fastTokens = scanSingleRegion(
+                    recognizer = recognizer,
+                    fullStrip = targetBmp,
+                    regionIndex = hint.regionIndex,
+                    invert = hint.invert,
+                    yBandOffset = if (hint.useBottomStrip) 0.5f else 0.0f,
+                    pendingTasks = pendingTasks,
+                    deferClose = deferClose
+                )
+                if (hasAnyClockLikeToken(fastTokens)) {
+                    return fastTokens to hint
+                }
+            }
+        }
+
+        val allTokens = mutableListOf<OcrTokenBox>()
+        var singleClockRegionHint: LockedRegionHint? = null
+        var distinctClockRegions = 0
+
+        // Scan ALL 3 top regions (left, right, center) on normal pass so a static channel wall clock
+        // (e.g. `21:45` in top-left) never prevents finding the real ticking match clock in top-center/right!
+        val topScanOrder = intArrayOf(0, 2, 1)
+        val regionFoundNormal = BooleanArray(3)
+        for (rIdx in topScanOrder) {
+            val pass1 = scanSingleRegion(recognizer, strip.topStrip, rIdx, invert = false, yBandOffset = 0.0f, pendingTasks, deferClose)
+            allTokens += pass1
+            if (hasStrictClockToken(pass1)) {
+                regionFoundNormal[rIdx] = true
+                distinctClockRegions++
+                singleClockRegionHint = LockedRegionHint(useBottomStrip = false, regionIndex = rIdx, invert = false)
+            }
+        }
+        // Only run inverted contrast pass if NO region on top strip yielded a strict colon clock on normal pass
+        if (distinctClockRegions == 0) {
+            for (rIdx in topScanOrder) {
+                val pass2 = scanSingleRegion(recognizer, strip.topStrip, rIdx, invert = true, yBandOffset = 0.0f, pendingTasks, deferClose)
+                allTokens += pass2
+                if (hasStrictClockToken(pass2)) {
+                    distinctClockRegions++
+                    singleClockRegionHint = LockedRegionHint(useBottomStrip = false, regionIndex = rIdx, invert = true)
+                }
+            }
+        }
+
+        // Fallback: scan BOTTOM strip (ESPN / FOX / TNT bottom-left & bottom-right scorebugs) if top had 0 strict clocks
+        val bot = strip.bottomStrip
+        if (distinctClockRegions == 0 && bot != null) {
+            for (rIdx in intArrayOf(0, 2)) {
+                val pass1 = scanSingleRegion(recognizer, bot, rIdx, invert = false, yBandOffset = 0.5f, pendingTasks, deferClose)
+                allTokens += pass1
+                if (hasStrictClockToken(pass1)) {
+                    distinctClockRegions++
+                    singleClockRegionHint = LockedRegionHint(useBottomStrip = true, regionIndex = rIdx, invert = false)
+                } else {
+                    val pass2 = scanSingleRegion(recognizer, bot, rIdx, invert = true, yBandOffset = 0.5f, pendingTasks, deferClose)
+                    allTokens += pass2
+                    if (hasStrictClockToken(pass2)) {
+                        distinctClockRegions++
+                        singleClockRegionHint = LockedRegionHint(useBottomStrip = true, regionIndex = rIdx, invert = true)
+                    }
+                }
+            }
+        }
+
+        // Only lock fast-path region hint if exactly 1 unambiguous strict-colon clock region was found!
+        return allTokens to (if (distinctClockRegions == 1) singleClockRegionHint else null)
+    }
+
+    private fun hasStrictClockToken(tokens: List<OcrTokenBox>): Boolean {
+        return tokens.any { MatchClockParser.parseClockMs(it.text) != null }
+    }
+
+    private fun hasAnyClockLikeToken(tokens: List<OcrTokenBox>): Boolean {
+        if (tokens.isEmpty()) return false
+        return MatchClockParser.extractFrameCandidates(FrameOcrTokens(0L, tokens, 0L)).isNotEmpty()
+    }
+
+    private suspend fun scanSingleRegion(
         recognizer: TextRecognizer,
         fullStrip: Bitmap,
+        regionIndex: Int,
+        invert: Boolean,
+        yBandOffset: Float,
         pendingTasks: AtomicInteger,
         deferClose: AtomicBoolean
     ): List<OcrTokenBox> {
@@ -429,43 +657,29 @@ class MatchClockOcrSyncController(
         if (w < 64 || h < 24) return emptyList()
 
         val regionW = (w * 0.46f).toInt().coerceIn(32, w)
-        val centerStart = ((w - regionW) / 2).coerceIn(0, (w - regionW).coerceAtLeast(0))
-        val rightStart = (w - regionW).coerceAtLeast(0)
-        val regions = listOf(
-            Triple(0, regionW, 0.0f),
-            Triple(centerStart, regionW, centerStart.toFloat() / w.toFloat()),
-            Triple(rightStart, regionW, rightStart.toFloat() / w.toFloat())
-        )
+        val xStart = when (regionIndex) {
+            0 -> 0
+            1 -> ((w - regionW) / 2).coerceIn(0, (w - regionW).coerceAtLeast(0))
+            else -> (w - regionW).coerceAtLeast(0)
+        }
+        val xNormOffset = xStart.toFloat() / w.toFloat()
         val spanNorm = regionW.toFloat() / w.toFloat()
 
-        val allTokens = mutableListOf<OcrTokenBox>()
-        for ((xStart, rw, xNormOffset) in regions) {
-            val crop = Bitmap.createBitmap(fullStrip, xStart, 0, rw, h)
-            try {
-                val pass1 = upscaleAndBoostContrast(crop, invert = false)
-                val tokens1 = runMlKitTaskOwningBitmap(recognizer, pass1, xNormOffset, spanNorm, pendingTasks, deferClose)
-                allTokens += tokens1
-                val foundClock1 = tokens1.any { MatchClockParser.parseClockMs(it.text) != null }
-                if (!foundClock1) {
-                    val pass2 = upscaleAndBoostContrast(crop, invert = true)
-                    val tokens2 = runMlKitTaskOwningBitmap(recognizer, pass2, xNormOffset, spanNorm, pendingTasks, deferClose)
-                    allTokens += tokens2
-                }
-            } finally {
-                crop.recycle()
-            }
+        val crop = Bitmap.createBitmap(fullStrip, xStart, 0, regionW, h)
+        return try {
+            val boosted = upscaleAndBoostContrast(crop, invert = invert)
+            runMlKitTaskOwningBitmap(recognizer, boosted, xNormOffset, spanNorm, yBandOffset, pendingTasks, deferClose)
+        } finally {
+            crop.recycle()
         }
-        return allTokens
     }
 
-    /**
-     * Takes full ownership of [bmp] so it is NEVER recycled while ML Kit is still processing it!
-     */
     private suspend fun runMlKitTaskOwningBitmap(
         recognizer: TextRecognizer,
         bmp: Bitmap,
         xNormOffset: Float,
         xNormSpan: Float,
+        yBandOffset: Float,
         pendingTasks: AtomicInteger,
         deferClose: AtomicBoolean
     ): List<OcrTokenBox> {
@@ -484,13 +698,13 @@ class MatchClockOcrSyncController(
                 }
             }
 
-        val result = withTimeoutOrNull(2_000L) { deferred.await() } ?: return emptyList()
+        val result = withTimeoutOrNull(2_400L) { deferred.await() } ?: return emptyList()
         val tokens = mutableListOf<OcrTokenBox>()
         for (block in result.textBlocks) {
             for (line in block.lines) {
                 val box = line.boundingBox
                 val cx = if (box != null) xNormOffset + ((box.exactCenterX() / bw) * xNormSpan) else xNormOffset + xNormSpan / 2f
-                val cy = if (box != null) (box.exactCenterY() / bh) else 0.5f
+                val cy = yBandOffset + (if (box != null) (box.exactCenterY() / bh) * 0.5f else 0.25f)
                 val hn = if (box != null) (box.height() / bh) else 0.1f
                 tokens += OcrTokenBox(
                     text = line.text,
@@ -537,8 +751,9 @@ class MatchClockOcrSyncController(
     }
 
     companion object {
+        private const val LOG_TAG = "MatchClockOcr"
         private const val CAPTURE_FRAME_COUNT = 3
-        private const val FRAME_SPACING_MS = 1_700L
-        private const val TOTAL_SCAN_DEADLINE_MS = 16_000L
+        private const val FRAME_SPACING_MS = 1_350L
+        private const val TOTAL_SCAN_DEADLINE_MS = 30_000L
     }
 }

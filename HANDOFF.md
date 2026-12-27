@@ -1,11 +1,11 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói, AI Dịch Phụ đề & Thuyết minh AI)
 
 ## 1. Trạng thái hiện tại
-- **Cập nhật:** `2026-12-28` — **Phiên bản:** `v5.0.0` (`versionCode = 39`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **TỰ KHỚP TIẾNG BLV THEO ĐỒNG HỒ TRẬN ĐẤU `MM:SS` (QUÉT OCR OFFLINE 3 KHUNG + PIXELCOPY + SW-ONLY SNAPSHOT, 0 HW DECODER PHỤ, APK GỌN ARM-ONLY `15 MB`), CÀI LIVE TRÊN VINATV 4K & OTA LIVE**.
+- **Cập nhật:** `2026-12-28` — **Phiên bản:** `v5.0.1` (`versionCode = 40`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **LÙI TIẾNG BLV TỚI 3 PHÚT (`180s`) BẰNG BỘ ĐỆM LỊCH SỬ CUỐN CHIẾU DIRECTBYTEBUFFER (`0 MB` JAVA HEAP, TUA LÙI TỨC THÌ 15ms) + FIX TRIỆT ĐỂ OCR KHỚP ĐỒNG HỒ TRÊN TV REALTEK 4K SIDEBAND + NÚT `-10s/-1s/+1s/+10s` & TĂNG TỐC `◀/▶`, CÀI LIVE TRÊN VINATV 4K & OTA LIVE**.
 - **Kiểm thử, Build & OTA:**
-  - `muse_review` độc lập: sửa sạch toàn bộ P0/P1 cho cả Split Audio lẫn Match-Clock OCR Sync (SW-only Google codec whitelist + error-guard không bao giờ làm sập tiếng BLV, `scanToken` + serialized cancel, safe async Bitmap/ML Kit ownership, 3 crop chồng lấn, lọc phát lại EN+VI, gộp bù giờ tách dòng, FLV hold cap `-15s`).
-  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34` / `Media3 1.4.1`): **`./gradlew testDebugUnitTest lintVitalRelease assembleRelease` PASS 100%** (bao gồm `MatchClockParserTest` 8/8 + `CompanionAudioSyncTest` 8/8), ký khóa `fc875114...` (`dist_builds/bmkf-tv-v5.0.0-release.apk`, `15 MB` ARM-only).
-  - **OTA Live:** `https://car.nguyendong.cv/downloads/BMKF-TV.apk` (`versionCode = 39`, `versionName = 5.0.0`).
+  - `muse_review` độc lập (2 vòng): sửa sạch mọi lỗi P0/P1 gồm biên wrap-around đúng `180s`, `synchronized` concurrency, giới hạn burst no-drop của `OcrSnapshotVideoRenderer`, `ImageReader` luôn drain `acquireLatestImage().close()`, Realtek Sideband SW probe fallback (do `PixelCopy` trả về `0%` non-black trên `OMX.RTK`), chặn `STATE_BUFFERING` hủy nhầm scan OCR, khóa Smart Lock-On chỉ trên token `:` chặt, và loại bỏ log URL.
+  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34` / `Media3 1.4.1`): **`./gradlew testDebugUnitTest lintVitalRelease assembleRelease` PASS 100%** (bao gồm test wrap-around 200s ở biên đúng 180s + instant rewind từ lịch sử + 45s/180s OCR), ký khóa `fc875114...` (`dist_builds/bmkf-tv-v5.0.1-release.apk`, `15 MB` ARM-only).
+  - **OTA Live:** `https://car.nguyendong.cv/downloads/BMKF-TV.apk` (`versionCode = 40`, `versionName = 5.0.1`).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`). Note 8 đã giữ sẵn keystore `fc875114...`, `local.properties` và Wrangler auth để tự build/cài/OTA không cần Mac.
 
 ## 2. Đã hoàn thành (`v4.9.0` — Tách Hình & Tiếng BLV Thể thao)
