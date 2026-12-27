@@ -55,13 +55,38 @@ object SportMatchMerger {
         "newcastleunited" to "newcastle",
         "westhamunited" to "westham",
         "leicestercity" to "leicester",
+        "nottmforest" to "nottinghamforest",
+        "nottingham" to "nottinghamforest",
+        "brightonhovealbion" to "brighton",
+        "brightonandhovealbion" to "brighton",
+        "ipswichtown" to "ipswich",
+        "leedsunited" to "leeds",
+        "sheffieldunited" to "sheffieldutd",
         "intermilan" to "inter",
         "internazionale" to "inter",
+        "acmilan" to "milan",
+        "asroma" to "roma",
+        "sscnapoli" to "napoli",
+        "juve" to "juventus",
         "bayernmunich" to "bayern",
         "bayernmunchen" to "bayern",
         "borussiadortmund" to "dortmund",
         "bvb" to "dortmund",
-        "barca" to "barcelona"
+        "bayerleverkusen" to "leverkusen",
+        "bayer04leverkusen" to "leverkusen",
+        "rbleipzig" to "leipzig",
+        "barca" to "barcelona",
+        "atleticomadrid" to "atletico",
+        "atlmadrid" to "atletico",
+        "realsociedad" to "sociedad",
+        "realbetis" to "betis",
+        "athleticbilbao" to "bilbao",
+        "athleticclub" to "bilbao"
+    )
+
+    private val LEADING_LEAGUE_PREFIX_REGEX = Regex(
+        """^\s*(?:Premier League|La Liga|Serie A|Bundesliga|Ligue 1|Champions League|UEFA Champions League|Europa League|Conference League|FA Cup|Carabao Cup|EFL Cup|MLS|Saudi Pro League|V-League|World Cup|Euro)\s*[:\-–|]\s*""",
+        RegexOption.IGNORE_CASE
     )
 
     fun isMergedMatchId(id: String): Boolean = id.startsWith(MERGED_ID_PREFIX)
@@ -145,10 +170,31 @@ object SportMatchMerger {
     fun sanitizeMatchDisplayTitle(rawTitle: String): String {
         return rawTitle
             .let { LEADING_BRACKET_TAG_REGEX.replace(it, "") }
+            .let { LEADING_LEAGUE_PREFIX_REGEX.replace(it, "") }
             .let { TRAILING_SCORE_PAREN_REGEX.replace(it, "") }
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
             .ifBlank { rawTitle.trim() }
+    }
+
+    /**
+     * Fuzzy 2-team equivalence check between international SportXZ titles (e.g. "Nottingham Forest vs Tottenham Hotspur")
+     * and Vietnamese BLV titles (e.g. "Nottm Forest - Tottenham").
+     * Requires BOTH teams to match (exact or >=4-char prefix/substring) so unrelated matches NEVER collide.
+     */
+    fun matchesTeamPairFuzzy(teamPairA: String, teamPairB: String): Boolean {
+        if (!teamPairA.contains('|') || !teamPairB.contains('|')) return false
+        if (teamPairA == teamPairB) return true
+        val (a1, a2) = teamPairA.split('|', limit = 2)
+        val (b1, b2) = teamPairB.split('|', limit = 2)
+        fun teamClose(x: String, y: String): Boolean {
+            if (x.isEmpty() || y.isEmpty()) return false
+            if (x == y) return true
+            val minLen = minOf(x.length, y.length)
+            return minLen >= 4 && (x.contains(y) || y.contains(x))
+        }
+        return (teamClose(a1, b1) && teamClose(a2, b2)) ||
+            (teamClose(a1, b2) && teamClose(a2, b1))
     }
 
     fun canonicalMatchSignature(

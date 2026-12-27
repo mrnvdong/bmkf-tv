@@ -114,14 +114,21 @@ class MovieRepository(
 
     fun provider(sourceId: SourceId): MovieSourceProvider = providers.getValue(sourceId)
 
-    suspend fun findSiblingSportBroadcasterServers(
+    suspend fun fetchCrossBroadcasterAudioCatalog(
         movie: MovieItem,
-        existingServers: List<EpisodeServer>
-    ): List<EpisodeServer> {
-        if (movie.source != SourceId.SPORT_TV) return emptyList()
+        existingServers: List<EpisodeServer>,
+        currentVideoBroadcasterKey: String
+    ): com.bmkf.tv.player.CrossBroadcasterAudioCatalog {
+        if (movie.source != SourceId.SPORT_TV) {
+            return com.bmkf.tv.player.CrossBroadcasterAudioCatalog()
+        }
         return runCatching {
-            sportTvProvider.findSiblingBroadcasterServers(movie, existingServers)
-        }.getOrDefault(emptyList())
+            sportTvProvider.fetchCrossBroadcasterAudioCatalog(
+                movie = movie,
+                existingServers = existingServers,
+                currentVideoBroadcasterKey = currentVideoBroadcasterKey
+            )
+        }.getOrDefault(com.bmkf.tv.player.CrossBroadcasterAudioCatalog())
     }
 
     fun trimCaches() {

@@ -28,7 +28,15 @@ data class CompanionAudioOption(
     val episodeItem: EpisodeItem? = null,
     val directStream: StreamSource? = null,
     val sourceServerIndex: Int = -1,
-    val isOriginal: Boolean = false
+    val isOriginal: Boolean = false,
+    val isExactMatch: Boolean = false,
+    val isLive: Boolean = false
+)
+
+@Immutable
+data class CrossBroadcasterAudioCatalog(
+    val exactMatches: List<CompanionAudioOption> = emptyList(),
+    val liveDirectory: List<CompanionAudioOption> = emptyList()
 )
 
 enum class CompanionPhase {
@@ -51,7 +59,10 @@ data class CompanionAudioUiState(
     val videoHoldRemainingSec: Int = 0,
     val rebufferDriftWarning: Boolean = false,
     val passthroughUnsupported: Boolean = false,
-    val statusNote: String? = null
+    val statusNote: String? = null,
+    val activeStreamName: String = "",
+    val activeCandidateIndex: Int = 0,
+    val candidateStreamCount: Int = 0
 ) {
     val isActive: Boolean
         get() = activeOption != null && phase != CompanionPhase.IDLE && phase != CompanionPhase.FAILED

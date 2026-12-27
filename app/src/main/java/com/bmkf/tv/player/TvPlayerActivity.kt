@@ -930,7 +930,8 @@ private fun TvPlayerHudOverlay(
     val sleepSnapshot by SleepTimerCoordinator.state.collectAsState()
     var sleepTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val companionState by companionAudioController.state.collectAsState()
-    var siblingSportServers by remember { mutableStateOf<List<com.bmkf.tv.data.model.EpisodeServer>>(emptyList()) }
+    var crossAudioCatalog by remember { mutableStateOf(CrossBroadcasterAudioCatalog()) }
+    var companionReloadSeq by remember { mutableIntStateOf(0) }
     var isSearchingSiblingAudio by remember { mutableStateOf(false) }
     var showCompanionSyncCapsule by remember { mutableStateOf(false) }
     var companionSyncCapsuleTick by remember { mutableLongStateOf(0L) }
@@ -973,13 +974,13 @@ private fun TvPlayerHudOverlay(
         }
     }
 
-    LaunchedEffect(isLiveSport, payload.movie.id, episodeIndex) {
+    LaunchedEffect(isLiveSport, payload.movie.id, episodeIndex, currentVideoBroadcasterKey, companionReloadSeq) {
         if (!isLiveSport) return@LaunchedEffect
-        siblingSportServers = emptyList()
         isSearchingSiblingAudio = true
-        siblingSportServers = app.repository.findSiblingSportBroadcasterServers(
+        crossAudioCatalog = app.repository.fetchCrossBroadcasterAudioCatalog(
             movie = payload.movie,
-            existingServers = payload.servers
+            existingServers = payload.servers,
+            currentVideoBroadcasterKey = currentVideoBroadcasterKey
         )
         isSearchingSiblingAudio = false
     }
@@ -994,11 +995,12 @@ private fun TvPlayerHudOverlay(
     val companionAudioOptions = remember(
         isLiveSport,
         payload.servers,
-        siblingSportServers,
+        crossAudioCatalog,
         serverIndex,
         episodeIndex,
         streams,
         activeStreamIndex,
+        currentVideoBroadcasterKey,
         currentVideoBroadcasterLabel
     ) {
         if (!isLiveSport) return@remember emptyList<CompanionAudioOption>()
@@ -1014,74 +1016,81 @@ private fun TvPlayerHudOverlay(
                     isOriginal = true
                 )
             )
-            val seenBroadcasterKeys = hashSetOf<String>()
-            // 1. Sibling broadcaster servers from payload.servers (merged 6-broadcaster catalog)
+            val seenExactKeys = hashSetOf<String>()
+            val seenEpisodeIds = hashSetOf<String>()
+
+            // 1. Sibling broadcaster servers already merged in payload.servers (exact same match!)
             payload.servers.forEachIndexed { idx, srv ->
                 if (idx == serverIndex) return@forEachIndexed
                 val ep = srv.episodes.getOrNull(episodeIndex) ?: srv.episodes.firstOrNull() ?: return@forEachIndexed
                 val rawId = ep.k20VideoId.ifBlank { ep.id }
                 val bKey = SportMatchMerger.providerShortKeyForId(rawId)
+                // Do not offer SportXZ audio when user is already watching SportXZ video
+                if (bKey == currentVideoBroadcasterKey) return@forEachIndexed
                 val bName = cleanPlayerServerName(srv.serverName).ifBlank {
                     SportMatchMerger.providerDisplayNameForId(rawId)
                 }
                 val dedupeKey = if (bKey != "other") bKey else bName.lowercase(Locale.US)
-                if (seenBroadcasterKeys.add(dedupeKey)) {
+                if (seenExactKeys.add(dedupeKey)) {
+                    seenEpisodeIds.add(rawId)
                     add(
                         CompanionAudioOption(
                             id = "srv_${idx}_${ep.id}",
                             broadcasterKey = bKey,
                             broadcasterLabel = SportMatchMerger.providerCompactName(bKey).takeIf { it != "Live" } ?: bName,
                             blvLabel = bName,
-                            displayTitle = "Tiếng $bName",
-                            subtitle = "Giữ hình $currentVideoBroadcasterLabel · ghép tiếng BLV từ $bName",
+                            displayTitle = "★ Tiếng $bName",
+                            subtitle = "Trùng trận · Giữ hình $currentVideoBroadcasterLabel · ghép tiếng BLV từ $bName",
                             episodeItem = ep,
-                            sourceServerIndex = idx
+                            sourceServerIndex = idx,
+                            isExactMatch = true,
+                            isLive = true
                         )
                     )
                 }
             }
-            // 2. Sibling broadcaster servers auto-discovered via SportMatchMerger (when launched from single rail e.g. Gà Vàng)
-            siblingSportServers.forEachIndexed { idx, srv ->
-                val ep = srv.episodes.firstOrNull() ?: return@forEachIndexed
-                val rawId = ep.k20VideoId.ifBlank { ep.id }
-                val bKey = SportMatchMerger.providerShortKeyForId(rawId)
-                if (bKey == currentVideoBroadcasterKey) return@forEachIndexed
-                val bName = cleanPlayerServerName(srv.serverName).ifBlank {
-                    SportMatchMerger.providerDisplayNameForId(rawId)
+
+            // 2. Fuzzy auto-matched same-match Vietnamese BLV broadcasters (Gà Vàng, Xôi Lạc, Xôi Chè, Sút Bóng, Cola TV)
+            crossAudioCatalog.exactMatches.forEach { opt ->
+                val epId = opt.episodeItem?.k20VideoId.orEmpty()
+                if (opt.broadcasterKey != currentVideoBroadcasterKey &&
+                    seenExactKeys.add(opt.broadcasterKey) &&
+                    (epId.isEmpty() || seenEpisodeIds.add(epId))
+                ) {
+                    add(opt)
                 }
-                val dedupeKey = if (bKey != "other") bKey else bName.lowercase(Locale.US)
-                if (seenBroadcasterKeys.add(dedupeKey)) {
+            }
+
+            // 3. Full live & today's football directory across Gà Vàng, Xôi Lạc, Xôi Chè, Sút Bóng, Cola TV
+            //    (Essential when watching SportXZ 24/7 channels like Sky Sports / TNT / beIN / La Liga TV or unmatched events!)
+            crossAudioCatalog.liveDirectory.forEach { opt ->
+                val epId = opt.episodeItem?.k20VideoId.orEmpty()
+                if (opt.broadcasterKey != currentVideoBroadcasterKey &&
+                    (epId.isEmpty() || seenEpisodeIds.add(epId))
+                ) {
+                    add(opt)
+                }
+            }
+
+            // 4. Same-broadcaster alternate BLV rooms ONLY for Vietnamese BLV broadcasters (never pollute SportXZ!)
+            if (currentVideoBroadcasterKey != "sx") {
+                val seenUrls = hashSetOf<String>()
+                streams.getOrNull(activeStreamIndex)?.url?.let { seenUrls.add(it) }
+                streams.forEachIndexed { idx, st ->
+                    if (idx == activeStreamIndex || st.isWebViewFallback || st.url.isBlank()) return@forEachIndexed
+                    if (!seenUrls.add(st.url)) return@forEachIndexed
                     add(
                         CompanionAudioOption(
-                            id = "sib_${idx}_${ep.id}",
-                            broadcasterKey = bKey,
-                            broadcasterLabel = SportMatchMerger.providerCompactName(bKey).takeIf { it != "Live" } ?: bName,
-                            blvLabel = bName,
-                            displayTitle = "Tiếng $bName",
-                            subtitle = "Cùng trận · ghép tiếng BLV từ đài $bName (không tốn decoder hình)",
-                            episodeItem = ep,
-                            sourceServerIndex = -1
+                            id = "alt_stream_${idx}_${st.url.hashCode()}",
+                            broadcasterKey = currentVideoBroadcasterKey,
+                            broadcasterLabel = "$currentVideoBroadcasterLabel · ${st.name.take(22)}",
+                            blvLabel = st.name,
+                            displayTitle = "BLV khác cùng đài ($currentVideoBroadcasterLabel): ${st.name}",
+                            subtitle = "Giữ luồng hình hiện tại · đổi sang phòng BLV khác cùng đài",
+                            directStream = st
                         )
                     )
                 }
-            }
-            // 3. Alternative BLV streams within the currently active broadcaster
-            val seenUrls = hashSetOf<String>()
-            streams.getOrNull(activeStreamIndex)?.url?.let { seenUrls.add(it) }
-            streams.forEachIndexed { idx, st ->
-                if (idx == activeStreamIndex || st.isWebViewFallback || st.url.isBlank()) return@forEachIndexed
-                if (!seenUrls.add(st.url)) return@forEachIndexed
-                add(
-                    CompanionAudioOption(
-                        id = "alt_stream_${idx}_${st.url.hashCode()}",
-                        broadcasterKey = currentVideoBroadcasterKey,
-                        broadcasterLabel = "$currentVideoBroadcasterLabel · ${st.name.take(22)}",
-                        blvLabel = st.name,
-                        displayTitle = "BLV khác ($currentVideoBroadcasterLabel): ${st.name}",
-                        subtitle = "Giữ luồng hình hiện tại · đổi sang tiếng BLV khác cùng đài",
-                        directStream = st
-                    )
-                )
             }
         }
     }
@@ -2893,7 +2902,7 @@ private fun TvPlayerHudOverlay(
                 onSelectCompanionOption = { opt ->
                     val detailSnapshot = MovieDetail(
                         item = payload.movie,
-                        servers = payload.servers + siblingSportServers,
+                        servers = payload.servers,
                         imdbId = payload.imdbId
                     )
                     companionAudioController.selectOption(
@@ -2901,6 +2910,13 @@ private fun TvPlayerHudOverlay(
                         repository = app.repository,
                         movieDetail = detailSnapshot
                     )
+                },
+                onCycleCompanionBlvStream = {
+                    companionAudioController.cycleCandidateStream()
+                },
+                onRefreshCompanionCatalog = {
+                    companionReloadSeq++
+                    toastBadgeText = "Đang tải lại danh sách đài BLV (Gà Vàng, Xôi Lạc, Xôi Chè, Sút Bóng)…"
                 },
                 onAdjustCompanionOffset = { deltaMs, resetToZero ->
                     if (resetToZero) {
@@ -2929,14 +2945,16 @@ private fun TvPlayerHudOverlay(
                             broadcasterKey = oldKey,
                             broadcasterLabel = oldLabel,
                             blvLabel = oldLabel,
-                            displayTitle = "Tiếng $oldLabel",
+                            displayTitle = "★ Tiếng $oldLabel",
                             subtitle = "Đã hoán đổi hình ↔ tiếng",
                             episodeItem = oldVideoEp,
-                            sourceServerIndex = oldServerIdx
+                            sourceServerIndex = oldServerIdx,
+                            isExactMatch = true,
+                            isLive = true
                         )
                         val detailSnapshot = MovieDetail(
                             item = payload.movie,
-                            servers = payload.servers + siblingSportServers,
+                            servers = payload.servers,
                             imdbId = payload.imdbId
                         )
                         companionAudioController.selectOption(
@@ -3143,6 +3161,8 @@ private fun TvosPlayerBottomSheet(
     onSelectUpscaleMode: (VideoUpscaleMode) -> Unit,
     onSelectDialogueBoostMode: (DialogueBoostMode) -> Unit,
     onSelectCompanionOption: (CompanionAudioOption) -> Unit,
+    onCycleCompanionBlvStream: () -> Unit,
+    onRefreshCompanionCatalog: () -> Unit,
     onAdjustCompanionOffset: (deltaMs: Long, resetToZero: Boolean) -> Unit,
     onCycleCompanionAmbientMix: () -> Unit,
     onSwapVideoAndAudioBroadcaster: () -> Unit,
@@ -3411,6 +3431,40 @@ private fun TvosPlayerBottomSheet(
                 }
 
                 TvosPlayerSheet.COMPANION_AUDIO -> {
+                    var selectedBroadcasterFilter by remember { mutableStateOf("all") }
+                    val otherOptions = remember(companionAudioOptions) {
+                        companionAudioOptions.filterNot { it.isOriginal }
+                    }
+                    val countsByBroadcaster = remember(otherOptions) {
+                        otherOptions.groupingBy { it.broadcasterKey }.eachCount()
+                    }
+                    val filterPills = remember(countsByBroadcaster, otherOptions.size) {
+                        buildList {
+                            add("all" to "Tất cả BLV (${otherOptions.size})")
+                            listOf(
+                                "gv" to "Gà Vàng",
+                                "xl" to "Xôi Lạc",
+                                "xc" to "Xôi Chè",
+                                "sb" to "Sút Bóng",
+                                "cl" to "Cola TV"
+                            ).forEach { (k, label) ->
+                                val c = countsByBroadcaster[k] ?: 0
+                                if (c > 0) add(k to "$label ($c)")
+                            }
+                        }
+                    }
+                    val activeFilter = if (filterPills.any { it.first == selectedBroadcasterFilter }) {
+                        selectedBroadcasterFilter
+                    } else "all"
+
+                    val visibleOptions = remember(companionAudioOptions, activeFilter) {
+                        if (activeFilter == "all") {
+                            companionAudioOptions
+                        } else {
+                            companionAudioOptions.filter { it.isOriginal || it.broadcasterKey == activeFilter }
+                        }
+                    }
+
                     LazyColumn(
                         state = companionListState,
                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -3466,10 +3520,21 @@ private fun TvosPlayerBottomSheet(
                                     }
                                 }
                             }
+                            if (companionState.candidateStreamCount > 1) {
+                                item(key = "comp_cycle_blv_room") {
+                                    TvosSheetValueRow(
+                                        title = "Đổi phòng BLV / Link tiếng (${companionState.activeCandidateIndex + 1}/${companionState.candidateStreamCount})",
+                                        subtitle = "Đổi BLV khác của ${companionState.activeOption?.broadcasterLabel.orEmpty()} mà không tải lại luồng hình",
+                                        valueLabel = companionState.activeStreamName.ifBlank { "Link #${companionState.activeCandidateIndex + 1}" }.take(24),
+                                        leftTarget = activeTabFocusRequester,
+                                        onCycle = onCycleCompanionBlvStream
+                                    )
+                                }
+                            }
                             item(key = "comp_ambient_mix") {
                                 TvosSheetValueRow(
                                     title = "Pha âm thanh sân gốc",
-                                    subtitle = "Nên giữ 0% để tránh vang tiếng BLV gốc; chỉ bật 15% khi tiếng gốc sạch không có BLV",
+                                    subtitle = "Nên giữ 0% để tránh vang tiếng; chỉ bật 15% khi tiếng gốc sạch không có BLV",
                                     valueLabel = LiveSyncMath.ambientMixLabel(companionState.ambientMixRatio),
                                     leftTarget = activeTabFocusRequester,
                                     onCycle = onCycleCompanionAmbientMix
@@ -3489,7 +3554,41 @@ private fun TvosPlayerBottomSheet(
                             }
                         }
 
-                        itemsIndexed(companionAudioOptions, key = { _, opt -> opt.id }) { idx, opt ->
+                        // Broadcaster filter pills: pick directly from Gà Vàng / Xôi Lạc / Xôi Chè / Sút Bóng / Cola TV
+                        item(key = "comp_broadcaster_filters") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                contentPadding = PaddingValues(vertical = 2.dp)
+                            ) {
+                                itemsIndexed(filterPills, key = { _, p -> "flt_${p.first}" }) { pIdx, (key, label) ->
+                                    TvosSheetOptionPill(
+                                        label = label,
+                                        selected = key == activeFilter,
+                                        modifier = Modifier
+                                            .then(
+                                                if (!companionState.isActive && pIdx == 0) {
+                                                    Modifier.focusRequester(firstRightFocus)
+                                                } else Modifier
+                                            )
+                                            .then(
+                                                if (pIdx == 0) {
+                                                    Modifier.focusProperties { left = activeTabFocusRequester }
+                                                } else Modifier
+                                            ),
+                                        onClick = { selectedBroadcasterFilter = key }
+                                    )
+                                }
+                                item(key = "flt_refresh") {
+                                    TvosSheetOptionPill(
+                                        label = if (isSearchingSiblingAudio) "Đang tải…" else "↻ Tải lại",
+                                        selected = false,
+                                        onClick = { if (!isSearchingSiblingAudio) onRefreshCompanionCatalog() }
+                                    )
+                                }
+                            }
+                        }
+
+                        itemsIndexed(visibleOptions, key = { _, opt -> opt.id }) { _, opt ->
                             val isSelected = if (opt.isOriginal) {
                                 !companionState.isActive
                             } else {
@@ -3497,9 +3596,9 @@ private fun TvosPlayerBottomSheet(
                             }
                             val subtitleText = when {
                                 isSelected && !opt.isOriginal && companionState.phase == CompanionPhase.RESOLVING ->
-                                    "Đang tìm luồng âm thanh…"
+                                    "Đang kết nối luồng âm thanh BLV…"
                                 isSelected && !opt.isOriginal && companionState.phase == CompanionPhase.BUFFERING ->
-                                    "Đang đệm âm thanh · giữ tiếng gốc cho tới khi sẵn sàng"
+                                    companionState.statusNote ?: "Đang đệm âm thanh · giữ tiếng gốc cho tới khi sẵn sàng"
                                 isSelected && !opt.isOriginal && companionState.phase == CompanionPhase.DEGRADED ->
                                     "Luồng BLV đang lag · tạm phát tiếng gốc tự động"
                                 isSelected && !opt.isOriginal ->
@@ -3512,9 +3611,6 @@ private fun TvosPlayerBottomSheet(
                                 selected = isSelected,
                                 leadingIcon = if (opt.isOriginal) null else Icons.Default.Headphones,
                                 leftTarget = activeTabFocusRequester,
-                                modifier = if (!companionState.isActive && idx == 0) {
-                                    Modifier.focusRequester(firstRightFocus)
-                                } else Modifier,
                                 onClick = { onSelectCompanionOption(opt) }
                             )
                         }
@@ -3522,16 +3618,16 @@ private fun TvosPlayerBottomSheet(
                         if (isSearchingSiblingAudio) {
                             item(key = "comp_searching") {
                                 Text(
-                                    text = "Đang tìm thêm các đài khác (Xôi Lạc, Sút Bóng, Cola TV, SportXZ…) cùng trận…",
+                                    text = "Đang tải danh sách BLV Việt từ Gà Vàng, Xôi Lạc, Xôi Chè, Sút Bóng, Cola TV…",
                                     color = CinemaTextMuted,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                 )
                             }
-                        } else if (companionAudioOptions.size <= 1) {
+                        } else if (otherOptions.isEmpty()) {
                             item(key = "comp_none_found") {
                                 Text(
-                                    text = "Chưa tìm thấy đài khác đang phát trùng cặp đội trận này. Hãy thử mở trận từ mục \"Gộp 6 đài\" hoặc đợi trận sát giờ bóng lăn.",
+                                    text = "Chưa tải được trận nào từ Gà Vàng / Xôi Lạc / Xôi Chè / Sút Bóng. Bấm \"↻ Tải lại\" ở hàng trên để thử lại.",
                                     color = CinemaTextMuted,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)

@@ -305,8 +305,36 @@ class CompanionAudioController(
             candidateStreams = playable
             candidateIndex = 0
             retryCount = 0
+            _state.value = _state.value.copy(
+                activeStreamName = playable[0].name,
+                activeCandidateIndex = 0,
+                candidateStreamCount = playable.size
+            )
             startCompanionStream(myGen, playable[0])
         }
+    }
+
+    /**
+     * Cycles to the next BLV room / audio link within the currently active companion broadcaster
+     * (e.g. BLV Giàng A Phò -> BLV Batman on Xôi Lạc) without interrupting the primary video stream.
+     */
+    fun cycleCandidateStream() {
+        val cur = _state.value
+        if (!cur.isActive || candidateStreams.size <= 1) return
+        val myGen = ++generationId
+        val nextIdx = (candidateIndex + 1) % candidateStreams.size
+        candidateIndex = nextIdx
+        retryCount = 0
+        val chosen = candidateStreams[nextIdx]
+        _state.value = cur.copy(
+            phase = CompanionPhase.BUFFERING,
+            activeStreamName = chosen.name,
+            activeCandidateIndex = nextIdx,
+            candidateStreamCount = candidateStreams.size,
+            statusNote = "Đang đổi phòng BLV: ${chosen.name}…"
+        )
+        startCompanionStream(myGen, chosen)
+        onToast("Đổi tiếng BLV (${nextIdx + 1}/${candidateStreams.size}): ${chosen.name.take(28)}")
     }
 
     fun stopAndRestoreOriginal(toastMessage: String? = null) {
@@ -761,6 +789,11 @@ class CompanionAudioController(
         if (nextIdx < candidateStreams.size) {
             candidateIndex = nextIdx
             retryCount = 0
+            _state.value = _state.value.copy(
+                activeStreamName = candidateStreams[nextIdx].name,
+                activeCandidateIndex = nextIdx,
+                candidateStreamCount = candidateStreams.size
+            )
             startCompanionStream(boundGen, candidateStreams[nextIdx])
             return
         }

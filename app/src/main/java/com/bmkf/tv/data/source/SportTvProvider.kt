@@ -686,50 +686,21 @@ class SportTvProvider(
     }
 
     /**
-     * Discovers sibling broadcaster servers (e.g. Xôi Lạc, Sút Bóng, Cola TV, Xôi Chè, SportXZ, Gà Vàng)
-     * broadcasting the EXACT same 2-team football match — even when the user opened the match from a
-     * single-broadcaster rail instead of the merged 6-broadcaster catalog.
+     * Loads Vietnamese BLV broadcasters (`Gà Vàng`, `Xôi Lạc`, `Xôi Chè`, `Sút Bóng`, `Cola TV`)
+     * in parallel and builds a [com.bmkf.tv.player.CrossBroadcasterAudioCatalog] with both fuzzy
+     * same-match auto-matches AND the full live football BLV directory (for 24/7 SportXZ channels!).
      */
-    suspend fun findSiblingBroadcasterServers(
+    suspend fun fetchCrossBroadcasterAudioCatalog(
         movie: MovieItem,
-        existingServers: List<EpisodeServer>
-    ): List<EpisodeServer> = coroutineScope {
+        existingServers: List<EpisodeServer>,
+        currentVideoBroadcasterKey: String
+    ): com.bmkf.tv.player.CrossBroadcasterAudioCatalog = coroutineScope {
         val targetSig = SportMatchMerger.canonicalMatchSignature(
             title = movie.title,
             kickoffHint = movie.episodeCurrent.ifBlank { movie.originTitle }
         )
         val targetTeamPair = targetSig.substringBefore('@')
-        if (!targetTeamPair.contains('|')) return@coroutineScope emptyList()
-
-        val existingKeys = existingServers.mapNotNull { srv ->
-            val firstId = srv.episodes.firstOrNull()?.k20VideoId.orEmpty()
-                .ifBlank { srv.episodes.firstOrNull()?.id.orEmpty() }
-            SportMatchMerger.providerShortKeyForId(firstId).takeIf { it != "other" }
-        }.toHashSet()
-
-        val allBroadcasters = listOf(
-            "gv" to suspend {
-                if (gaVangUrlProvider().isNotBlank()) gaVangClient.fetchMatches("football") else emptyList()
-            },
-            "xl" to suspend {
-                if (xoiLacUrlProvider().isNotBlank()) xoiLacClient.fetchMatches("football") else emptyList()
-            },
-            "sb" to suspend {
-                if (sutBongUrlProvider().isNotBlank()) sutBongClient.fetchMatches("football") else emptyList()
-            },
-            "cl" to suspend {
-                if (colaTvUrlProvider().isNotBlank()) colaTvClient.fetchMatches("football") else emptyList()
-            },
-            "xc" to suspend {
-                if (xoiCheUrlProvider().isNotBlank()) xoiCheClient.fetchMatches("all") else emptyList()
-            },
-            "sx" to suspend {
-                if (sportXzUrlProvider().isNotBlank()) sportXzClient.fetchMatches("football") else emptyList()
-            }
-        ).filter { (key, _) -> key !in existingKeys }
-
-        if (allBroadcasters.isEmpty()) return@coroutineScope emptyList()
-
+        val hasTargetTeams = targetTeamPair.contains('|')
         val targetKickoffMs = SportMatchMerger.parseKickoffEpochMs(
             movie.episodeCurrent.ifBlank { movie.originTitle }
         )
@@ -737,11 +708,52 @@ class SportTvProvider(
             movie.title.contains("REPLAY", ignoreCase = true) ||
             movie.title.contains("HIGHLIGHT", ignoreCase = true)
 
-        val matchedItems = allBroadcasters.map { (key, loader) ->
+        val existingKeys = existingServers.mapNotNull { srv ->
+            val firstId = srv.episodes.firstOrNull()?.k20VideoId.orEmpty()
+                .ifBlank { srv.episodes.firstOrNull()?.id.orEmpty() }
+            SportMatchMerger.providerShortKeyForId(firstId).takeIf { it != "other" }
+        }.toHashSet()
+
+        val vnBroadcasters = listOf(
+            "gv" to suspend {
+                if (gaVangUrlProvider().isNotBlank()) gaVangClient.fetchMatches("football") else emptyList()
+            },
+            "xl" to suspend {
+                if (xoiLacUrlProvider().isNotBlank()) xoiLacClient.fetchMatches("football") else emptyList()
+            },
+            "xc" to suspend {
+                if (xoiCheUrlProvider().isNotBlank()) xoiCheClient.fetchMatches("all") else emptyList()
+            },
+            "sb" to suspend {
+                if (sutBongUrlProvider().isNotBlank()) sutBongClient.fetchMatches("football") else emptyList()
+            },
+            "cl" to suspend {
+                if (colaTvUrlProvider().isNotBlank()) colaTvClient.fetchMatches("football") else emptyList()
+            }
+        )
+
+        val fetchedByBroadcaster = vnBroadcasters.map { (key, loader) ->
             async {
-                val list = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                val list = kotlinx.coroutines.withTimeoutOrNull(6_500L) {
                     runCatching { loader() }.getOrDefault(emptyList())
                 }.orEmpty()
+                key to list
+            }
+        }.awaitAll()
+
+        val speedOrder = MovieSpeedRegistry.sortSportShortKeys(listOf("gv", "xl", "xc", "sb", "cl", "sx"))
+            .withIndex().associate { it.value to it.index }
+
+        val exactMatches = mutableListOf<com.bmkf.tv.player.CompanionAudioOption>()
+        val exactMatchIds = hashSetOf<String>()
+        val directoryEntries = mutableListOf<Triple<Boolean, Int, com.bmkf.tv.player.CompanionAudioOption>>()
+
+        for ((bKey, list) in fetchedByBroadcaster.sortedBy { (k, _) -> speedOrder[k] ?: 99 }) {
+            val compactName = SportMatchMerger.providerCompactName(bKey)
+            val displayBroadcaster = SportMatchMerger.providerDisplayNameForId(list.firstOrNull()?.id.orEmpty())
+                .takeIf { it != "Trực tiếp" } ?: compactName
+
+            if (hasTargetTeams && bKey != currentVideoBroadcasterKey && bKey !in existingKeys) {
                 val candidates = list.filter { cand ->
                     val candIsReplay = cand.quality.contains("REPLAY", ignoreCase = true) ||
                         cand.title.contains("REPLAY", ignoreCase = true) ||
@@ -751,7 +763,9 @@ class SportTvProvider(
                         title = cand.title,
                         kickoffHint = cand.episodeCurrent.ifBlank { cand.originTitle }
                     )
-                    if (sig.substringBefore('@') != targetTeamPair) return@filter false
+                    if (!SportMatchMerger.matchesTeamPairFuzzy(targetTeamPair, sig.substringBefore('@'))) {
+                        return@filter false
+                    }
                     if (targetKickoffMs > 0L) {
                         val candKickoffMs = SportMatchMerger.parseKickoffEpochMs(
                             cand.episodeCurrent.ifBlank { cand.originTitle }
@@ -768,28 +782,83 @@ class SportTvProvider(
                     val diff = if (targetKickoffMs > 0L && candK > 0L) kotlin.math.abs(candK - targetKickoffMs) else 0L
                     liveBonus + diff
                 }
-                if (bestHit != null) key to bestHit else null
-            }
-        }.awaitAll().filterNotNull()
-
-        val speedOrder = MovieSpeedRegistry.sortSportShortKeys(listOf("gv", "xl", "sb", "cl", "xc", "sx"))
-            .withIndex().associate { it.value to it.index }
-
-        matchedItems.sortedBy { (k, _) -> speedOrder[k] ?: 99 }.map { (_, hit) ->
-            val label = SportMatchMerger.providerDisplayNameForId(hit.id)
-            EpisodeServer(
-                serverName = label,
-                episodes = listOf(
-                    EpisodeItem(
-                        id = hit.id,
-                        name = hit.title.ifBlank { label },
-                        slug = hit.id,
-                        serverName = label,
-                        k20VideoId = hit.id
+                if (bestHit != null) {
+                    val isLiveHit = SportMatchMerger.isItemLive(bestHit)
+                    exactMatchIds.add(bestHit.id)
+                    exactMatches += com.bmkf.tv.player.CompanionAudioOption(
+                        id = "exact_${bKey}_${bestHit.id}",
+                        broadcasterKey = bKey,
+                        broadcasterLabel = compactName,
+                        blvLabel = displayBroadcaster,
+                        displayTitle = "★ Tiếng $displayBroadcaster — ${SportMatchMerger.sanitizeMatchDisplayTitle(bestHit.title)}",
+                        subtitle = if (isLiveHit) {
+                            "Trùng trận · ĐANG ĐẤU · ghép tiếng BLV từ $compactName"
+                        } else {
+                            "Trùng trận · ghép tiếng BLV từ $compactName (${bestHit.episodeCurrent.ifBlank { bestHit.quality }})"
+                        },
+                        episodeItem = EpisodeItem(
+                            id = bestHit.id,
+                            name = bestHit.title.ifBlank { displayBroadcaster },
+                            slug = bestHit.id,
+                            serverName = displayBroadcaster,
+                            k20VideoId = bestHit.id
+                        ),
+                        isExactMatch = true,
+                        isLive = isLiveHit
                     )
-                )
-            )
+                }
+            }
+
+            if (bKey != currentVideoBroadcasterKey) {
+                val sortedItems = list
+                    .filterNot { it.id in exactMatchIds }
+                    .sortedWith(
+                        compareByDescending<MovieItem> { SportMatchMerger.isItemLive(it) }
+                            .thenBy {
+                                val k = SportMatchMerger.parseKickoffEpochMs(it.episodeCurrent.ifBlank { it.originTitle })
+                                if (k > 0L) k else Long.MAX_VALUE / 2
+                            }
+                    )
+                    .take(18)
+
+                sortedItems.forEach { cand ->
+                    val isLiveCand = SportMatchMerger.isItemLive(cand)
+                    val cleanTitle = SportMatchMerger.sanitizeMatchDisplayTitle(cand.title)
+                    val timeHint = cand.episodeCurrent.ifBlank { cand.quality }.trim()
+                    val opt = com.bmkf.tv.player.CompanionAudioOption(
+                        id = "dir_${bKey}_${cand.id}",
+                        broadcasterKey = bKey,
+                        broadcasterLabel = compactName,
+                        blvLabel = "$compactName · $cleanTitle",
+                        displayTitle = "$compactName · $cleanTitle",
+                        subtitle = buildString {
+                            if (isLiveCand) append("🔴 ĐANG ĐẤU · ")
+                            else if (timeHint.isNotBlank()) append("$timeHint · ")
+                            append("Lấy tiếng BLV từ $displayBroadcaster")
+                        },
+                        episodeItem = EpisodeItem(
+                            id = cand.id,
+                            name = cleanTitle.ifBlank { displayBroadcaster },
+                            slug = cand.id,
+                            serverName = displayBroadcaster,
+                            k20VideoId = cand.id
+                        ),
+                        isExactMatch = false,
+                        isLive = isLiveCand
+                    )
+                    directoryEntries += Triple(isLiveCand, speedOrder[bKey] ?: 99, opt)
+                }
+            }
         }
+
+        val sortedDirectory = directoryEntries
+            .sortedWith(compareByDescending<Triple<Boolean, Int, *>> { it.first }.thenBy { it.second })
+            .map { it.third }
+
+        com.bmkf.tv.player.CrossBroadcasterAudioCatalog(
+            exactMatches = exactMatches,
+            liveDirectory = sortedDirectory
+        )
     }
 
     internal fun parseHighFlyManifestTabs(raw: String): List<CatalogTab> {

@@ -117,6 +117,22 @@ class CompanionAudioSyncTest {
     }
 
     @Test
+    fun `fuzzy match pairs SportXZ international titles with Vietnamese BLV titles`() {
+        val sxSig = com.bmkf.tv.data.source.SportMatchMerger
+            .canonicalMatchSignature("Premier League: Nottingham Forest vs Tottenham Hotspur")
+            .substringBefore('@')
+        val gvSig = com.bmkf.tv.data.source.SportMatchMerger
+            .canonicalMatchSignature("Nottm Forest - Tottenham")
+            .substringBefore('@')
+        assertTrue(com.bmkf.tv.data.source.SportMatchMerger.matchesTeamPairFuzzy(sxSig, gvSig))
+
+        val unrelated = com.bmkf.tv.data.source.SportMatchMerger
+            .canonicalMatchSignature("Arsenal vs Chelsea")
+            .substringBefore('@')
+        assertTrue(!com.bmkf.tv.data.source.SportMatchMerger.matchesTeamPairFuzzy(sxSig, unrelated))
+    }
+
+    @Test
     fun `sign convention keeps one side zero at all times`() {
         assertEquals(3_500L, LiveSyncMath.audioDelayForOffset(3_500L))
         assertEquals(0L, LiveSyncMath.videoDelayForOffset(3_500L))
