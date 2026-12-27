@@ -69,12 +69,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -133,6 +135,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -141,6 +144,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.bmkf.tv.data.livetv.ClearKeyDashManifestParser
 import com.bmkf.tv.data.livetv.ClearKeyDrmHelper
+import com.bmkf.tv.data.source.SportMatchMerger
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -199,6 +203,7 @@ import java.util.Locale
 private enum class TvosPlayerSheet {
     NONE,
     EPISODES,
+    COMPANION_AUDIO,
     SUBTITLES,
     STREAMS,
     OPTIONS
@@ -389,6 +394,9 @@ class TvPlayerActivity : AppCompatActivity() {
     private val stopSignal = mutableIntStateOf(0)
     private val isInPipMode = mutableStateOf(false)
     private val dialogueBoostController = DialogueBoostController()
+    private var companionAudioController: CompanionAudioController? = null
+    private val companionToastMessage = mutableStateOf<String?>(null)
+    private val companionToastSeq = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -420,6 +428,27 @@ class TvPlayerActivity : AppCompatActivity() {
             isLiveSport = isLiveSport
         )
         currentPlayer = initialPlayer
+
+        val companionCtrl = CompanionAudioController(
+            appContext = applicationContext,
+            dialogueBoostController = dialogueBoostController,
+            onToast = { msg ->
+                companionToastMessage.value = msg
+                companionToastSeq.intValue++
+            }
+        )
+        val initSrvName = payload.servers.getOrNull(payload.initialServerIndex)?.serverName.orEmpty()
+        val initEpId = payload.servers.getOrNull(payload.initialServerIndex)
+            ?.episodes?.getOrNull(payload.initialEpisodeIndex)?.k20VideoId.orEmpty()
+            .ifBlank { payload.movie.id }
+        companionCtrl.attachMainPlayer(
+            player = initialPlayer,
+            videoBroadcasterKey = SportMatchMerger.providerShortKeyForId(initEpId),
+            videoBroadcasterLabel = cleanPlayerServerName(initSrvName).ifBlank {
+                SportMatchMerger.providerDisplayNameForId(initEpId)
+            }
+        )
+        companionAudioController = companionCtrl
 
         // Layer 0: Native Media3 PlayerView (MATCH_PARENT, hardware SurfaceView + GPU Super-Resolution overlay)
         playerView = PlayerView(this).apply {
@@ -502,6 +531,9 @@ class TvPlayerActivity : AppCompatActivity() {
                         stopSignal = stopSignal.intValue,
                         isInPipMode = isInPipMode.value,
                         dialogueBoostController = dialogueBoostController,
+                        companionAudioController = companionCtrl,
+                        companionToastMessage = companionToastMessage.value,
+                        companionToastSeq = companionToastSeq.intValue,
                         onEnterPip = ::enterTvPictureInPicture,
                         isInForeground = { isActivityForeground },
                         onRebuildPlayer = { preferSw ->
@@ -517,6 +549,11 @@ class TvPlayerActivity : AppCompatActivity() {
                             activeGlBoundPlayer = null
                             playerView.player = newPlayer
                             currentPlayer = newPlayer
+                            companionAudioController?.attachMainPlayer(
+                                player = newPlayer,
+                                videoBroadcasterKey = SportMatchMerger.providerShortKeyForId(payload.movie.id),
+                                videoBroadcasterLabel = cleanPlayerServerName(initSrvName)
+                            )
                             syncVideoUpscaleOutput(newPlayer, activeUpscaleMode, activeVideoSize, activeFallbackQuality)
                             retiredPlayer?.release()
                             retiredPlayer = old
@@ -590,15 +627,26 @@ class TvPlayerActivity : AppCompatActivity() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        return ExoPlayer.Builder(this, renderersFactory)
+        val builder = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)
             .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
-            .build().apply {
-                videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-                playWhenReady = true
-            }
+
+        if (isLiveSport) {
+            // Gentle live speed clamping preserves user-tuned Split-Audio video delay instead of racing to live edge
+            builder.setLivePlaybackSpeedControl(
+                DefaultLivePlaybackSpeedControl.Builder()
+                    .setFallbackMinPlaybackSpeed(0.985f)
+                    .setFallbackMaxPlaybackSpeed(1.015f)
+                    .build()
+            )
+        }
+
+        return builder.build().apply {
+            videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+            playWhenReady = true
+        }
     }
 
     private fun applyAspectToPlayerView(mode: VideoScaleMode, videoSize: VideoSize): ResolvedAspectConfig {
@@ -716,6 +764,7 @@ class TvPlayerActivity : AppCompatActivity() {
         if (glSuperResView?.visibility == View.VISIBLE) {
             runCatching { glSuperResView?.onResume() }
         }
+        companionAudioController?.onActivityResume()
         hideSystemBars()
     }
 
@@ -723,6 +772,7 @@ class TvPlayerActivity : AppCompatActivity() {
         isActivityForeground = false
         stopSignal.intValue++
         runCatching { progressSaver?.invoke() }
+        companionAudioController?.onActivityStop(isInPipMode.value)
         currentPlayer?.playWhenReady = false
         currentPlayer?.pause()
         if (glSuperResView?.visibility == View.VISIBLE) {
@@ -754,6 +804,9 @@ class TvPlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Release companion audio player BEFORE primary player so AudioFocus & AudioSink unwind cleanly
+        companionAudioController?.release()
+        companionAudioController = null
         dialogueBoostController.release()
         progressSaver = null
         keyHandler = null
@@ -800,6 +853,9 @@ private fun TvPlayerHudOverlay(
     stopSignal: Int,
     isInPipMode: Boolean,
     dialogueBoostController: DialogueBoostController,
+    companionAudioController: CompanionAudioController,
+    companionToastMessage: String?,
+    companionToastSeq: Int,
     onEnterPip: () -> Boolean,
     isInForeground: () -> Boolean,
     onRebuildPlayer: (preferSoftwareVideo: Boolean) -> ExoPlayer,
@@ -873,6 +929,162 @@ private fun TvPlayerHudOverlay(
     var dialogueBoostMode by remember { mutableStateOf(settings.defaultDialogueBoostMode) }
     val sleepSnapshot by SleepTimerCoordinator.state.collectAsState()
     var sleepTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val companionState by companionAudioController.state.collectAsState()
+    var siblingSportServers by remember { mutableStateOf<List<com.bmkf.tv.data.model.EpisodeServer>>(emptyList()) }
+    var isSearchingSiblingAudio by remember { mutableStateOf(false) }
+    var showCompanionSyncCapsule by remember { mutableStateOf(false) }
+    var companionSyncCapsuleTick by remember { mutableLongStateOf(0L) }
+    var lastSyncKeyMs by remember { mutableLongStateOf(0L) }
+
+    val currentVideoBroadcasterKey = remember(currentEpisode?.k20VideoId, currentEpisode?.id, payload.movie.id) {
+        val rawId = currentEpisode?.k20VideoId.orEmpty().ifBlank { currentEpisode?.id.orEmpty() }.ifBlank { payload.movie.id }
+        SportMatchMerger.providerShortKeyForId(rawId)
+    }
+    val currentVideoBroadcasterLabel = remember(currentServer?.serverName, currentEpisode?.k20VideoId, payload.movie.id) {
+        val rawId = currentEpisode?.k20VideoId.orEmpty().ifBlank { currentEpisode?.id.orEmpty() }.ifBlank { payload.movie.id }
+        val compact = SportMatchMerger.providerCompactName(SportMatchMerger.providerShortKeyForId(rawId))
+        if (compact != "Live") compact
+        else cleanPlayerServerName(currentServer?.serverName.orEmpty()).ifBlank { "Tiếng gốc" }
+    }
+
+    LaunchedEffect(companionToastSeq) {
+        if (companionToastSeq > 0 && !companionToastMessage.isNullOrBlank()) {
+            toastBadgeText = companionToastMessage
+        }
+    }
+
+    LaunchedEffect(exoPlayer, currentVideoBroadcasterKey, currentVideoBroadcasterLabel) {
+        companionAudioController.attachMainPlayer(
+            player = exoPlayer,
+            videoBroadcasterKey = currentVideoBroadcasterKey,
+            videoBroadcasterLabel = currentVideoBroadcasterLabel
+        )
+        // If user switched video server onto the exact same broadcaster that companion audio is already playing,
+        // avoid downloading the same broadcaster twice and seamlessly return to original audio!
+        val activeOpt = companionAudioController.state.value.activeOption
+        if (activeOpt != null &&
+            activeOpt.directStream == null &&
+            activeOpt.broadcasterKey != "other" &&
+            activeOpt.broadcasterKey == currentVideoBroadcasterKey
+        ) {
+            companionAudioController.stopAndRestoreOriginal(
+                toastMessage = "Hình & Tiếng cùng đài $currentVideoBroadcasterLabel — dùng tiếng gốc"
+            )
+        }
+    }
+
+    LaunchedEffect(isLiveSport, payload.movie.id, episodeIndex) {
+        if (!isLiveSport) return@LaunchedEffect
+        siblingSportServers = emptyList()
+        isSearchingSiblingAudio = true
+        siblingSportServers = app.repository.findSiblingSportBroadcasterServers(
+            movie = payload.movie,
+            existingServers = payload.servers
+        )
+        isSearchingSiblingAudio = false
+    }
+
+    LaunchedEffect(showCompanionSyncCapsule, companionSyncCapsuleTick, showControls, activeSheet) {
+        if (showCompanionSyncCapsule && !showControls && activeSheet == TvosPlayerSheet.NONE) {
+            delay(3_200L)
+            showCompanionSyncCapsule = false
+        }
+    }
+
+    val companionAudioOptions = remember(
+        isLiveSport,
+        payload.servers,
+        siblingSportServers,
+        serverIndex,
+        episodeIndex,
+        streams,
+        activeStreamIndex,
+        currentVideoBroadcasterLabel
+    ) {
+        if (!isLiveSport) return@remember emptyList<CompanionAudioOption>()
+        buildList {
+            add(
+                CompanionAudioOption(
+                    id = "orig_audio",
+                    broadcasterKey = currentVideoBroadcasterKey,
+                    broadcasterLabel = currentVideoBroadcasterLabel,
+                    blvLabel = "Tiếng gốc",
+                    displayTitle = "Tiếng gốc ($currentVideoBroadcasterLabel)",
+                    subtitle = "Nghe âm thanh nguyên bản của luồng hình đang xem",
+                    isOriginal = true
+                )
+            )
+            val seenBroadcasterKeys = hashSetOf<String>()
+            // 1. Sibling broadcaster servers from payload.servers (merged 6-broadcaster catalog)
+            payload.servers.forEachIndexed { idx, srv ->
+                if (idx == serverIndex) return@forEachIndexed
+                val ep = srv.episodes.getOrNull(episodeIndex) ?: srv.episodes.firstOrNull() ?: return@forEachIndexed
+                val rawId = ep.k20VideoId.ifBlank { ep.id }
+                val bKey = SportMatchMerger.providerShortKeyForId(rawId)
+                val bName = cleanPlayerServerName(srv.serverName).ifBlank {
+                    SportMatchMerger.providerDisplayNameForId(rawId)
+                }
+                val dedupeKey = if (bKey != "other") bKey else bName.lowercase(Locale.US)
+                if (seenBroadcasterKeys.add(dedupeKey)) {
+                    add(
+                        CompanionAudioOption(
+                            id = "srv_${idx}_${ep.id}",
+                            broadcasterKey = bKey,
+                            broadcasterLabel = SportMatchMerger.providerCompactName(bKey).takeIf { it != "Live" } ?: bName,
+                            blvLabel = bName,
+                            displayTitle = "Tiếng $bName",
+                            subtitle = "Giữ hình $currentVideoBroadcasterLabel · ghép tiếng BLV từ $bName",
+                            episodeItem = ep,
+                            sourceServerIndex = idx
+                        )
+                    )
+                }
+            }
+            // 2. Sibling broadcaster servers auto-discovered via SportMatchMerger (when launched from single rail e.g. Gà Vàng)
+            siblingSportServers.forEachIndexed { idx, srv ->
+                val ep = srv.episodes.firstOrNull() ?: return@forEachIndexed
+                val rawId = ep.k20VideoId.ifBlank { ep.id }
+                val bKey = SportMatchMerger.providerShortKeyForId(rawId)
+                if (bKey == currentVideoBroadcasterKey) return@forEachIndexed
+                val bName = cleanPlayerServerName(srv.serverName).ifBlank {
+                    SportMatchMerger.providerDisplayNameForId(rawId)
+                }
+                val dedupeKey = if (bKey != "other") bKey else bName.lowercase(Locale.US)
+                if (seenBroadcasterKeys.add(dedupeKey)) {
+                    add(
+                        CompanionAudioOption(
+                            id = "sib_${idx}_${ep.id}",
+                            broadcasterKey = bKey,
+                            broadcasterLabel = SportMatchMerger.providerCompactName(bKey).takeIf { it != "Live" } ?: bName,
+                            blvLabel = bName,
+                            displayTitle = "Tiếng $bName",
+                            subtitle = "Cùng trận · ghép tiếng BLV từ đài $bName (không tốn decoder hình)",
+                            episodeItem = ep,
+                            sourceServerIndex = -1
+                        )
+                    )
+                }
+            }
+            // 3. Alternative BLV streams within the currently active broadcaster
+            val seenUrls = hashSetOf<String>()
+            streams.getOrNull(activeStreamIndex)?.url?.let { seenUrls.add(it) }
+            streams.forEachIndexed { idx, st ->
+                if (idx == activeStreamIndex || st.isWebViewFallback || st.url.isBlank()) return@forEachIndexed
+                if (!seenUrls.add(st.url)) return@forEachIndexed
+                add(
+                    CompanionAudioOption(
+                        id = "alt_stream_${idx}_${st.url.hashCode()}",
+                        broadcasterKey = currentVideoBroadcasterKey,
+                        broadcasterLabel = "$currentVideoBroadcasterLabel · ${st.name.take(22)}",
+                        blvLabel = st.name,
+                        displayTitle = "BLV khác ($currentVideoBroadcasterLabel): ${st.name}",
+                        subtitle = "Giữ luồng hình hiện tại · đổi sang tiếng BLV khác cùng đài",
+                        directStream = st
+                    )
+                )
+            }
+        }
+    }
     var scaleMode by remember { mutableStateOf(settings.defaultScaleMode) }
     var upscaleMode by remember { mutableStateOf(settings.defaultUpscaleMode) }
     var lastVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
@@ -1070,59 +1282,16 @@ private fun TvPlayerHudOverlay(
         audioTracks = emptyList()
         embeddedTextTracks = emptyList()
 
-        val okHttpFactory = OkHttpDataSource.Factory(HttpClient.okHttp).apply {
-            val headers = HashMap<String, String>()
-            headers["User-Agent"] = source.headers["User-Agent"] ?: HttpClient.DEFAULT_USER_AGENT
-            source.headers.forEach { (k, v) -> headers[k] = v }
-            setDefaultRequestProperties(headers)
-        }
-        val strippingFactory = TsDisguiseStrippingDataSource.Factory(okHttpFactory)
-        val drmManager = ClearKeyDrmHelper.buildDrmSessionManager(source.clearKey)
-        val mediaSourceFactory = DefaultMediaSourceFactory(strippingFactory).apply {
-            if (drmManager != null) {
-                setDrmSessionManagerProvider { drmManager }
-            }
-        }
-
-        val mediaItemBuilder = MediaItem.Builder()
-            .setUri(Uri.parse(source.url))
-
-        val isDashStream = source.isDash || source.url.contains(".mpd", ignoreCase = true)
-        if (isDashStream) {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-        } else if (source.isHls || source.url.contains(".m3u8", ignoreCase = true)) {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        }
-
-        if (isLiveSport) {
-            // 8-second smooth live-edge cushion prevents constant micro-stutters on Vietnam -> EU/US routes
-            mediaItemBuilder.setLiveConfiguration(
-                MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(8_000L)
-                    .setMinOffsetMs(4_000L)
-                    .setMaxOffsetMs(20_000L)
-                    .build()
-            )
-        }
-
+        val mediaSource = SportMediaSourceFactory.build(
+            source = source,
+            isLiveSport = isLiveSport,
+            liveTargetOffsetMs = 8_000L,
+            liveMaxOffsetMs = 28_000L
+        )
         // External subtitles are rendered via our zero-reload overlay; embedded text uses SubtitleView only when active
         val showNativeEmbeddedSubView = subtitlesEnabled && aiDisplayMode == null && source.subtitles.isEmpty()
         playerView.subtitleView?.visibility = if (showNativeEmbeddedSubView) View.VISIBLE else View.GONE
 
-        val mediaItem = mediaItemBuilder.build()
-        val mediaSource = if (isDashStream && source.subtitles.isEmpty()) {
-            DashMediaSource.Factory(okHttpFactory).apply {
-                val ckSpec = source.clearKey
-                if (ckSpec != null && ckSpec.isValid) {
-                    setManifestParser(ClearKeyDashManifestParser(ckSpec))
-                }
-                if (drmManager != null) {
-                    setDrmSessionManagerProvider { drmManager }
-                }
-            }.createMediaSource(mediaItem)
-        } else {
-            mediaSourceFactory.createMediaSource(mediaItem)
-        }
         if (!isLiveSport && startPositionMs > PlayerResumeGuard.MIN_VALID_RESUME_MS) {
             targetPlayer.setMediaSource(mediaSource, startPositionMs)
         } else {
@@ -1293,14 +1462,18 @@ private fun TvPlayerHudOverlay(
             dubCueJob?.cancel()
             dubCueJob = null
             isBenchmarking = false
-            dubbingController.onSeekOrEpisodeReset { runCatching { latestExoPlayer.volume = 1.0f } }
+            dubbingController.onSeekOrEpisodeReset {
+                companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
+            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             dubCueJob?.cancel()
-            dubbingController.release { runCatching { latestExoPlayer.volume = 1.0f } }
+            dubbingController.release {
+                companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
+            }
         }
     }
 
@@ -1438,8 +1611,14 @@ private fun TvPlayerHudOverlay(
                 if (!playing) persistProgress()
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                companionAudioController.onMainPlayWhenReadyChanged(playWhenReady)
+            }
+
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                dialogueBoostController.onAudioSessionIdChanged(audioSessionId)
+                if (!companionAudioController.state.value.isPlayingCompanionAudio) {
+                    dialogueBoostController.onAudioSessionIdChanged(audioSessionId)
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -1483,7 +1662,9 @@ private fun TvPlayerHudOverlay(
         app.updateRemoteNowPlaying(payload.movie.title)
         onDispose {
             aiController.reset()
-            dubbingController.onSeekOrEpisodeReset { runCatching { boundPlayer.volume = 1.0f } }
+            dubbingController.onSeekOrEpisodeReset {
+                companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
+            }
             runCatching { persistProgress(boundPlayer) }
             runCatching { boundPlayer.removeListener(listener) }
             onReleaseRetiredPlayer(boundPlayer)
@@ -1628,7 +1809,9 @@ private fun TvPlayerHudOverlay(
             nextMode = effectiveMode,
             nextDuckLevel = aiDubbingDuckLevel,
             nextRelayUrl = settings.dubRelayUrl,
-            onRestoreVolume = { runCatching { exoPlayer.volume = 1.0f } }
+            onRestoreVolume = {
+                companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
+            }
         )
         if (effectiveMode != AiDubbingMode.OFF && !isResolving) {
             ensureCuesLoadedForDubbing()
@@ -1637,12 +1820,12 @@ private fun TvPlayerHudOverlay(
 
     LaunchedEffect(aiDubbingMode, exoPlayer, isPlaying, subtitleOffsetMs, playbackSpeed, isLiveSport) {
         if (aiDubbingMode == AiDubbingMode.OFF || isLiveSport) {
-            runCatching { exoPlayer.volume = 1.0f }
+            companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
             return@LaunchedEffect
         }
         while (true) {
             if (isLiveBroadcast(exoPlayer)) {
-                runCatching { exoPlayer.volume = 1.0f }
+                companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
                 delay(500L)
                 continue
             }
@@ -1653,7 +1836,9 @@ private fun TvPlayerHudOverlay(
                 isPlaying = isPlaying && !isBuffering,
                 playbackSpeed = playbackSpeed,
                 aiController = aiController,
-                onApplyPlayerVolume = { vol -> runCatching { exoPlayer.volume = vol } }
+                onApplyPlayerVolume = { vol ->
+                    companionAudioController.onDubbingVolumeRequest(dubbingActive = true, requestedMainVolume = vol)
+                }
             )
             delay(65L)
         }
@@ -1669,7 +1854,9 @@ private fun TvPlayerHudOverlay(
         lastAutoSubSetupKey = setupKey
 
         aiController.reset()
-        dubbingController.onSeekOrEpisodeReset { runCatching { exoPlayer.volume = 1.0f } }
+        dubbingController.onSeekOrEpisodeReset {
+            companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
+        }
         aiDisplayMode = null
         useDirectExternalSubtitleOverlay = false
 
@@ -1829,7 +2016,9 @@ private fun TvPlayerHudOverlay(
         val basePos = exoPlayer.currentPosition.takeIf { it > 0L } ?: resumeGuard.currentConfirmedMs()
         val target = (basePos + deltaMs).coerceIn(0L, maxTarget)
         resumeGuard.onUserSeek(target)
-        dubbingController.onSeekOrEpisodeReset { runCatching { exoPlayer.volume = 1.0f } }
+        dubbingController.onSeekOrEpisodeReset {
+            companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
+        }
         exoPlayer.seekTo(target)
         val sec = deltaMs / 1000L
         toastBadgeText = if (sec > 0) "+${sec}s" else "${sec}s"
@@ -1840,7 +2029,7 @@ private fun TvPlayerHudOverlay(
         bumpInteraction()
     }
 
-    DisposableEffect(showControls, showQuickScrubBar, activeSheet, isPlaying, episodes.size, payload.servers.size, episodeIndex, nextEpisodeCountdown, exoPlayer) {
+    DisposableEffect(showControls, showQuickScrubBar, activeSheet, isPlaying, episodes.size, payload.servers.size, episodeIndex, nextEpisodeCountdown, exoPlayer, companionState.isActive) {
         onRegisterKeyHandler { event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@onRegisterKeyHandler false
             bumpInteraction()
@@ -1848,18 +2037,25 @@ private fun TvPlayerHudOverlay(
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
                     when {
-                        nextEpisodeCountdown >= 0 -> {
-                            nextEpisodeCountdown = -1
-                            true
-                        }
                         activeSheet != TvosPlayerSheet.NONE -> {
                             activeSheet = TvosPlayerSheet.NONE
                             showControls = true
                             true
                         }
+                        companionAudioController.cancelActiveVideoHoldIfAny() -> {
+                            true
+                        }
+                        nextEpisodeCountdown >= 0 -> {
+                            nextEpisodeCountdown = -1
+                            true
+                        }
                         showQuickScrubBar -> {
                             showQuickScrubBar = false
                             seekAccelerator.reset()
+                            true
+                        }
+                        showCompanionSyncCapsule && !showControls -> {
+                            showCompanionSyncCapsule = false
                             true
                         }
                         showControls && errorMessage == null -> {
@@ -1937,7 +2133,14 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                     if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
-                        if (isLiveBroadcast()) {
+                        if (isLiveBroadcast() && companionState.isActive) {
+                            val now = System.currentTimeMillis()
+                            val step = if (now - lastSyncKeyMs < 320L) LiveSyncMath.STEP_COARSE_MS else LiveSyncMath.STEP_FINE_MS
+                            lastSyncKeyMs = now
+                            companionAudioController.adjustOffsetBy(-step)
+                            showCompanionSyncCapsule = true
+                            companionSyncCapsuleTick = now
+                        } else if (isLiveBroadcast()) {
                             showControls = true
                         } else {
                             seekBy(seekAccelerator.nextDeltaMs(-1), quickScrub = true)
@@ -1950,8 +2153,15 @@ private fun TvPlayerHudOverlay(
 
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     if (!showControls && activeSheet == TvosPlayerSheet.NONE) {
-                        if (isLiveBroadcast()) {
-                            toastBadgeText = "Đang phát trực tiếp"
+                        if (isLiveBroadcast() && companionState.isActive) {
+                            val now = System.currentTimeMillis()
+                            val step = if (now - lastSyncKeyMs < 320L) LiveSyncMath.STEP_COARSE_MS else LiveSyncMath.STEP_FINE_MS
+                            lastSyncKeyMs = now
+                            companionAudioController.adjustOffsetBy(+step)
+                            showCompanionSyncCapsule = true
+                            companionSyncCapsuleTick = now
+                        } else if (isLiveBroadcast()) {
+                            toastBadgeText = "Đang phát trực tiếp · Nhấn Xuống để chọn BLV / Tiếng"
                         } else {
                             seekBy(seekAccelerator.nextDeltaMs(1), quickScrub = true)
                         }
@@ -1977,7 +2187,9 @@ private fun TvPlayerHudOverlay(
                     } else if (showControls && activeSheet == TvosPlayerSheet.NONE) {
                         // Authentic tvOS Swipe-Down gesture opens the floating frosted-glass info/options sheet!
                         activeSheet = when {
+                            isLiveSport && companionState.isActive -> TvosPlayerSheet.COMPANION_AUDIO
                             episodes.size > 1 || payload.servers.size > 1 -> TvosPlayerSheet.EPISODES
+                            isLiveSport -> TvosPlayerSheet.COMPANION_AUDIO
                             !(isLiveBroadcast()) -> TvosPlayerSheet.SUBTITLES
                             else -> TvosPlayerSheet.STREAMS
                         }
@@ -2075,6 +2287,49 @@ private fun TvPlayerHudOverlay(
                 elevatedForHud = showControls || showQuickScrubBar || activeSheet != TvosPlayerSheet.NONE,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
+        }
+
+        // Discreet floating Mini Sync Capsule when adjusting Split-Audio offset via D-pad ◀/▶ (or holding video)
+        AnimatedVisibility(
+            visible = (showCompanionSyncCapsule || companionState.videoHoldRemainingSec > 0) &&
+                companionState.isActive &&
+                !showControls &&
+                activeSheet == TvosPlayerSheet.NONE,
+            enter = fadeIn(tween(140)) + slideInVertically(tween(180)) { it / 3 },
+            exit = fadeOut(tween(220)) + slideOutVertically(tween(180)) { it / 3 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 34.dp)
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGold.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 22.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Hình: $currentVideoBroadcasterLabel  ·  Tiếng: ${companionState.activeOption?.broadcasterLabel.orEmpty()}  ·  ${companionState.syncLabel}",
+                    color = PureWhite,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = when {
+                        companionState.videoHoldRemainingSec > 0 ->
+                            "Đang giữ hình ${companionState.videoHoldRemainingSec}s để khớp tiếng · Nhấn BACK để hủy"
+                        companionState.passthroughUnsupported ->
+                            "Cảnh báo: Luồng âm thanh passthrough không hỗ trợ chỉnh trễ PCM"
+                        else ->
+                            "◀ Tiếng sớm hơn (-0.5s)   ·   Tiếng chậm hơn (+0.5s) ▶"
+                    },
+                    color = CinemaGold,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
 
         // Discreet floating tvOS status capsule above bottom transport bar
@@ -2299,6 +2554,17 @@ private fun TvPlayerHudOverlay(
                             AppleTvFormatBadge(text = "LIVE", isLive = true)
                         }
                         AppleTvFormatBadge(text = qualityTag)
+                        if (isLiveSport && companionState.isActive) {
+                            val audioTag = buildString {
+                                append("BLV: ")
+                                append(companionState.activeOption?.broadcasterLabel.orEmpty().take(12))
+                                if (companionState.offsetMs != 0L) {
+                                    append(" · ")
+                                    append(LiveSyncMath.formatShortBadge(companionState.offsetMs))
+                                }
+                            }
+                            AppleTvFormatBadge(text = audioTag)
+                        }
                         if (dubBadge != null) {
                             AppleTvFormatBadge(text = dubBadge)
                         } else if (subtitlesEnabled && !isPureLive) {
@@ -2410,6 +2676,18 @@ private fun TvPlayerHudOverlay(
                                     onClick = { activeSheet = TvosPlayerSheet.SUBTITLES }
                                 )
                             }
+                            if (isLiveSport) {
+                                TvosTransportPillButton(
+                                    icon = Icons.Default.Headphones,
+                                    label = if (companionState.isActive) {
+                                        "Tiếng: ${companionState.activeOption?.broadcasterLabel.orEmpty().take(12)}"
+                                    } else {
+                                        "BLV / Tiếng"
+                                    },
+                                    emphasized = companionState.isActive,
+                                    onClick = { activeSheet = TvosPlayerSheet.COMPANION_AUDIO }
+                                )
+                            }
                             TvosTransportPillButton(
                                 icon = Icons.Default.Bolt,
                                 label = "Nguồn (${maxOf(streams.size, payload.servers.size)})",
@@ -2456,6 +2734,9 @@ private fun TvPlayerHudOverlay(
                 aiDubbingMode = aiDubbingMode,
                 aiDubbingDuckLevel = aiDubbingDuckLevel,
                 dubStatus = dubStatus,
+                companionState = companionState,
+                companionAudioOptions = companionAudioOptions,
+                isSearchingSiblingAudio = isSearchingSiblingAudio,
                 audioTracks = audioTracks,
                 playbackSpeed = playbackSpeed,
                 scaleMode = scaleMode,
@@ -2503,6 +2784,7 @@ private fun TvPlayerHudOverlay(
                         failedServerIndices = emptySet()
                         resumeGuard.onEpisodeChanged(0L)
                         subtitleOffsetMs = 0L
+                        companionAudioController.onMatchChanged()
                         episodeIndex = idx
                     }
                     activeSheet = TvosPlayerSheet.NONE
@@ -2599,9 +2881,74 @@ private fun TvPlayerHudOverlay(
                 },
                 onSelectDialogueBoostMode = { nextBoost ->
                     dialogueBoostMode = nextBoost
-                    dialogueBoostController.setBoostMode(nextBoost, exoPlayer.audioSessionId)
+                    val activeAudioSession = if (companionState.isPlayingCompanionAudio) {
+                        companionAudioController.currentAudioSessionId
+                    } else {
+                        exoPlayer.audioSessionId
+                    }
+                    dialogueBoostController.setBoostMode(nextBoost, activeAudioSession)
                     app.storage.updateSettings { it.copy(defaultDialogueBoostMode = nextBoost) }
                     toastBadgeText = "Âm thoại DSP: ${nextBoost.label}"
+                },
+                onSelectCompanionOption = { opt ->
+                    val detailSnapshot = MovieDetail(
+                        item = payload.movie,
+                        servers = payload.servers + siblingSportServers,
+                        imdbId = payload.imdbId
+                    )
+                    companionAudioController.selectOption(
+                        option = opt,
+                        repository = app.repository,
+                        movieDetail = detailSnapshot
+                    )
+                },
+                onAdjustCompanionOffset = { deltaMs, resetToZero ->
+                    if (resetToZero) {
+                        companionAudioController.resetOffsetToZero()
+                    } else {
+                        companionAudioController.adjustOffsetBy(deltaMs)
+                    }
+                },
+                onCycleCompanionAmbientMix = {
+                    val next = companionAudioController.cycleAmbientMix()
+                    toastBadgeText = "Pha tiếng sân gốc: ${LiveSyncMath.ambientMixLabel(next)}"
+                },
+                onSwapVideoAndAudioBroadcaster = {
+                    val targetServerIdx = companionState.activeOption?.sourceServerIndex ?: -1
+                    val oldServerIdx = serverIndex
+                    val oldVideoServer = payload.servers.getOrNull(oldServerIdx)
+                    val oldVideoEp = oldVideoServer?.episodes?.getOrNull(episodeIndex)
+                        ?: oldVideoServer?.episodes?.firstOrNull()
+                    if (targetServerIdx >= 0 && targetServerIdx != oldServerIdx && oldVideoEp != null) {
+                        val oldKey = currentVideoBroadcasterKey
+                        val oldLabel = currentVideoBroadcasterLabel
+                        val swappedOffset = LiveSyncMath.invertOffsetForSwap(companionState.offsetMs)
+                        serverIndex = targetServerIdx
+                        val swappedAudioOpt = CompanionAudioOption(
+                            id = "srv_${oldServerIdx}_${oldVideoEp.id}",
+                            broadcasterKey = oldKey,
+                            broadcasterLabel = oldLabel,
+                            blvLabel = oldLabel,
+                            displayTitle = "Tiếng $oldLabel",
+                            subtitle = "Đã hoán đổi hình ↔ tiếng",
+                            episodeItem = oldVideoEp,
+                            sourceServerIndex = oldServerIdx
+                        )
+                        val detailSnapshot = MovieDetail(
+                            item = payload.movie,
+                            servers = payload.servers + siblingSportServers,
+                            imdbId = payload.imdbId
+                        )
+                        companionAudioController.selectOption(
+                            option = swappedAudioOpt,
+                            repository = app.repository,
+                            movieDetail = detailSnapshot,
+                            explicitInitialOffsetMs = swappedOffset
+                        )
+                        toastBadgeText = "Đã hoán đổi Hình ↔ Tiếng (${LiveSyncMath.formatShortBadge(swappedOffset)})"
+                    } else {
+                        toastBadgeText = "Hoán đổi hỗ trợ các đài trong danh sách gộp"
+                    }
                 },
                 onSelectSleepTimer = { nextSleep ->
                     SleepTimerCoordinator.select(nextSleep)
@@ -2723,7 +3070,7 @@ private fun PlayerProgressBar(
             if (!activeScrub) {
                 Text(
                     text = if (isLiveSport) {
-                        "▼ Nhấn Xuống để mở Danh sách trận, Nguồn phát & Hình ảnh"
+                        "▼ Nhấn Xuống để mở BLV / Tiếng, Nguồn phát & Hình ảnh"
                     } else {
                         "▼ Nhấn Xuống để mở Tập phim, Phụ đề & Hình ảnh"
                     },
@@ -2768,6 +3115,9 @@ private fun TvosPlayerBottomSheet(
     aiDubbingMode: AiDubbingMode,
     aiDubbingDuckLevel: AiDubbingDuckLevel,
     dubStatus: AiDubbingStatus,
+    companionState: CompanionAudioUiState,
+    companionAudioOptions: List<CompanionAudioOption>,
+    isSearchingSiblingAudio: Boolean,
     audioTracks: List<AudioTrackOption>,
     playbackSpeed: Float,
     scaleMode: VideoScaleMode,
@@ -2792,6 +3142,10 @@ private fun TvosPlayerBottomSheet(
     onSelectScaleMode: (VideoScaleMode) -> Unit,
     onSelectUpscaleMode: (VideoUpscaleMode) -> Unit,
     onSelectDialogueBoostMode: (DialogueBoostMode) -> Unit,
+    onSelectCompanionOption: (CompanionAudioOption) -> Unit,
+    onAdjustCompanionOffset: (deltaMs: Long, resetToZero: Boolean) -> Unit,
+    onCycleCompanionAmbientMix: () -> Unit,
+    onSwapVideoAndAudioBroadcaster: () -> Unit,
     onSelectSleepTimer: (SleepTimerOption) -> Unit,
     onToggleDecoder: (Boolean) -> Unit,
     onTriggerPip: () -> Unit
@@ -2801,15 +3155,21 @@ private fun TvosPlayerBottomSheet(
     val rightPaneFocusRequester = remember { FocusRequester() }
     val firstRightFocus = remember { FocusRequester() }
     val episodeGridState = rememberLazyGridState()
+    val companionListState = rememberLazyListState()
     val subtitleListState = rememberLazyListState()
     val streamListState = rememberLazyListState()
     val optionsListState = rememberLazyListState()
     val eps = payload.servers.getOrNull(serverIndex)?.episodes.orEmpty()
 
-    val availableTabs = remember(episodesCountKey(payload, serverIndex), isPureLive, isLiveSport, streams.size, payload.servers.size) {
+    val availableTabs = remember(episodesCountKey(payload, serverIndex), isPureLive, isLiveSport, streams.size, payload.servers.size, companionAudioOptions.size) {
         buildList {
             if ((payload.servers.getOrNull(serverIndex)?.episodes?.size ?: 0) > 1 || payload.servers.size > 1) {
                 add(TvosPlayerSheet.EPISODES to if (isLiveSport) "Trận & Kênh" else "Tập & Máy chủ")
+            }
+            if (isLiveSport) {
+                val otherCount = (companionAudioOptions.size - 1).coerceAtLeast(0)
+                val tabTitle = if (otherCount > 0) "BLV / Tiếng ($otherCount)" else "BLV / Tiếng"
+                add(TvosPlayerSheet.COMPANION_AUDIO to tabTitle)
             }
             if (!isPureLive) {
                 add(TvosPlayerSheet.SUBTITLES to if (isLiveSport) "Phụ đề & AI Dịch" else "Phụ đề & Thuyết minh")
@@ -2842,6 +3202,8 @@ private fun TvosPlayerBottomSheet(
             } else {
                 runCatching { episodeGridState.scrollToItem(0) }
             }
+        } else if (effectiveTab == TvosPlayerSheet.COMPANION_AUDIO) {
+            runCatching { companionListState.scrollToItem(0) }
         } else if (effectiveTab == TvosPlayerSheet.SUBTITLES) {
             runCatching { subtitleListState.scrollToItem(0) }
         }
@@ -2853,6 +3215,8 @@ private fun TvosPlayerBottomSheet(
             val chunkStart = safeEpisodeChunk * episodeChunkSize
             val localActive = (episodeIndex - chunkStart).coerceAtLeast(0)
             runCatching { episodeGridState.scrollToItem((localActive - 4).coerceAtLeast(0)) }
+        } else if (effectiveTab == TvosPlayerSheet.COMPANION_AUDIO) {
+            runCatching { companionListState.scrollToItem(0) }
         } else if (effectiveTab == TvosPlayerSheet.SUBTITLES) {
             runCatching { subtitleListState.scrollToItem(0) }
         }
@@ -3042,6 +3406,137 @@ private fun TvosPlayerBottomSheet(
                                     ),
                                 onClick = { onSelectEpisode(globalIdx) }
                             )
+                        }
+                    }
+                }
+
+                TvosPlayerSheet.COMPANION_AUDIO -> {
+                    LazyColumn(
+                        state = companionListState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (companionState.isActive) {
+                            item(key = "comp_sync_row") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(SheetCardShape)
+                                        .background(CinemaSurface.copy(alpha = 0.72f))
+                                        .border(0.75.dp, CinemaGold.copy(alpha = 0.45f), SheetCardShape)
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                        Text(
+                                            text = "Đồng bộ nhịp Hình ↔ Tiếng (${companionState.syncLabel})",
+                                            color = PureWhite,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = companionState.statusNote
+                                                ?: "Ẩn bảng xong có thể bấm trực tiếp ◀ / ▶ trên remote để chỉnh ±0.5s",
+                                            color = if (companionState.rebufferDriftWarning) CinemaGold else CinemaTextMuted,
+                                            fontSize = 12.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TvosSheetOptionPill(
+                                            label = "Sớm -0.5s",
+                                            selected = false,
+                                            modifier = Modifier
+                                                .focusRequester(firstRightFocus)
+                                                .focusProperties { left = activeTabFocusRequester },
+                                            onClick = { onAdjustCompanionOffset(-500L, false) }
+                                        )
+                                        TvosSheetOptionPill(
+                                            label = LiveSyncMath.formatShortBadge(companionState.offsetMs),
+                                            selected = companionState.offsetMs != 0L,
+                                            onClick = { onAdjustCompanionOffset(0L, true) }
+                                        )
+                                        TvosSheetOptionPill(
+                                            label = "Chậm +0.5s",
+                                            selected = false,
+                                            onClick = { onAdjustCompanionOffset(+500L, false) }
+                                        )
+                                    }
+                                }
+                            }
+                            item(key = "comp_ambient_mix") {
+                                TvosSheetValueRow(
+                                    title = "Pha âm thanh sân gốc",
+                                    subtitle = "Nên giữ 0% để tránh vang tiếng BLV gốc; chỉ bật 15% khi tiếng gốc sạch không có BLV",
+                                    valueLabel = LiveSyncMath.ambientMixLabel(companionState.ambientMixRatio),
+                                    leftTarget = activeTabFocusRequester,
+                                    onCycle = onCycleCompanionAmbientMix
+                                )
+                            }
+                            if ((companionState.activeOption?.sourceServerIndex ?: -1) >= 0) {
+                                item(key = "comp_swap") {
+                                    TvosSheetChoiceRow(
+                                        title = "Hoán đổi Hình ↔ Tiếng",
+                                        subtitle = "Chuyển hình sang ${companionState.activeOption?.broadcasterLabel.orEmpty()} và lấy tiếng từ ${companionState.videoBroadcasterLabel}",
+                                        selected = false,
+                                        leadingIcon = Icons.Default.SwapHoriz,
+                                        leftTarget = activeTabFocusRequester,
+                                        onClick = onSwapVideoAndAudioBroadcaster
+                                    )
+                                }
+                            }
+                        }
+
+                        itemsIndexed(companionAudioOptions, key = { _, opt -> opt.id }) { idx, opt ->
+                            val isSelected = if (opt.isOriginal) {
+                                !companionState.isActive
+                            } else {
+                                companionState.activeOption?.id == opt.id
+                            }
+                            val subtitleText = when {
+                                isSelected && !opt.isOriginal && companionState.phase == CompanionPhase.RESOLVING ->
+                                    "Đang tìm luồng âm thanh…"
+                                isSelected && !opt.isOriginal && companionState.phase == CompanionPhase.BUFFERING ->
+                                    "Đang đệm âm thanh · giữ tiếng gốc cho tới khi sẵn sàng"
+                                isSelected && !opt.isOriginal && companionState.phase == CompanionPhase.DEGRADED ->
+                                    "Luồng BLV đang lag · tạm phát tiếng gốc tự động"
+                                isSelected && !opt.isOriginal ->
+                                    "Đang phát (Audio-only, 0 video decoder) · ${companionState.syncLabel}"
+                                else -> opt.subtitle
+                            }
+                            TvosSheetChoiceRow(
+                                title = opt.displayTitle,
+                                subtitle = subtitleText,
+                                selected = isSelected,
+                                leadingIcon = if (opt.isOriginal) null else Icons.Default.Headphones,
+                                leftTarget = activeTabFocusRequester,
+                                modifier = if (!companionState.isActive && idx == 0) {
+                                    Modifier.focusRequester(firstRightFocus)
+                                } else Modifier,
+                                onClick = { onSelectCompanionOption(opt) }
+                            )
+                        }
+
+                        if (isSearchingSiblingAudio) {
+                            item(key = "comp_searching") {
+                                Text(
+                                    text = "Đang tìm thêm các đài khác (Xôi Lạc, Sút Bóng, Cola TV, SportXZ…) cùng trận…",
+                                    color = CinemaTextMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        } else if (companionAudioOptions.size <= 1) {
+                            item(key = "comp_none_found") {
+                                Text(
+                                    text = "Chưa tìm thấy đài khác đang phát trùng cặp đội trận này. Hãy thử mở trận từ mục \"Gộp 6 đài\" hoặc đợi trận sát giờ bóng lăn.",
+                                    color = CinemaTextMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
                         }
                     }
                 }

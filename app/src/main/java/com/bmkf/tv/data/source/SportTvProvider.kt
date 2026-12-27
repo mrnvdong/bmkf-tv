@@ -685,6 +685,113 @@ class SportTvProvider(
         return StreamSpeedTester.rankFastestStreams(parsed)
     }
 
+    /**
+     * Discovers sibling broadcaster servers (e.g. Xôi Lạc, Sút Bóng, Cola TV, Xôi Chè, SportXZ, Gà Vàng)
+     * broadcasting the EXACT same 2-team football match — even when the user opened the match from a
+     * single-broadcaster rail instead of the merged 6-broadcaster catalog.
+     */
+    suspend fun findSiblingBroadcasterServers(
+        movie: MovieItem,
+        existingServers: List<EpisodeServer>
+    ): List<EpisodeServer> = coroutineScope {
+        val targetSig = SportMatchMerger.canonicalMatchSignature(
+            title = movie.title,
+            kickoffHint = movie.episodeCurrent.ifBlank { movie.originTitle }
+        )
+        val targetTeamPair = targetSig.substringBefore('@')
+        if (!targetTeamPair.contains('|')) return@coroutineScope emptyList()
+
+        val existingKeys = existingServers.mapNotNull { srv ->
+            val firstId = srv.episodes.firstOrNull()?.k20VideoId.orEmpty()
+                .ifBlank { srv.episodes.firstOrNull()?.id.orEmpty() }
+            SportMatchMerger.providerShortKeyForId(firstId).takeIf { it != "other" }
+        }.toHashSet()
+
+        val allBroadcasters = listOf(
+            "gv" to suspend {
+                if (gaVangUrlProvider().isNotBlank()) gaVangClient.fetchMatches("football") else emptyList()
+            },
+            "xl" to suspend {
+                if (xoiLacUrlProvider().isNotBlank()) xoiLacClient.fetchMatches("football") else emptyList()
+            },
+            "sb" to suspend {
+                if (sutBongUrlProvider().isNotBlank()) sutBongClient.fetchMatches("football") else emptyList()
+            },
+            "cl" to suspend {
+                if (colaTvUrlProvider().isNotBlank()) colaTvClient.fetchMatches("football") else emptyList()
+            },
+            "xc" to suspend {
+                if (xoiCheUrlProvider().isNotBlank()) xoiCheClient.fetchMatches("all") else emptyList()
+            },
+            "sx" to suspend {
+                if (sportXzUrlProvider().isNotBlank()) sportXzClient.fetchMatches("football") else emptyList()
+            }
+        ).filter { (key, _) -> key !in existingKeys }
+
+        if (allBroadcasters.isEmpty()) return@coroutineScope emptyList()
+
+        val targetKickoffMs = SportMatchMerger.parseKickoffEpochMs(
+            movie.episodeCurrent.ifBlank { movie.originTitle }
+        )
+        val targetIsReplay = movie.quality.contains("REPLAY", ignoreCase = true) ||
+            movie.title.contains("REPLAY", ignoreCase = true) ||
+            movie.title.contains("HIGHLIGHT", ignoreCase = true)
+
+        val matchedItems = allBroadcasters.map { (key, loader) ->
+            async {
+                val list = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                    runCatching { loader() }.getOrDefault(emptyList())
+                }.orEmpty()
+                val candidates = list.filter { cand ->
+                    val candIsReplay = cand.quality.contains("REPLAY", ignoreCase = true) ||
+                        cand.title.contains("REPLAY", ignoreCase = true) ||
+                        cand.title.contains("HIGHLIGHT", ignoreCase = true)
+                    if (candIsReplay != targetIsReplay) return@filter false
+                    val sig = SportMatchMerger.canonicalMatchSignature(
+                        title = cand.title,
+                        kickoffHint = cand.episodeCurrent.ifBlank { cand.originTitle }
+                    )
+                    if (sig.substringBefore('@') != targetTeamPair) return@filter false
+                    if (targetKickoffMs > 0L) {
+                        val candKickoffMs = SportMatchMerger.parseKickoffEpochMs(
+                            cand.episodeCurrent.ifBlank { cand.originTitle }
+                        )
+                        if (candKickoffMs > 0L && kotlin.math.abs(candKickoffMs - targetKickoffMs) > 2L * 3_600_000L) {
+                            return@filter false
+                        }
+                    }
+                    true
+                }
+                val bestHit = candidates.minByOrNull { cand ->
+                    val liveBonus = if (SportMatchMerger.isItemLive(cand)) 0L else 10_000_000_000L
+                    val candK = SportMatchMerger.parseKickoffEpochMs(cand.episodeCurrent.ifBlank { cand.originTitle })
+                    val diff = if (targetKickoffMs > 0L && candK > 0L) kotlin.math.abs(candK - targetKickoffMs) else 0L
+                    liveBonus + diff
+                }
+                if (bestHit != null) key to bestHit else null
+            }
+        }.awaitAll().filterNotNull()
+
+        val speedOrder = MovieSpeedRegistry.sortSportShortKeys(listOf("gv", "xl", "sb", "cl", "xc", "sx"))
+            .withIndex().associate { it.value to it.index }
+
+        matchedItems.sortedBy { (k, _) -> speedOrder[k] ?: 99 }.map { (_, hit) ->
+            val label = SportMatchMerger.providerDisplayNameForId(hit.id)
+            EpisodeServer(
+                serverName = label,
+                episodes = listOf(
+                    EpisodeItem(
+                        id = hit.id,
+                        name = hit.title.ifBlank { label },
+                        slug = hit.id,
+                        serverName = label,
+                        k20VideoId = hit.id
+                    )
+                )
+            )
+        }
+    }
+
     internal fun parseHighFlyManifestTabs(raw: String): List<CatalogTab> {
         val root = HttpClient.json.parseToJsonElement(raw).jsonObject
         val catalogs = root["catalogs"] as? JsonArray ?: return emptyList()

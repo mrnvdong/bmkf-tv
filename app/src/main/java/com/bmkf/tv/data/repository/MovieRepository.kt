@@ -114,6 +114,16 @@ class MovieRepository(
 
     fun provider(sourceId: SourceId): MovieSourceProvider = providers.getValue(sourceId)
 
+    suspend fun findSiblingSportBroadcasterServers(
+        movie: MovieItem,
+        existingServers: List<EpisodeServer>
+    ): List<EpisodeServer> {
+        if (movie.source != SourceId.SPORT_TV) return emptyList()
+        return runCatching {
+            sportTvProvider.findSiblingBroadcasterServers(movie, existingServers)
+        }.getOrDefault(emptyList())
+    }
+
     fun trimCaches() {
         synchronized(this) {
             cachedHomeKey = null
