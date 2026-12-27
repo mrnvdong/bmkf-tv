@@ -1,10 +1,11 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói, AI Dịch Phụ đề & Thuyết minh AI)
 
 ## 1. Trạng thái hiện tại
-- **Cập nhật:** `2026-12-27` — **Phiên bản:** `v4.8.0` (`versionCode = 36`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **ĐÃ BUILD RELEASE TRÊN COLAB PRO (`4.9 MB`), KÝ CHỨNG THƯ `fc875114...`, CÀI LIVE TRÊN VINATV 4K `192.168.1.31:5555` & AOT `speed-profile`**.
-- **Kiểm thử & Build:**
+- **Cập nhật:** `2026-12-27` — **Phiên bản:** `v4.8.0` (`versionCode = 36`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **ĐÃ BUILD RELEASE TRÊN COLAB PRO (`4.9 MB`), KÝ CHỨNG THƯ `fc875114...`, CÀI LIVE TRÊN VINATV 4K `192.168.1.31:5555` & PHÁT HÀNH OTA LIVE**.
+- **Kiểm thử, Build & OTA:**
   - `unslop-anything` audit (`SportTvScreen.kt`, `TvPlayerActivity.kt`, `SettingsScreen.kt`): **`0` findings (`exit 0`)**; `0` `Regex.findAll()`, `0` `Modifier.blur()`.
-  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34`): **`./gradlew testDebugUnitTest assembleRelease` PASS 100%** (bao gồm `SportXzClientTest`, `SourceDirectorySyncTest`, `SixFeatureUpgradeTest`, `AiDubbingEngineTest`), ký khóa `fc875114...` (`dist_builds/bmkf-tv-v4.8.0-release.apk`).
+  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34`): **`./gradlew testDebugUnitTest assembleRelease` PASS 100%** (bao gồm `SportXzClientTest`, `SourceDirectorySyncTest`, `SixFeatureUpgradeTest`, `AiDubbingEngineTest`), ký khóa `fc875114...` (`dist_builds/bmkf-tv-v4.8.0-release.apk`, SHA-256 `07c2d05c19773e0754b4a200ac92b07284ba3a91ba8f045412a49304e5d79165`).
+  - **OTA Live:** `https://car.nguyendong.cv/downloads/BMKF-TV.apk` (`versionCode = 36`, `versionName = 4.8.0`).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`). Note 8 đã giữ sẵn keystore `fc875114...`, `local.properties` và Wrangler auth để tự build/cài/OTA không cần Mac.
 
 ## 2. Đã hoàn thành (`v4.8.0` — Tích hợp nguồn thể thao `SportXZ` `https://sportxz.fun/` & Gộp 6 Đài Trực Tiếp)
