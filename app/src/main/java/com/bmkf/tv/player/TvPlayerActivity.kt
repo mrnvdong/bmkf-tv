@@ -77,6 +77,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -395,6 +396,7 @@ class TvPlayerActivity : AppCompatActivity() {
     private val isInPipMode = mutableStateOf(false)
     private val dialogueBoostController = DialogueBoostController()
     private var companionAudioController: CompanionAudioController? = null
+    private var matchClockOcrSyncController: MatchClockOcrSyncController? = null
     private val companionToastMessage = mutableStateOf<String?>(null)
     private val companionToastSeq = mutableIntStateOf(0)
 
@@ -449,6 +451,23 @@ class TvPlayerActivity : AppCompatActivity() {
             }
         )
         companionAudioController = companionCtrl
+
+        val ocrSyncCtrl = MatchClockOcrSyncController(
+            companionAudioController = companionCtrl,
+            surfaceViewProvider = {
+                val gl = glSuperResView
+                if (gl != null && gl.visibility == View.VISIBLE && gl.holder.surface.isValid) {
+                    gl
+                } else {
+                    playerView.videoSurfaceView as? SurfaceView
+                }
+            },
+            onToast = { msg ->
+                companionToastMessage.value = msg
+                companionToastSeq.intValue++
+            }
+        )
+        matchClockOcrSyncController = ocrSyncCtrl
 
         // Layer 0: Native Media3 PlayerView (MATCH_PARENT, hardware SurfaceView + GPU Super-Resolution overlay)
         playerView = PlayerView(this).apply {
@@ -532,6 +551,7 @@ class TvPlayerActivity : AppCompatActivity() {
                         isInPipMode = isInPipMode.value,
                         dialogueBoostController = dialogueBoostController,
                         companionAudioController = companionCtrl,
+                        matchClockOcrSyncController = ocrSyncCtrl,
                         companionToastMessage = companionToastMessage.value,
                         companionToastSeq = companionToastSeq.intValue,
                         onEnterPip = ::enterTvPictureInPicture,
@@ -772,6 +792,7 @@ class TvPlayerActivity : AppCompatActivity() {
         isActivityForeground = false
         stopSignal.intValue++
         runCatching { progressSaver?.invoke() }
+        matchClockOcrSyncController?.cancelScanIfActive()
         companionAudioController?.onActivityStop(isInPipMode.value)
         currentPlayer?.playWhenReady = false
         currentPlayer?.pause()
@@ -804,7 +825,9 @@ class TvPlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // Release companion audio player BEFORE primary player so AudioFocus & AudioSink unwind cleanly
+        // Release OCR scanner & companion audio BEFORE primary player so codecs & AudioFocus unwind cleanly
+        matchClockOcrSyncController?.release()
+        matchClockOcrSyncController = null
         companionAudioController?.release()
         companionAudioController = null
         dialogueBoostController.release()
@@ -854,6 +877,7 @@ private fun TvPlayerHudOverlay(
     isInPipMode: Boolean,
     dialogueBoostController: DialogueBoostController,
     companionAudioController: CompanionAudioController,
+    matchClockOcrSyncController: MatchClockOcrSyncController,
     companionToastMessage: String?,
     companionToastSeq: Int,
     onEnterPip: () -> Boolean,
@@ -930,6 +954,7 @@ private fun TvPlayerHudOverlay(
     val sleepSnapshot by SleepTimerCoordinator.state.collectAsState()
     var sleepTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val companionState by companionAudioController.state.collectAsState()
+    val ocrSyncState by matchClockOcrSyncController.state.collectAsState()
     var crossAudioCatalog by remember { mutableStateOf(CrossBroadcasterAudioCatalog()) }
     var companionReloadSeq by remember { mutableIntStateOf(0) }
     var isSearchingSiblingAudio by remember { mutableStateOf(false) }
@@ -2046,6 +2071,9 @@ private fun TvPlayerHudOverlay(
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
                     when {
+                        matchClockOcrSyncController.cancelScanIfActive() -> {
+                            true
+                        }
                         activeSheet != TvosPlayerSheet.NONE -> {
                             activeSheet = TvosPlayerSheet.NONE
                             showControls = true
@@ -2296,6 +2324,38 @@ private fun TvPlayerHudOverlay(
                 elevatedForHud = showControls || showQuickScrubBar || activeSheet != TvosPlayerSheet.NONE,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
+        }
+
+        // Floating Match-Clock OCR progress banner when scanning scoreboard clocks
+        AnimatedVisibility(
+            visible = ocrSyncState.isScanning && activeSheet == TvosPlayerSheet.NONE,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 110.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CinemaGlassStrong)
+                    .border(0.75.dp, CinemaGold.copy(alpha = 0.70f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = CinemaGold,
+                    strokeWidth = 2.2.dp,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "${ocrSyncState.stageLabel} · Nhấn BACK để hủy",
+                    color = PureWhite,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
 
         // Discreet floating Mini Sync Capsule when adjusting Split-Audio offset via D-pad ◀/▶ (or holding video)
@@ -2744,6 +2804,7 @@ private fun TvPlayerHudOverlay(
                 aiDubbingDuckLevel = aiDubbingDuckLevel,
                 dubStatus = dubStatus,
                 companionState = companionState,
+                ocrSyncState = ocrSyncState,
                 companionAudioOptions = companionAudioOptions,
                 isSearchingSiblingAudio = isSearchingSiblingAudio,
                 audioTracks = audioTracks,
@@ -2917,6 +2978,13 @@ private fun TvPlayerHudOverlay(
                 onRefreshCompanionCatalog = {
                     companionReloadSeq++
                     toastBadgeText = "Đang tải lại danh sách đài BLV (Gà Vàng, Xôi Lạc, Xôi Chè, Sút Bóng)…"
+                },
+                onTriggerClockOcrSync = {
+                    if (ocrSyncState.isScanning) {
+                        matchClockOcrSyncController.cancelScanIfActive()
+                    } else {
+                        matchClockOcrSyncController.startClockSyncScan()
+                    }
                 },
                 onAdjustCompanionOffset = { deltaMs, resetToZero ->
                     if (resetToZero) {
@@ -3134,6 +3202,7 @@ private fun TvosPlayerBottomSheet(
     aiDubbingDuckLevel: AiDubbingDuckLevel,
     dubStatus: AiDubbingStatus,
     companionState: CompanionAudioUiState,
+    ocrSyncState: MatchClockOcrUiState,
     companionAudioOptions: List<CompanionAudioOption>,
     isSearchingSiblingAudio: Boolean,
     audioTracks: List<AudioTrackOption>,
@@ -3163,6 +3232,7 @@ private fun TvosPlayerBottomSheet(
     onSelectCompanionOption: (CompanionAudioOption) -> Unit,
     onCycleCompanionBlvStream: () -> Unit,
     onRefreshCompanionCatalog: () -> Unit,
+    onTriggerClockOcrSync: () -> Unit,
     onAdjustCompanionOffset: (deltaMs: Long, resetToZero: Boolean) -> Unit,
     onCycleCompanionAmbientMix: () -> Unit,
     onSwapVideoAndAudioBroadcaster: () -> Unit,
@@ -3519,6 +3589,27 @@ private fun TvosPlayerBottomSheet(
                                         )
                                     }
                                 }
+                            }
+                            item(key = "comp_clock_ocr_sync") {
+                                TvosSheetChoiceRow(
+                                    title = if (ocrSyncState.isScanning) {
+                                        ocrSyncState.stageLabel.ifBlank { "Đang quét đồng hồ trận đấu (OCR)…" }
+                                    } else {
+                                        "Tự khớp theo đồng hồ trận đấu (Quét OCR)"
+                                    },
+                                    subtitle = when {
+                                        ocrSyncState.isScanning ->
+                                            "Đọc 3 khung hình ở cả Hình & Tiếng để tự tính độ lệch giây · Nhấn OK/BACK để hủy"
+                                        !ocrSyncState.lastResultSummary.isNullOrBlank() ->
+                                            ocrSyncState.lastResultSummary!!
+                                        else ->
+                                            "Quét đồng hồ MM:SS trên 2 nguồn (VD: Hình 15:20 · Tiếng 15:30 → tự lùi tiếng 10s)"
+                                    },
+                                    selected = ocrSyncState.isScanning,
+                                    leadingIcon = Icons.Default.Sync,
+                                    leftTarget = activeTabFocusRequester,
+                                    onClick = onTriggerClockOcrSync
+                                )
                             }
                             if (companionState.candidateStreamCount > 1) {
                                 item(key = "comp_cycle_blv_room") {

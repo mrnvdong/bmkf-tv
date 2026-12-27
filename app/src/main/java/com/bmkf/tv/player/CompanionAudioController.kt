@@ -1,8 +1,13 @@
 package com.bmkf.tv.player
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.media.ImageReader
 import android.net.Uri
 import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -22,13 +27,16 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.metadata.MetadataOutput
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +47,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import com.bmkf.tv.data.livetv.ClearKeyDashManifestParser
 import com.bmkf.tv.data.livetv.ClearKeyDrmHelper
@@ -111,14 +120,41 @@ object SportMediaSourceFactory {
     }
 }
 
+data class CompanionCapturedStrip(
+    val bitmap: Bitmap,
+    val captureWallMs: Long,
+    val pcmDelayAtCaptureMs: Long
+)
+
 /**
- * Audio-Only [RenderersFactory] for Android 9 TV boxes (2 GB RAM):
- * instantiates ONLY a single [MediaCodecAudioRenderer] wired to [PcmDelayAudioProcessor]
- * — ZERO [androidx.media3.exoplayer.video.MediaCodecVideoRenderer], ZERO Surface,
- * ZERO hardware video decoder allocation.
+ * Strict Google-software-only video codec selector used ONLY during 4-second scoreboard clock OCR snapshots.
+ * Whitelists strictly `omx.google.*` and `c2.android.*` so vendor hardware decoders are NEVER touched.
  */
 @UnstableApi
-private class AudioOnlyRenderersFactory(
+private object SoftwareOnlyVideoCodecSelector : MediaCodecSelector {
+    override fun getDecoderInfos(
+        mimeType: String,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean
+    ): MutableList<MediaCodecInfo> {
+        if (requiresSecureDecoder) return mutableListOf()
+        val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, false, false)
+        return all.filter { info ->
+            val n = info.name.lowercase()
+            n.startsWith("omx.google.") || n.startsWith("c2.android.")
+        }.toMutableList()
+    }
+}
+
+/**
+ * Companion [RenderersFactory] for Android 9 TV boxes (2 GB RAM):
+ *  - Primary: single [MediaCodecAudioRenderer] wired to [PcmDelayAudioProcessor].
+ *  - Standby: single software-only [MediaCodecVideoRenderer] (`enableDecoderFallback = false`)
+ *    kept DISABLED (`C.TRACK_TYPE_VIDEO` disabled = 0 codec allocated, 0 MB RAM) during playback,
+ *    and briefly enabled ONLY for ~4 s when user taps "Quét đồng hồ khớp tiếng (OCR)".
+ */
+@UnstableApi
+private class CompanionRenderersFactory(
     private val context: Context,
     private val pcmDelayProcessor: PcmDelayAudioProcessor
 ) : RenderersFactory {
@@ -143,7 +179,16 @@ private class AudioOnlyRenderersFactory(
             audioRendererEventListener,
             audioSink
         )
-        return arrayOf(audioRenderer)
+        val swVideoRenderer = MediaCodecVideoRenderer(
+            context,
+            SoftwareOnlyVideoCodecSelector,
+            /* allowedJoiningTimeMs = */ 3_000L,
+            /* enableDecoderFallback = */ false,
+            eventHandler,
+            videoRendererEventListener,
+            /* maxDroppedFramesToNotify = */ 15
+        )
+        return arrayOf(audioRenderer, swVideoRenderer)
     }
 }
 
@@ -181,8 +226,18 @@ class CompanionAudioController(
     val currentAudioSessionId: Int
         get() = companionPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
 
+    val currentGenerationId: Long
+        get() = generationId
+
+    val maxSupportedAudioDelayMs: Long
+        get() = pcmDelayProcessor.maxSupportedDelayMs.toLong().coerceIn(0L, LiveSyncMath.MAX_OFFSET_MS)
+
+    val isMainVideoSeekable: Boolean
+        get() = runCatching { mainPlayer?.isCurrentMediaItemSeekable ?: false }.getOrDefault(false)
+
     private var mainPlayer: ExoPlayer? = null
     private var companionPlayer: ExoPlayer? = null
+    private var companionTrackSelector: DefaultTrackSelector? = null
     private var companionListener: Player.Listener? = null
 
     private var generationId: Long = 0L
@@ -196,6 +251,15 @@ class CompanionAudioController(
     private var userExplicitlyPausedMain: Boolean = false
     private var activeHoldStartMs: Long = 0L
     private var activeHoldBaseAppliedMs: Long = 0L
+    @Volatile
+    private var isCapturingOcrVideo: Boolean = false
+    @Volatile
+    private var ocrVideoCaptureFailed: Boolean = false
+    @Volatile
+    private var playbackDiscontinuityCount: Long = 0L
+
+    val currentDiscontinuityCount: Long
+        get() = playbackDiscontinuityCount
 
     private var resolveJob: Job? = null
     private var primingWaitJob: Job? = null
@@ -508,6 +572,226 @@ class CompanionAudioController(
         runCatching { companionPlayer?.volume = decision.companionAudioVolume }
     }
 
+    /**
+     * Checks preconditions (including companion video track + SW codec availability) before OCR scan.
+     * Returns `null` if ready, or a clear Vietnamese reason if not ready.
+     */
+    fun checkClockSyncPreconditions(): String? {
+        val cur = _state.value
+        if (!cur.isActive || cur.phase != CompanionPhase.PLAYING) {
+            return "Hãy đợi tiếng BLV phát ổn định rồi mới quét đồng hồ"
+        }
+        if (!pcmDelayProcessor.isPrimed) {
+            return "Đang đệm bộ trễ âm thanh, thử lại sau vài giây"
+        }
+        if (videoHoldJob?.isActive == true || videoCatchUpJob?.isActive == true) {
+            return "Đang giữ/đẩy hình để đồng bộ, đợi xong rồi quét lại"
+        }
+        val main = mainPlayer
+        if (main == null || !runCatching { main.isPlaying }.getOrDefault(false)) {
+            return "Luồng hình đang tạm dừng hoặc đang tải"
+        }
+        val comp = companionPlayer
+        if (comp == null || !runCatching { comp.isPlaying && comp.playbackState == Player.STATE_READY }.getOrDefault(false)) {
+            return "Luồng tiếng BLV đang tạm dừng hoặc đang tải lại"
+        }
+        // Preflight: verify companion stream actually has a non-DRM video track decodable by Google SW codec
+        val videoMime = findDecodableCompanionVideoMime(comp)
+            ?: return "Luồng tiếng BLV này không có hình đồng hồ hỗ trợ giải mã mềm — hãy chỉnh tay ◀ ▶"
+        val swDecoders = runCatching {
+            SoftwareOnlyVideoCodecSelector.getDecoderInfos(videoMime, false, false)
+        }.getOrDefault(emptyList())
+        if (swDecoders.isEmpty()) {
+            return "Thiết bị không có bộ giải mã mềm cho $videoMime — hãy chỉnh tay ◀ ▶"
+        }
+        return null
+    }
+
+    private fun findDecodableCompanionVideoMime(comp: ExoPlayer): String? {
+        val tracks = runCatching { comp.currentTracks }.getOrNull() ?: return null
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                if (fmt.drmInitData != null) continue
+                val mime = fmt.sampleMimeType ?: continue
+                if (mime.startsWith("video/", ignoreCase = true)) {
+                    return mime
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Briefly enables the standby software-only video renderer inside [companionPlayer] to capture
+     * [targetCount] top-28% grayscale scoreboard strips spaced ~[spacingMs] apart, synchronized to
+     * `companionPlayer`'s exact media timeline.
+     *
+     * Hardened invariants:
+     *  - Protected by [isCapturingOcrVideo] so a video SW codec error NEVER kills companion audio!
+     *  - Synchronized `readerLock` + `readerClosed` prevents `ImageReader.close()` racing callbacks.
+     *  - Respects `image.cropRect` and recycles undelivered bitmaps if cancelled mid-capture.
+     */
+    suspend fun captureSoftwareVideoSnapshots(
+        expectedGeneration: Long,
+        targetCount: Int = 3,
+        spacingMs: Long = 1_700L,
+        timeoutMs: Long = 8_500L
+    ): List<CompanionCapturedStrip> {
+        val comp = companionPlayer ?: return emptyList()
+        val selector = companionTrackSelector ?: return emptyList()
+        if (expectedGeneration != generationId) return emptyList()
+
+        val handlerThread = HandlerThread("bmk-clock-ocr-capture").apply { start() }
+        val captureHandler = Handler(handlerThread.looper)
+        // Use 1280x720 reader so scoreboard clock digits stay crisp even on 720p/1080p streams
+        val imageReader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 2)
+        val readerLock = Any()
+        var readerClosed = false
+        val captured = ArrayList<CompanionCapturedStrip>(targetCount)
+        val doneSignal = CompletableDeferred<Unit>()
+        var lastCaptureWallMs = 0L
+        var deliveredToCaller = false
+
+        isCapturingOcrVideo = true
+        ocrVideoCaptureFailed = false
+
+        imageReader.setOnImageAvailableListener({ reader ->
+            synchronized(readerLock) {
+                if (readerClosed || doneSignal.isCompleted || ocrVideoCaptureFailed || expectedGeneration != generationId) {
+                    return@setOnImageAvailableListener
+                }
+                val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                try {
+                    val now = SystemClock.elapsedRealtime()
+                    if (lastCaptureWallMs != 0L && now - lastCaptureWallMs < spacingMs - 120L) {
+                        return@setOnImageAvailableListener
+                    }
+                    val bmp = extractTopStripGrayscaleFromYuv(img, topFraction = 0.28f)
+                    if (bmp != null) {
+                        lastCaptureWallMs = now
+                        val delaySnapshot = pcmDelayProcessor.getDelayMs().toLong()
+                        captured += CompanionCapturedStrip(
+                            bitmap = bmp,
+                            captureWallMs = now,
+                            pcmDelayAtCaptureMs = delaySnapshot
+                        )
+                        if (captured.size >= targetCount) {
+                            doneSignal.complete(Unit)
+                        }
+                    }
+                } finally {
+                    runCatching { img.close() }
+                }
+            }
+        }, captureHandler)
+
+        return try {
+            val started = withContext(Dispatchers.Main.immediate) {
+                if (expectedGeneration != generationId || companionPlayer !== comp) return@withContext false
+                // Check if a low-res rendition (<= 960x540) exists; if so enforce strict cap so SW CPU stays light
+                val hasLowRes = hasLowResVideoRendition(comp)
+                comp.setVideoSurface(imageReader.surface)
+                val builder = selector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                if (hasLowRes) {
+                    builder
+                        .setMaxVideoBitrate(1_200_000)
+                        .setMaxVideoSize(960, 540)
+                        .setExceedVideoConstraintsIfNecessary(false)
+                        .setExceedRendererCapabilitiesIfNecessary(false)
+                } else {
+                    builder
+                        .setMaxVideoSize(1280, 720)
+                        .setExceedVideoConstraintsIfNecessary(true)
+                        .setExceedRendererCapabilitiesIfNecessary(false)
+                }
+                selector.setParameters(builder.build())
+                true
+            }
+            if (!started) return emptyList()
+
+            withTimeoutOrNull(timeoutMs) { doneSignal.await() }
+            if (ocrVideoCaptureFailed) return emptyList()
+            val result = synchronized(readerLock) { captured.toList() }
+            deliveredToCaller = true
+            result
+        } finally {
+            isCapturingOcrVideo = false
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                if (companionPlayer === comp) {
+                    runCatching {
+                        selector.setParameters(
+                            selector.buildUponParameters()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                                .setMaxVideoBitrate(400_000)
+                                .setMaxVideoSize(640, 360)
+                                .setExceedVideoConstraintsIfNecessary(true)
+                                .build()
+                        )
+                    }
+                    runCatching { comp.clearVideoSurface(imageReader.surface) }
+                    runCatching { comp.setVideoSurface(null) }
+                }
+            }
+            synchronized(readerLock) {
+                readerClosed = true
+                runCatching { imageReader.setOnImageAvailableListener(null, null) }
+                runCatching { imageReader.close() }
+                if (!deliveredToCaller) {
+                    captured.forEach { runCatching { it.bitmap.recycle() } }
+                    captured.clear()
+                }
+            }
+            runCatching { handlerThread.quitSafely() }
+        }
+    }
+
+    private fun hasLowResVideoRendition(comp: ExoPlayer): Boolean {
+        val tracks = runCatching { comp.currentTracks }.getOrNull() ?: return false
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                if (fmt.width in 1..960 && fmt.height in 1..540) return true
+            }
+        }
+        return false
+    }
+
+    private fun extractTopStripGrayscaleFromYuv(image: android.media.Image, topFraction: Float): Bitmap? {
+        val crop = image.cropRect
+        val left = crop.left.coerceIn(0, image.width)
+        val top = crop.top.coerceIn(0, image.height)
+        val cw = crop.width().coerceIn(0, image.width - left)
+        val ch = crop.height().coerceIn(0, image.height - top)
+        if (cw < 64 || ch < 64) return null
+        val yPlane = image.planes.firstOrNull() ?: return null
+        val yBuf = yPlane.buffer
+        val rowStride = yPlane.rowStride
+        val pixelStride = yPlane.pixelStride
+        val cropH = (ch * topFraction).toInt().coerceIn(32, ch)
+        val step = if (cw > 1100) 2 else 1
+        val outW = (cw + step - 1) / step
+        val outH = (cropH + step - 1) / step
+        val pixels = IntArray(outW * outH)
+        var nonBlackCount = 0
+        var dstIdx = 0
+        val bufLimit = yBuf.limit()
+        for (row in 0 until cropH step step) {
+            val rowBase = (top + row) * rowStride + left * pixelStride
+            for (col in 0 until cw step step) {
+                val pos = rowBase + col * pixelStride
+                val y = if (pos in 0 until bufLimit) (yBuf.get(pos).toInt() and 0xFF) else 0
+                if (y > 24) nonBlackCount++
+                pixels[dstIdx++] = (0xFF shl 24) or (y shl 16) or (y shl 8) or y
+            }
+        }
+        if (nonBlackCount < pixels.size / 100) return null
+        return Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+    }
+
     fun release() {
         generationId++
         cancelAllAsyncJobs()
@@ -572,7 +856,7 @@ class CompanionAudioController(
     }
 
     private fun createGenerationBoundCompanionPlayer(boundGen: Long): ExoPlayer {
-        val renderersFactory = AudioOnlyRenderersFactory(appContext, pcmDelayProcessor)
+        val renderersFactory = CompanionRenderersFactory(appContext, pcmDelayProcessor)
         val trackSelector = DefaultTrackSelector(appContext).apply {
             setParameters(
                 buildUponParameters()
@@ -588,6 +872,7 @@ class CompanionAudioController(
                     .build()
             )
         }
+        companionTrackSelector = trackSelector
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(8_000, 16_000, 1_200, 2_500)
             .setTargetBufferBytes(8 * 1024 * 1024)
@@ -634,6 +919,7 @@ class CompanionAudioController(
                     }
 
                     Player.STATE_BUFFERING -> {
+                        playbackDiscontinuityCount++
                         recoveryHoldJob?.cancel()
                         if (cur.phase == CompanionPhase.PLAYING) {
                             scheduleBufferWatchdog(boundGen)
@@ -657,6 +943,24 @@ class CompanionAudioController(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (boundGen != generationId) return
+                // Error-guard during transient OCR video capture: NEVER let an optional SW video error kill BLV audio!
+                if (isCapturingOcrVideo) {
+                    ocrVideoCaptureFailed = true
+                    isCapturingOcrVideo = false
+                    runCatching {
+                        companionTrackSelector?.let { sel ->
+                            sel.setParameters(
+                                sel.buildUponParameters()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                                    .build()
+                            )
+                        }
+                        player.setVideoSurface(null)
+                        player.prepare()
+                        player.playWhenReady = !userExplicitlyPausedMain
+                    }
+                    return
+                }
                 tryNextCandidateOrFail(boundGen, error.errorCodeName)
             }
         }
@@ -1013,6 +1317,7 @@ class CompanionAudioController(
             runCatching { comp.release() }
         }
         companionListener = null
+        companionTrackSelector = null
         companionPlayer = null
     }
 

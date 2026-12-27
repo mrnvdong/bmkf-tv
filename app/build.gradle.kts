@@ -28,8 +28,8 @@ android {
         applicationId = "com.bmkf.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 38
-        versionName = "4.9.1"
+        versionCode = 39
+        versionName = "5.0.0"
 
         buildConfigField("String", "DEFAULT_SHOWBOX_MANIFEST_URL", "\"${localProp("bmkf.showbox.manifestUrl")}\"")
         buildConfigField("String", "DEFAULT_HIGHFLY_SPORT_URL", "\"${localProp("bmkf.highfly.manifestUrl")}\"")
@@ -37,6 +37,10 @@ android {
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+        ndk {
+            // Android TV boxes are strictly ARM (32-bit armeabi-v7a + 64-bit arm64-v8a); strip 23 MB of x86/x86_64 ML Kit libs
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
 
@@ -72,6 +76,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Compress ARM ML Kit .so inside APK (~12.5 MB total -> easily under Cloudflare KV 25 MiB OTA cap)
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/*.kotlin_module"
@@ -111,11 +119,12 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
 
-    // Networking, Serialization, Coroutines, Images
+    // Networking, Serialization, Coroutines, Images, Bundled Offline OCR (Match Clock Sync)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.zxing:core:3.5.3")
 
     // Unit Tests
