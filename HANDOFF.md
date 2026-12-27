@@ -1,13 +1,12 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói, AI Dịch Phụ đề & Thuyết minh AI)
 
 ## 1. Trạng thái hiện tại
-- **Cập nhật:** `2026-12-27` — **Phiên bản:** `v4.7.0` (`versionCode = 35`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34`.
-- **Kiểm thử & Build:**
-  - `unslop-anything` mobile audit (`TvPlayerActivity.kt`, `SettingsScreen.kt`): **`0` findings (`exit 0`)**.
-  - Android 9 safety greps: **`0` `Regex.findAll()`**, **`0` `Modifier.blur()`**.
-  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34`): **`./gradlew testDebugUnitTest assembleDebug` BUILD SUCCESSFUL (100% PASS gồm `AiDubbingEngineTest`)**.
-  - **Cần ký bản Release & cài TV từ Mac** (do release keystore `fc875114...` chỉ lưu trên Mac và VINATV 4K đang tắt).
-- **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`).
+- **Cập nhật:** `2026-12-27` — **Phiên bản:** `v4.7.0` (`versionCode = 35`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **ĐÃ BUILD RELEASE TỰ ĐỘNG TỪ NOTE 8 QUA COLAB PRO, KÝ CHỨNG THƯ `fc875114...`, CÀI LIVE TRÊN VINATV 4K `192.168.1.31:5555` & PHÁT HÀNH OTA LIVE**.
+- **Kiểm thử, Build & OTA:**
+  - `unslop-anything` mobile audit (`TvPlayerActivity.kt`, `SettingsScreen.kt`): **`0` findings (`exit 0`)**; `0` `Regex.findAll()`, `0` `Modifier.blur()`.
+  - Google Colab Pro CPU High-RAM (`colab_release_tv.py`, `Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34`): **`testDebugUnitTest lintVitalRelease assembleRelease` 100% PASS**, `apksigner` khớp chứng thư `fc875114...`, APK **`5.08 MB`** (SHA-256 `a478a6c632af119b42f2ce81b06ce8000e01d4c39b7a2277e8ee6ffa9bf62f2e`).
+  - **OTA Live:** `https://car.nguyendong.cv/downloads/BMKF-TV.apk` (`versionCode=35`, `versionName=4.7.0`).
+- **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`). Note 8 đã giữ sẵn keystore `fc875114...`, `local.properties` và Wrangler auth để tự build/cài/OTA không cần Mac.
 
 ## 2. Đã hoàn thành (`v4.7.0` — Đồng bộ 100% tính năng Thuyết minh AI tự động với BMK TV Home `v3.5.7`)
 1. **Động cơ Thuyết minh AI tự động (`AiDubbingController.kt`, `AiSubtitleEngine.kt`, `Models.kt`, `AiDubbingEngineTest.kt`):**
