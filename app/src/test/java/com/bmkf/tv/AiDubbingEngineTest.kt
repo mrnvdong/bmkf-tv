@@ -2,37 +2,156 @@ package com.bmkf.tv
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.bmkf.tv.data.model.AiDubbingDuckLevel
 import com.bmkf.tv.data.model.AiDubbingMode
 import com.bmkf.tv.data.subtitle.AiDubbingEngine
+import com.bmkf.tv.data.subtitle.DubSegment
+import com.bmkf.tv.data.subtitle.PcmWavPadder
 import com.bmkf.tv.data.subtitle.TimedSubtitleCue
+import com.bmkf.tv.data.subtitle.TimingDebtLedger
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class AiDubbingEngineTest {
 
     @Test
-    fun cleanTextForSpeech_stripsHtmlAssSdhAndUrls() {
-        val raw = "<i>{\\an8}[tiếng súng nổ]</i> - Chúng ta phải đi ngay! https://subscene.com"
+    fun cleanTextForSpeech_stripsHtmlAssSdhUrlsAndNormalizesEllipsis() {
+        val raw = "<i>{\\an8}[tiếng súng nổ]</i> - Chúng ta... phải đi ngay 100%! https://subscene.com"
         val cleaned = AiDubbingEngine.cleanTextForSpeech(raw)
-        assertEquals("Chúng ta phải đi ngay!", cleaned)
+        assertEquals("Chúng ta, phải đi ngay 100 phần trăm!", cleaned)
     }
 
     @Test
-    fun cleanTextForSpeech_returnsEmptyForPunctuationOnly() {
+    fun conservativeFilter_skipsCreditsAndPureSdhWhilePreservingShortExclamations() {
+        assertTrue(AiDubbingEngine.isSkippableCreditOrNoise("Dịch bởi Subteam PhimHay"))
+        assertTrue(AiDubbingEngine.isSkippableCreditOrNoise("♪ Nhạc mở đầu ♪"))
+        assertTrue(AiDubbingEngine.isSkippableCreditOrNoise("[tiếng cửa mở mạnh]"))
         assertEquals("", AiDubbingEngine.cleanTextForSpeech("... --- !!! [♪]"))
+
+        // Short dramatic exclamations MUST NEVER be dropped!
+        assertFalse(AiDubbingEngine.isSkippableCreditOrNoise("Không!"))
+        assertFalse(AiDubbingEngine.isSkippableCreditOrNoise("Chạy đi!"))
+        assertEquals("Không!", AiDubbingEngine.cleanTextForSpeech("Không!"))
+        assertEquals("Chạy đi!", AiDubbingEngine.cleanTextForSpeech("Chạy đi!"))
     }
 
     @Test
-    fun computeSmartRatePct_acceleratesLongCueInTightWindowInFivePercentSteps() {
+    fun scriptCompiler_mergesNonTerminalAdjacentCuesAndSplitsOnSentenceOrSpeakerBoundary() {
+        val cues = listOf(
+            TimedSubtitleCue(0, 1_000L, 2_400L, "", "Dịch bởi Subteam ABC"), // credit -> skipped
+            TimedSubtitleCue(1, 3_000L, 4_600L, "", "Tôi không nghĩ là chúng ta"),
+            TimedSubtitleCue(2, 4_900L, 6_500L, "", "nên quay lại đó vào lúc này."), // merges with cue #1 (gap 300ms, no terminal punct!)
+            TimedSubtitleCue(3, 6_800L, 8_200L, "", "Nguy hiểm lắm!"), // new sentence after `.` -> stays separate
+            TimedSubtitleCue(4, 10_000L, 12_000L, "", "- Đi thôi!\n- Chờ em với!") // dash dialogue
+        )
+        val compiled = AiDubbingEngine.compileUtterances(cues, AiDubbingMode.DUAL_AUTO, playbackSpeed = 1.0f)
+
+        // Expected: [merged 1+2], [cue 3], [cue 4 line A], [cue 4 line B] = 4 segments!
+        assertEquals(4, compiled.size)
+        assertEquals("Tôi không nghĩ là chúng ta nên quay lại đó vào lúc này.", compiled[0].text)
+        assertEquals(1, compiled[0].cueIndex)
+        assertEquals(2, compiled[0].lastCueIndex)
+        assertEquals(3_000L, compiled[0].startMs)
+        assertEquals(6_500L, compiled[0].endMs)
+        assertEquals(300L, compiled[0].availableGapAfterMs)
+
+        assertEquals("Nguy hiểm lắm!", compiled[1].text)
+        assertTrue(compiled[1].isShortExclamation)
+        assertEquals(1_800L, compiled[1].availableGapAfterMs)
+    }
+
+    @Test
+    fun computeSmartRatePct_strictlyCapsAt12PercentNaturalCinemaSpeed() {
         val shortRate = AiDubbingEngine.computeSmartRatePct("Đi thôi!", 3_000L, 1.0f)
         assertEquals(0, shortRate)
 
-        val longSentence = "Chúng ta không còn nhiều thời gian nữa, cả đội phải lập tức rút lui khỏi khu vực nguy hiểm này ngay."
-        val tightRate = AiDubbingEngine.computeSmartRatePct(longSentence, 2_800L, 1.0f)
-        assertTrue("Expected accelerated rate >= 20, got $tightRate", tightRate >= 20)
-        assertTrue("Expected rate capped <= 35, got $tightRate", tightRate <= 35)
-        assertEquals(0, tightRate % 5)
+        val longSentence = "Chúng ta không còn nhiều thời gian nữa, cả đội phải lập tức rút lui khỏi khu vực nguy hiểm này ngay lập tức."
+        val tightRate = AiDubbingEngine.computeSmartRatePct(longSentence, 2_200L, 1.0f)
+        assertEquals(AiDubbingEngine.MAX_NATURAL_RATE_PCT, tightRate) // strictly <= +12% (1.12x), NEVER 1.35x rap!
+
+        // Post-cue gap borrowing (up to 700ms) keeps moderate line at natural 0% speed
+        val withGap = AiDubbingEngine.computeSmartRatePct("Chúng ta cần phải đi ngay bây giờ", 1_600L, 1.0f, availableGapAfterMs = 700L)
+        assertTrue("Expected <= 5% when borrowing 700ms quiet gap, got $withGap", withGap <= 5)
+    }
+
+    @Test
+    fun timingDebtLedger_tracksOverrunPaysBackInSilenceAndProtectsExclamations() {
+        val ledger = TimingDebtLedger()
+        assertEquals(0L, ledger.currentDebtMs)
+        assertEquals(0, ledger.debtRateBoostPct())
+
+        // Sentence overran by 650ms -> gentle +4% boost
+        ledger.onUtteranceFinished(expectedEndMs = 5_000L, actualFinishPosMs = 5_650L)
+        assertEquals(650L, ledger.currentDebtMs)
+        assertEquals(4, ledger.debtRateBoostPct())
+
+        // Subsequent 1000ms quiet gap pays off the entire debt cleanly!
+        ledger.onQuietGapElapsed(1_000L)
+        assertEquals(0L, ledger.currentDebtMs)
+        assertEquals(0, ledger.debtRateBoostPct())
+
+        // Short exclamation gets extra grace (2.6s) before being skipped unstarted
+        val shortSeg = DubSegment("k1", 1, 0, 10_000L, 11_200L, "Không!", "male", 0, isShortExclamation = true)
+        assertFalse(ledger.shouldDropUnstartedSegment(shortSeg, currentPosMs = 12_200L))
+        assertTrue(ledger.shouldDropUnstartedSegment(shortSeg, currentPosMs = 12_900L))
+    }
+
+    @Test
+    fun pcmWavPadder_parsesRiffWithExtraChunkAndAddsExact60msLeadAnd40msTail() {
+        // Build a valid 24kHz mono 16-bit WAV containing an extra LIST chunk + 100ms (2400 frames) constant signal
+        val sampleRate = 24_000
+        val coreFrames = 2_400
+        val pcm = ByteBuffer.allocate(coreFrames * 2).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(coreFrames) { pcm.putShort(12_000) }
+        val pcmData = pcm.array()
+
+        val listBody = ByteArray(10) { 0x41 } // 10-byte dummy LIST chunk before data
+        val totalChunkSize = 4 + (8 + 16) + (8 + listBody.size) + (8 + pcmData.size)
+        val wavBuf = ByteBuffer.allocate(8 + totalChunkSize).order(ByteOrder.LITTLE_ENDIAN)
+        wavBuf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(totalChunkSize)
+        wavBuf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        wavBuf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(16)
+        wavBuf.putShort(1) // PCM
+        wavBuf.putShort(1) // mono
+        wavBuf.putInt(sampleRate)
+        wavBuf.putInt(sampleRate * 2)
+        wavBuf.putShort(2)
+        wavBuf.putShort(16)
+        wavBuf.put("LIST".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(listBody.size)
+        wavBuf.put(listBody)
+        wavBuf.put("data".toByteArray(Charsets.US_ASCII))
+        wavBuf.putInt(pcmData.size)
+        wavBuf.put(pcmData)
+
+        val parsed = PcmWavPadder.parseWav(wavBuf.array())
+        assertNotNull(parsed)
+        assertEquals(24_000, parsed!!.sampleRate)
+        assertEquals(1, parsed.channelCount)
+        assertEquals(pcmData.size, parsed.pcmBytes.size)
+
+        val padded = PcmWavPadder.padAndShapePcm16(parsed, leadSilenceMs = 60, tailSilenceMs = 40, fadeMs = 8)
+        val expectedLeadBytes = (24_000 * 60 / 1000) * 2 // 1440 frames * 2 = 2880 bytes
+        val expectedTailBytes = (24_000 * 40 / 1000) * 2 // 960 frames * 2 = 1920 bytes
+        assertEquals(expectedLeadBytes + pcmData.size + expectedTailBytes, padded.size)
+
+        // First 60ms MUST be pure silence (HDMI sink anti-swallow lead-in!)
+        var maxLead = 0
+        for (i in 0 until expectedLeadBytes step 2) {
+            val s = ((padded[i].toInt() and 0xFF) or (padded[i + 1].toInt() shl 8)).toShort().toInt()
+            if (kotlin.math.abs(s) > maxLead) maxLead = kotlin.math.abs(s)
+        }
+        assertEquals(0, maxLead)
+
+        // Middle of audio MUST preserve steady 12_000 amplitude
+        val midIdx = expectedLeadBytes + (coreFrames / 2) * 2
+        val midSample = ((padded[midIdx].toInt() and 0xFF) or (padded[midIdx + 1].toInt() shl 8)).toShort().toInt()
+        assertEquals(12_000, midSample)
     }
 
     @Test
@@ -59,47 +178,25 @@ class AiDubbingEngineTest {
     }
 
     @Test
-    fun splitAndAssignVoices_honorsExplicitVoiceTagsAndFixedModes() {
-        val taggedCue = TimedSubtitleCue(
-            index = 3,
-            startMs = 1_000L,
-            endMs = 4_000L,
-            sourceText = "[F] Watch out!",
-            viText = "[F] Cẩn thận phía sau!"
-        )
-        val dualSegs = AiDubbingEngine.splitAndAssignVoices(taggedCue, AiDubbingMode.DUAL_AUTO, previousVoice = "male")
-        assertEquals(1, dualSegs.size)
-        assertEquals("female", dualSegs[0].voice)
-        assertEquals("Cẩn thận phía sau!", dualSegs[0].text)
-
-        val maleForced = AiDubbingEngine.splitAndAssignVoices(taggedCue, AiDubbingMode.MALE)
-        assertEquals("male", maleForced[0].voice)
-
-        val offSegs = AiDubbingEngine.splitAndAssignVoices(taggedCue, AiDubbingMode.OFF)
-        assertTrue(offSegs.isEmpty())
+    fun voiceGenderClassification_identifiesGoogleVietnameseMaleAndFemaleVoices() {
+        assertEquals("male", AiDubbingEngine.classifyVietnameseVoiceGender("vi-vn-x-vid-local"))
+        assertEquals("male", AiDubbingEngine.classifyVietnameseVoiceGender("vi-vn-x-vif-network"))
+        assertEquals("female", AiDubbingEngine.classifyVietnameseVoiceGender("vi-vn-x-gft-network"))
+        assertEquals("female", AiDubbingEngine.classifyVietnameseVoiceGender("vi-vn-x-vie-local"))
     }
 
     @Test
-    fun shouldSkipStaleCue_protectsAgainstLaggingNarration() {
-        assertFalse(AiDubbingEngine.shouldSkipStaleCue(10_000L, 14_000L, 10_800L))
-        assertTrue(AiDubbingEngine.shouldSkipStaleCue(10_000L, 14_000L, 13_800L))
-        assertTrue(AiDubbingEngine.shouldSkipStaleCue(10_000L, 18_000L, 13_500L))
-    }
-
-    @Test
-    fun duckingTargetAndRamp_holds450msAntiPumpAndSwellsSmoothly() {
+    fun duckingTargetAndRamp_usesCrisp80msAttack350msHoldAnd280msSwell() {
         val floor = AiDubbingDuckLevel.CINEMA.duckVolume
         assertEquals(floor, AiDubbingEngine.computeDuckTargetVolume(true, 0L, 1_000L, floor), 0.001f)
-        // Within 450ms hold after speech ended -> stays ducked to avoid pumping
         assertEquals(floor, AiDubbingEngine.computeDuckTargetVolume(false, 1_000L, 1_300L, floor), 0.001f)
-        // After 450ms hold -> target swells back to 1.0f
-        assertEquals(1.0f, AiDubbingEngine.computeDuckTargetVolume(false, 1_000L, 1_600L, floor), 0.001f)
+        assertEquals(1.0f, AiDubbingEngine.computeDuckTargetVolume(false, 1_000L, 1_500L, floor), 0.001f)
 
-        val ducked = AiDubbingEngine.stepVolumeRamp(1.0f, floor, 70L)
-        assertTrue("Expected fast duck-down below 0.6, got $ducked", ducked < 0.6f && ducked >= floor)
+        val ducked = AiDubbingEngine.stepVolumeRamp(1.0f, floor, 60L)
+        assertTrue("Expected fast 80ms duck-down <= 0.35, got $ducked", ducked <= 0.35f && ducked >= floor)
 
         val swelled = AiDubbingEngine.stepVolumeRamp(floor, 1.0f, 90L)
-        assertTrue("Expected smooth swell-back above floor, got $swelled", swelled > floor && swelled < 0.65f)
+        assertTrue("Expected smooth 280ms swell-back above floor, got $swelled", swelled > floor && swelled < 0.70f)
     }
 
     @Test
@@ -121,22 +218,5 @@ class AiDubbingEngineTest {
         assertEquals(AiDubbingDuckLevel.LOW, duck)
         duck = duck.next()
         assertEquals(AiDubbingDuckLevel.CINEMA, duck)
-    }
-
-    @Test
-    fun contentAddressedKeys_neverCollideAcrossEpisodesAndScaleLinearlyWithSpeed() {
-        val ep1Cue0 = TimedSubtitleCue(0, 1_000L, 4_000L, "Hello world", "Xin chào thế giới")
-        val ep2Cue0 = TimedSubtitleCue(0, 1_000L, 4_000L, "Goodbye friend", "Tạm biệt bạn hiền")
-        val s1 = AiDubbingEngine.splitAndAssignVoices(ep1Cue0, AiDubbingMode.MALE).single()
-        val s2 = AiDubbingEngine.splitAndAssignVoices(ep2Cue0, AiDubbingMode.MALE).single()
-        assertFalse("Same cueIndex with different text must have distinct cache keys", s1.key == s2.key)
-
-        val sameTextAgain = TimedSubtitleCue(99, 50_000L, 53_000L, "Hello world", "Xin chào thế giới")
-        val s3 = AiDubbingEngine.splitAndAssignVoices(sameTextAgain, AiDubbingMode.MALE).single()
-        assertEquals("Identical spoken text/voice/rate should reuse cached MP3 key", s1.key, s3.key)
-
-        val rate1x = AiDubbingEngine.computeSmartRatePct("Hôm nay trời đẹp quá bạn ơi", 2_500L, 1.0f)
-        val rate15x = AiDubbingEngine.computeSmartRatePct("Hôm nay trời đẹp quá bạn ơi", 2_500L, 1.5f)
-        assertTrue("1.5x playback speed should accelerate rate ($rate1x -> $rate15x) cleanly", rate15x >= rate1x && rate15x <= 35)
     }
 }

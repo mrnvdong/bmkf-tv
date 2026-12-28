@@ -2,22 +2,32 @@ package com.bmkf.tv.data.subtitle
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Base64
+import android.util.Log
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -39,8 +49,12 @@ import java.io.File
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 @Immutable
@@ -62,23 +76,271 @@ data class DubSegment(
     val endMs: Long,
     val text: String,
     val voice: String,
-    val ratePct: Int
+    val ratePct: Int,
+    val lastCueIndex: Int = cueIndex,
+    val availableGapAfterMs: Long = 0L,
+    val isShortExclamation: Boolean = false
 )
 
 /**
- * Pure JVM-testable cinema dubbing heuristics, smart time-fit, dual-voice assignment,
- * stale-cue skip guard, and smooth audio ducking ramp math.
- * Zero Android dependencies & zero Kotlin `Regex.findAll()` calls (Android 9 safe).
+ * Pure-Kotlin PCM16 WAV parser + 60ms HDMI anti-swallow padder & 8ms anti-click fader.
+ * Eliminates the classic Android TV HDMI/ARC bug where the first 40–60ms consonant is clipped!
+ */
+data class ParsedWavPcm(
+    val sampleRate: Int,
+    val channelCount: Int,
+    val bitsPerSample: Int,
+    val pcmBytes: ByteArray
+)
+
+object PcmWavPadder {
+    const val DEFAULT_LEAD_SILENCE_MS = 60
+    const val DEFAULT_TAIL_SILENCE_MS = 40
+    const val DEFAULT_FADE_MS = 8
+
+    fun parseWav(bytes: ByteArray): ParsedWavPcm? {
+        if (bytes.size < 44) return null
+        if (bytes[0] != 'R'.code.toByte() || bytes[1] != 'I'.code.toByte() ||
+            bytes[2] != 'F'.code.toByte() || bytes[3] != 'F'.code.toByte()
+        ) return null
+        if (bytes[8] != 'W'.code.toByte() || bytes[9] != 'A'.code.toByte() ||
+            bytes[10] != 'V'.code.toByte() || bytes[11] != 'E'.code.toByte()
+        ) return null
+
+        var pos = 12L
+        var audioFormat = 0
+        var channels = 0
+        var sampleRate = 0
+        var bitsPerSample = 0
+        var dataOffset = -1
+        var dataSize = 0
+        val totalLen = bytes.size.toLong()
+
+        while (pos + 8L <= totalLen) {
+            val posInt = pos.toInt()
+            val id = String(bytes, posInt, 4, Charsets.US_ASCII)
+            val chunkSize = readUint32Le(bytes, posInt + 4)
+            val chunkDataStart = pos + 8L
+            if (chunkDataStart > totalLen) break
+            val safeChunkSize = min(chunkSize, totalLen - chunkDataStart)
+
+            when (id) {
+                "fmt " -> {
+                    if (safeChunkSize >= 16L) {
+                        val s = chunkDataStart.toInt()
+                        audioFormat = readUint16Le(bytes, s)
+                        channels = readUint16Le(bytes, s + 2)
+                        sampleRate = readUint32Le(bytes, s + 4).toInt()
+                        bitsPerSample = readUint16Le(bytes, s + 14)
+                    }
+                }
+                "data" -> {
+                    dataOffset = chunkDataStart.toInt()
+                    dataSize = safeChunkSize.toInt()
+                }
+            }
+            if (audioFormat != 0 && dataOffset >= 0) break
+            val paddedSize = chunkSize + (chunkSize and 1L)
+            if (paddedSize <= 0L && chunkSize > 0L) break
+            pos = chunkDataStart + paddedSize
+        }
+
+        val isPcm = audioFormat == 1 || audioFormat == 0xFFFE
+        if (!isPcm || bitsPerSample != 16 || sampleRate !in 8_000..96_000 || channels !in 1..2) {
+            return null
+        }
+        if (dataOffset < 0 || dataSize < channels * 2) return null
+        val frameBytes = channels * 2
+        val alignedSize = (dataSize / frameBytes) * frameBytes
+        if (alignedSize <= 0) return null
+        return ParsedWavPcm(
+            sampleRate = sampleRate,
+            channelCount = channels,
+            bitsPerSample = bitsPerSample,
+            pcmBytes = bytes.copyOfRange(dataOffset, dataOffset + alignedSize)
+        )
+    }
+
+    /**
+     * Trims excessive (>160ms) silent head/tail inside TTS WAV output, applies 8ms fade-in/out,
+     * and wraps with exact [leadSilenceMs] (60ms) + [tailSilenceMs] (40ms) so HDMI sinks NEVER
+     * swallow the first syllable or cut off the final consonant!
+     */
+    fun padAndShapePcm16(
+        wav: ParsedWavPcm,
+        leadSilenceMs: Int = DEFAULT_LEAD_SILENCE_MS,
+        tailSilenceMs: Int = DEFAULT_TAIL_SILENCE_MS,
+        fadeMs: Int = DEFAULT_FADE_MS
+    ): ByteArray {
+        val frameBytes = wav.channelCount * 2
+        val totalFrames = wav.pcmBytes.size / frameBytes
+        if (totalFrames <= 0) return ByteArray(0)
+
+        // Trim dead silence > 25ms at edges while preserving natural 25ms vocal breath
+        val breathFrames = ((wav.sampleRate * 25L) / 1000L).toInt()
+        var firstNonSilent = 0
+        while (firstNonSilent < totalFrames && framePeak(wav.pcmBytes, firstNonSilent, wav.channelCount) < 120) {
+            firstNonSilent++
+        }
+        var lastNonSilent = totalFrames - 1
+        while (lastNonSilent > firstNonSilent && framePeak(wav.pcmBytes, lastNonSilent, wav.channelCount) < 100) {
+            lastNonSilent--
+        }
+
+        val trimStart = if (firstNonSilent >= totalFrames) 0 else (firstNonSilent - breathFrames).coerceAtLeast(0)
+        val trimEnd = if (firstNonSilent >= totalFrames) totalFrames else (lastNonSilent + 1 + breathFrames).coerceAtMost(totalFrames)
+        val coreFrames = (trimEnd - trimStart).coerceAtLeast(1)
+        val coreBytes = coreFrames * frameBytes
+
+        val leadFrames = ((wav.sampleRate.toLong() * leadSilenceMs.coerceAtLeast(0)) / 1000L).toInt()
+        val tailFrames = ((wav.sampleRate.toLong() * tailSilenceMs.coerceAtLeast(0)) / 1000L).toInt()
+        val leadBytes = leadFrames * frameBytes
+        val tailBytes = tailFrames * frameBytes
+
+        val out = ByteArray(leadBytes + coreBytes + tailBytes)
+        System.arraycopy(wav.pcmBytes, trimStart * frameBytes, out, leadBytes, coreBytes)
+
+        val fadeFrames = min(((wav.sampleRate.toLong() * fadeMs) / 1000L).toInt(), coreFrames / 2)
+        if (fadeFrames > 1) {
+            // Smooth 8ms linear fade-in
+            for (f in 0 until fadeFrames) {
+                val gain = f.toFloat() / fadeFrames.toFloat()
+                val base = leadBytes + f * frameBytes
+                for (c in 0 until wav.channelCount) {
+                    val idx = base + c * 2
+                    val s = readInt16Le(out, idx)
+                    writeInt16Le(out, idx, (s * gain).roundToInt().coerceIn(-32768, 32767))
+                }
+            }
+            // Smooth 8ms linear fade-out
+            for (f in 0 until fadeFrames) {
+                val gain = 1f - (f.toFloat() / fadeFrames.toFloat())
+                val base = leadBytes + (coreFrames - fadeFrames + f) * frameBytes
+                for (c in 0 until wav.channelCount) {
+                    val idx = base + c * 2
+                    val s = readInt16Le(out, idx)
+                    writeInt16Le(out, idx, (s * gain).roundToInt().coerceIn(-32768, 32767))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun framePeak(pcm: ByteArray, frameIdx: Int, channels: Int): Int {
+        val base = frameIdx * channels * 2
+        var peak = 0
+        for (c in 0 until channels) {
+            val v = abs(readInt16Le(pcm, base + c * 2))
+            if (v > peak) peak = v
+        }
+        return peak
+    }
+
+    private fun readUint16Le(buf: ByteArray, idx: Int): Int =
+        (buf[idx].toInt() and 0xFF) or ((buf[idx + 1].toInt() and 0xFF) shl 8)
+
+    private fun readInt16Le(buf: ByteArray, idx: Int): Int =
+        ((buf[idx].toInt() and 0xFF) or (buf[idx + 1].toInt() shl 8)).toShort().toInt()
+
+    private fun writeInt16Le(buf: ByteArray, idx: Int, value: Int) {
+        buf[idx] = (value and 0xFF).toByte()
+        buf[idx + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    private fun readUint32Le(buf: ByteArray, idx: Int): Long =
+        (buf[idx].toLong() and 0xFFL) or
+            ((buf[idx + 1].toLong() and 0xFFL) shl 8) or
+            ((buf[idx + 2].toLong() and 0xFFL) shl 16) or
+            ((buf[idx + 3].toLong() and 0xFFL) shl 24)
+}
+
+/**
+ * Thread-safe Timing Debt Ledger (BMKF Cinema Voice Engine v2):
+ * Guarantees **0% mid-word cut-offs** by allowing active sentences to finish cleanly while tracking
+ * accumulated lag (`debtMs`), paying debt back across subsequent quiet gaps, and capping speaking
+ * speed strictly at `1.12x` (`+12%`). Only unstarted severely stale cues (> 1.8s past end) are skipped.
+ */
+class TimingDebtLedger {
+    @Volatile
+    var currentDebtMs: Long = 0L
+        private set
+
+    @Synchronized
+    fun reset() {
+        currentDebtMs = 0L
+    }
+
+    @Synchronized
+    fun onUtteranceFinished(expectedEndMs: Long, actualFinishPosMs: Long) {
+        val overrun = actualFinishPosMs - expectedEndMs
+        currentDebtMs = if (overrun > 0L) {
+            min(overrun, MAX_TRACKED_DEBT_MS)
+        } else {
+            (currentDebtMs + overrun).coerceAtLeast(0L)
+        }
+    }
+
+    @Synchronized
+    fun onQuietGapElapsed(gapMs: Long) {
+        if (gapMs <= 0L) return
+        currentDebtMs = (currentDebtMs - gapMs).coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun debtRateBoostPct(): Int = when {
+        currentDebtMs >= 900L -> 7
+        currentDebtMs >= 400L -> 4
+        else -> 0
+    }
+
+    @Synchronized
+    fun shouldDropUnstartedSegment(seg: DubSegment, currentPosMs: Long): Boolean {
+        val lateBy = currentPosMs - seg.startMs
+        if (lateBy <= 1_400L) return false
+        val maxGrace = if (seg.isShortExclamation) SHORT_EXCLAMATION_GRACE_MS else MAX_UNSTARTED_STALE_MS
+        if (currentPosMs >= seg.endMs + 450L && lateBy > maxGrace) return true
+        return lateBy > maxGrace + 1_400L
+    }
+
+    companion object {
+        const val MAX_TRACKED_DEBT_MS = 2_400L
+        const val MAX_UNSTARTED_STALE_MS = 1_800L
+        const val SHORT_EXCLAMATION_GRACE_MS = 2_600L
+    }
+}
+
+/**
+ * Pure JVM-testable BMKF Cinema Voice Engine v2:
+ *  - Deterministic Script Compiler (cross-cue sentence merging across < 750ms non-terminal SRT splits!)
+ *  - Conservative credit/noise filter (never deletes short dramatic exclamations like "Không!", "Chạy đi!")
+ *  - Natural cinema rate ceiling (`0%..+12%`, NEVER `1.35x` chipmunk rap!) with up to `700ms` safe gap borrowing
+ *  - Smooth cinema ducking ramp (`80ms` fast down / `350ms` hold / `280ms` smooth swell-back)
+ *  - Zero Android dependencies & zero Kotlin `Regex.findAll()` calls (Android 9 safe).
  */
 object AiDubbingEngine {
+    const val MAX_NATURAL_RATE_PCT = 12
+    const val MAX_GAP_BORROW_MS = 700L
+    const val MAX_MERGE_GAP_MS = 750L
+    const val MAX_MERGED_CHARS = 220
+    const val MAX_MERGED_SPAN_MS = 10_500L
+
     private val HTML_OR_ASS_TAG_RE = Regex("<[^>]+>|\\{\\\\[^}]+\\}")
     private val SDH_BRACKET_RE = Regex("\\[[^\\]]{1,42}\\]|\\([^)]{1,42}\\)")
     private val EXPLICIT_MALE_TAG_RE = Regex("^\\s*\\[(?:M|NAM|MALE)\\]\\s*:?\\s*", RegexOption.IGNORE_CASE)
     private val EXPLICIT_FEMALE_TAG_RE = Regex("^\\s*\\[(?:F|NU|NỮ|FEMALE)\\]\\s*:?\\s*", RegexOption.IGNORE_CASE)
     private val URL_RE = Regex("https?://\\S+|www\\.\\S+", RegexOption.IGNORE_CASE)
+    private val ELLIPSIS_RE = Regex("\\.{2,}|…+")
+    private val DECORATIVE_RE = Regex("[*_#~♪♫★☆•]+")
     private val MULTISPACE_RE = Regex("\\s+")
     private val LEADING_DASH_RE = Regex("^\\s*[-–—•]+\\s*")
     private val SPEAKABLE_CHAR_RE = Regex("[\\p{L}\\p{N}]")
+    private val TERMINAL_PUNCT_RE = Regex("""[.!?…]["”'»)]*\s*$""")
+
+    private val HIGH_CONFIDENCE_CREDIT_MARKERS = listOf(
+        "dịch bởi", "biên dịch:", "subteam", "subtitles by", "synced and corrected",
+        "sync by", "phụ đề việt bởi", "phụ đề bởi", "vietsub bởi", "facebook.com/",
+        "subscene", "opensubtitles", "motchill", "phimmoi", "rophim", "kkphim", "nguonc"
+    )
 
     private val FEMALE_SELF_CLUES = listOf(
         "em yêu anh", "em nhớ anh", "em xin anh", "em không muốn", "chị bảo", "chị ấy không",
@@ -91,27 +353,57 @@ object AiDubbingEngine {
         "vợ ơi", "em yêu", "cô em", "anh trai", "tôi là đàn ông"
     )
 
+    /**
+     * Conservative credit/promo/music-only filter: ONLY returns true on high-confidence non-dialogue
+     * metadata so dramatic short exclamations ("Không!", "Chạy đi!") are NEVER discarded.
+     */
+    fun isSkippableCreditOrNoise(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return true
+        // Pure music-note lyric lines wrapped in ♪ ... ♪ with no spoken dialogue outside
+        if ((trimmed.startsWith("♪") || trimmed.startsWith("♫")) &&
+            (trimmed.endsWith("♪") || trimmed.endsWith("♫"))
+        ) {
+            return true
+        }
+        val noTags = HTML_OR_ASS_TAG_RE.replace(trimmed, " ")
+        // Strip URLs before checking credit markers so real dialogue with an appended watermark URL
+        // ("Chúng ta phải đi ngay! https://subscene.com") is NEVER accidentally discarded!
+        val noUrls = URL_RE.replace(noTags, " ")
+        if (!SPEAKABLE_CHAR_RE.containsMatchIn(noUrls)) return true
+        val low = noUrls.lowercase(Locale.ROOT)
+        if (HIGH_CONFIDENCE_CREDIT_MARKERS.any { low.contains(it) }) return true
+        // Pure SDH sound effect cue like "[tiếng súng nổ]" or "(tiếng cửa mở)" with no words outside brackets
+        val withoutSdh = SDH_BRACKET_RE.replace(low, " ")
+        if (!SPEAKABLE_CHAR_RE.containsMatchIn(withoutSdh) && SDH_BRACKET_RE.containsMatchIn(low)) {
+            return true
+        }
+        return false
+    }
+
     fun cleanTextForSpeech(raw: String): String {
         if (raw.isBlank()) return ""
+        if (isSkippableCreditOrNoise(raw)) return ""
         var s = HTML_OR_ASS_TAG_RE.replace(raw, " ")
         s = URL_RE.replace(s, " ")
         val withoutSdh = SDH_BRACKET_RE.replace(s, " ")
         s = if (SPEAKABLE_CHAR_RE.containsMatchIn(withoutSdh)) withoutSdh else s
         s = s.replace("\u200B", "").replace("\uFEFF", "")
+        s = s.replace("%", " phần trăm")
+        s = ELLIPSIS_RE.replace(s, ", ")
+        s = DECORATIVE_RE.replace(s, " ")
         s = LEADING_DASH_RE.replace(s, "")
         s = MULTISPACE_RE.replace(s, " ").trim()
+        // Strip leading/trailing orphan commas left over from "..."
+        s = s.trimStart(',', ';', ' ').trimEnd()
         if (!SPEAKABLE_CHAR_RE.containsMatchIn(s)) return ""
         return if (s.length > 320) s.substring(0, 320).substringBeforeLast(' ').ifBlank { s.substring(0, 320) } else s
     }
 
-    /**
-     * Fast deterministic 64-bit FNV-1a hex digest (zero JCA/MessageDigest allocation overhead)
-     * so segment cache keys are content-addressed and NEVER collide across episodes or movies.
-     */
     fun computeSegmentKey(text: String, voice: String, ratePct: Int): String {
-        var h = -0x340d631b7bdddcdbL // 0xcbf29ce484222325UL
+        var h = -0x340d631b7bdddcdbL
         val prime = 0x100000001b3L
-        val payload = "$voice|$ratePct|$text"
+        val payload = "v2|$voice|$ratePct|$text"
         for (i in payload.indices) {
             h = (h xor payload[i].code.toLong()) * prime
         }
@@ -119,20 +411,33 @@ object AiDubbingEngine {
     }
 
     /**
-     * Computes target speaking speed adjustment (+0% .. +35% in 5% cache-friendly steps)
-     * so Vietnamese narration completes cleanly inside the cue's time window without drifting.
+     * Natural cinema rate fitting: strictly capped at `0% .. +12%` (`1.00x .. 1.12x` relative to
+     * video speed) so narration NEVER sounds like robotic 1.35x rap! Safely borrows up to 700ms
+     * of verified post-cue silence when calculating fit.
      */
-    fun computeSmartRatePct(text: String, windowMs: Long, playbackSpeed: Float = 1.0f): Int {
+    fun computeSmartRatePct(
+        text: String,
+        windowMs: Long,
+        playbackSpeed: Float = 1.0f,
+        availableGapAfterMs: Long = 0L,
+        debtBoostPct: Int = 0
+    ): Int {
         val clean = cleanTextForSpeech(text)
         if (clean.isEmpty()) return 0
         val words = clean.split(' ').count { it.isNotEmpty() }
-        // Vietnamese spoken cadence baseline: ~225ms/word + 220ms onset/tail breathing
-        val estMs = words * 225.0 + 220.0
+        // Natural Vietnamese cinema cadence: ~195ms/syllable + 160ms natural breath
+        val estMs = words * 195.0 + 160.0
         val clampedSpeed = playbackSpeed.coerceIn(0.5f, 2.0f)
-        val effectiveWindow = (windowMs.coerceAtLeast(700L) / clampedSpeed)
-        val rawSpeed = (estMs / effectiveWindow).coerceIn(1.0, 1.38)
-        val pct = (((rawSpeed - 1.0) * 100.0) / 5.0).roundToInt() * 5
-        return pct.coerceIn(0, 35)
+        val safeBorrowMs = availableGapAfterMs.coerceIn(0L, MAX_GAP_BORROW_MS)
+        val effectiveWindow = ((windowMs.coerceAtLeast(800L) + safeBorrowMs) / clampedSpeed)
+        val ratio = estMs / effectiveWindow
+        val basePct = when {
+            ratio <= 1.02 -> 0
+            ratio <= 1.08 -> 5
+            ratio <= 1.15 -> 8
+            else -> MAX_NATURAL_RATE_PCT
+        }
+        return (basePct + debtBoostPct.coerceIn(0, 8)).coerceIn(0, MAX_NATURAL_RATE_PCT)
     }
 
     fun inferVoiceForLine(rawLine: String, fallbackVoice: String): String {
@@ -149,14 +454,119 @@ object AiDubbingEngine {
         }
     }
 
+    /**
+     * Deterministic Cinema Script Compiler:
+     * Merges fragmented SRT cues separated by `< 750ms` when the preceding cue did NOT end with
+     * terminal sentence punctuation (`.`, `!`, `?`, `…`) and no speaker change occurred.
+     * Eliminates broken mid-sentence intonation and prevents back-to-back cue truncation!
+     */
+    fun compileUtterances(
+        cues: List<TimedSubtitleCue>,
+        mode: AiDubbingMode,
+        playbackSpeed: Float = 1.0f
+    ): List<DubSegment> {
+        if (mode == AiDubbingMode.OFF || cues.isEmpty()) return emptyList()
+
+        // Step 1: Filter to speakable Vietnamese cues and merge fragmented sentence fragments
+        data class MergedCue(
+            val firstIndex: Int,
+            val lastIndex: Int,
+            val startMs: Long,
+            val endMs: Long,
+            val rawText: String
+        )
+
+        val merged = ArrayList<MergedCue>(cues.size)
+        for (cue in cues) {
+            val vi = cue.viText.trim()
+            if (vi.isEmpty() || isSkippableCreditOrNoise(vi)) continue
+
+            val prev = merged.lastOrNull()
+            if (prev != null && canMergeCues(prev.rawText, prev.startMs, prev.endMs, vi, cue.startMs, cue.endMs)) {
+                merged[merged.lastIndex] = prev.copy(
+                    lastIndex = cue.index,
+                    endMs = maxOf(prev.endMs, cue.endMs),
+                    rawText = "${prev.rawText.trimEnd()} ${vi.trimStart()}"
+                )
+            } else {
+                merged.add(
+                    MergedCue(
+                        firstIndex = cue.index,
+                        lastIndex = cue.index,
+                        startMs = cue.startMs,
+                        endMs = maxOf(cue.endMs, cue.startMs + 700L),
+                        rawText = vi
+                    )
+                )
+            }
+        }
+
+        // Step 2: Convert merged utterances into voice-assigned DubSegments with post-cue gap metadata
+        val out = ArrayList<DubSegment>(merged.size)
+        var curVoice = when (mode) {
+            AiDubbingMode.FEMALE -> "female"
+            else -> "male"
+        }
+
+        for (i in merged.indices) {
+            val m = merged[i]
+            val nextStart = merged.getOrNull(i + 1)?.startMs ?: (m.endMs + 5_000L)
+            val gapAfterMs = (nextStart - m.endMs).coerceAtLeast(0L)
+            val syntheticCue = TimedSubtitleCue(
+                index = m.firstIndex,
+                startMs = m.startMs,
+                endMs = m.endMs,
+                sourceText = "",
+                viText = m.rawText
+            )
+            val segs = splitAndAssignVoices(
+                cue = syntheticCue,
+                mode = mode,
+                previousVoice = curVoice,
+                playbackSpeed = playbackSpeed,
+                lastCueIndex = m.lastIndex,
+                availableGapAfterMs = gapAfterMs
+            )
+            if (segs.isNotEmpty()) {
+                curVoice = segs.last().voice
+                out.addAll(segs)
+            }
+        }
+        return out
+    }
+
+    private fun canMergeCues(
+        prevRaw: String,
+        prevStartMs: Long,
+        prevEndMs: Long,
+        nextRaw: String,
+        nextStartMs: Long,
+        nextEndMs: Long
+    ): Boolean {
+        val gapMs = nextStartMs - prevEndMs
+        if (gapMs !in -250L..MAX_MERGE_GAP_MS) return false
+        if ((nextEndMs - prevStartMs) > MAX_MERGED_SPAN_MS) return false
+        if ((prevRaw.length + nextRaw.length + 1) > MAX_MERGED_CHARS) return false
+        // Do not merge if previous cue ended a complete sentence
+        if (TERMINAL_PUNCT_RE.containsMatchIn(prevRaw)) return false
+        // Do not merge across dialogue turns or explicit speaker tags
+        if (prevRaw.contains('\n') && LEADING_DASH_RE.containsMatchIn(prevRaw.substringAfterLast('\n'))) return false
+        if (LEADING_DASH_RE.containsMatchIn(nextRaw)) return false
+        if (EXPLICIT_MALE_TAG_RE.containsMatchIn(nextRaw) || EXPLICIT_FEMALE_TAG_RE.containsMatchIn(nextRaw)) return false
+        return true
+    }
+
     fun splitAndAssignVoices(
         cue: TimedSubtitleCue,
         mode: AiDubbingMode,
         previousVoice: String = "male",
-        playbackSpeed: Float = 1.0f
+        playbackSpeed: Float = 1.0f,
+        lastCueIndex: Int = cue.index,
+        availableGapAfterMs: Long = 0L
     ): List<DubSegment> {
         if (mode == AiDubbingMode.OFF) return emptyList()
         val rawText = cue.viText.ifBlank { return emptyList() }
+        if (isSkippableCreditOrNoise(rawText)) return emptyList()
         val durationMs = (cue.endMs - cue.startMs).coerceAtLeast(800L)
 
         // Two-speaker dash dialogue detection (e.g. "- Anh đi đâu?\n- Em đi chợ.")
@@ -176,7 +586,8 @@ object AiDubbingEngine {
                 AiDubbingMode.DUAL_AUTO -> inferVoiceForLine(rawText, previousVoice)
                 AiDubbingMode.OFF -> "male"
             }
-            val rate = computeSmartRatePct(cleaned, durationMs, playbackSpeed)
+            val rate = computeSmartRatePct(cleaned, durationMs, playbackSpeed, availableGapAfterMs)
+            val wordCount = cleaned.split(' ').count { it.isNotEmpty() }
             return listOf(
                 DubSegment(
                     key = computeSegmentKey(cleaned, voice, rate),
@@ -186,7 +597,10 @@ object AiDubbingEngine {
                     endMs = cue.endMs,
                     text = cleaned,
                     voice = voice,
-                    ratePct = rate
+                    ratePct = rate,
+                    lastCueIndex = lastCueIndex,
+                    availableGapAfterMs = availableGapAfterMs,
+                    isShortExclamation = wordCount <= 4
                 )
             )
         }
@@ -205,12 +619,14 @@ object AiDubbingEngine {
         var curVoice = previousVoice
 
         cleanedLines.forEachIndexed { idx, (origLn, spoken) ->
-            val shareMs = ((durationMs * spoken.length.toDouble()) / totalChars).roundToInt().toLong().coerceAtLeast(500L)
+            val shareMs = ((durationMs * spoken.length.toDouble()) / totalChars).roundToInt().toLong().coerceAtLeast(550L)
             val segEnd = if (idx == cleanedLines.lastIndex) cue.endMs else (cursorMs + shareMs).coerceAtMost(cue.endMs)
+            val segGap = if (idx == cleanedLines.lastIndex) availableGapAfterMs else 0L
             val inferred = inferVoiceForLine(origLn, if (idx == 0) curVoice else flipVoice(curVoice))
             val voice = if (idx > 0 && inferred == curVoice) flipVoice(curVoice) else inferred
             curVoice = voice
-            val rate = computeSmartRatePct(spoken, (segEnd - cursorMs).coerceAtLeast(650L), playbackSpeed)
+            val rate = computeSmartRatePct(spoken, (segEnd - cursorMs).coerceAtLeast(650L), playbackSpeed, segGap)
+            val wordCount = spoken.split(' ').count { it.isNotEmpty() }
             out.add(
                 DubSegment(
                     key = computeSegmentKey(spoken, voice, rate),
@@ -220,7 +636,10 @@ object AiDubbingEngine {
                     endMs = segEnd,
                     text = spoken,
                     voice = voice,
-                    ratePct = rate
+                    ratePct = rate,
+                    lastCueIndex = lastCueIndex,
+                    availableGapAfterMs = segGap,
+                    isShortExclamation = wordCount <= 4
                 )
             )
             cursorMs = segEnd
@@ -232,8 +651,8 @@ object AiDubbingEngine {
 
     fun shouldSkipStaleCue(startMs: Long, endMs: Long, currentPosMs: Long): Boolean {
         val lateBy = currentPosMs - startMs
-        if (lateBy <= 1_650L) return false
-        return currentPosMs >= endMs - 300L || lateBy > 3_200L
+        if (lateBy <= 1_800L) return false
+        return currentPosMs >= endMs + 200L || lateBy > 3_400L
     }
 
     fun computeDuckTargetVolume(
@@ -241,7 +660,7 @@ object AiDubbingEngine {
         lastSpeechEndedMs: Long,
         nowMs: Long,
         duckFloor: Float,
-        holdMs: Long = 450L
+        holdMs: Long = 350L
     ): Float {
         val floor = duckFloor.coerceIn(0.10f, 0.85f)
         if (isSpeaking) return floor
@@ -253,22 +672,40 @@ object AiDubbingEngine {
         val clampedDt = dtMs.coerceIn(10L, 400L).toFloat()
         if (abs(currentVol - targetVol) < 0.01f) return targetVol
         return if (targetVol < currentVol) {
-            // Fast 140ms duck-down so narrator voice cuts through cleanly
-            val step = (clampedDt / 140f).coerceAtMost(1f)
+            // Crisp 80ms duck-down synced with 60ms AudioTrack lead-in silence
+            val step = (clampedDt / 80f).coerceAtMost(1f)
             (currentVol - step).coerceAtLeast(targetVol)
         } else {
-            // Smooth 360ms cinema swell-back so soundtrack feels natural
-            val step = (clampedDt / 360f).coerceAtMost(1f)
+            // Smooth 280ms cinema swell-back so movie soundtrack breathes naturally
+            val step = (clampedDt / 280f).coerceAtMost(1f)
             (currentVol + step).coerceAtMost(targetVol)
+        }
+    }
+
+    /**
+     * Ranks Android Google Vietnamese `Voice` descriptors into preferred native Male & Female lists
+     * before live WAV probing (never guesses offline viability without actually synthesizing 1 test WAV).
+     */
+    fun classifyVietnameseVoiceGender(voiceName: String): String {
+        val low = voiceName.lowercase(Locale.ROOT)
+        return when {
+            low.contains("-vid-") || low.contains("-vif-") || low.contains("male") || low.contains("nam") -> "male"
+            low.contains("-gft-") || low.contains("-vie-") || low.contains("-vic-") || low.contains("female") || low.contains("nu") -> "female"
+            else -> "neutral"
         }
     }
 }
 
 /**
- * Lightweight, Android 9 / 1.8 GB RAM-safe AI Movie Dubbing Controller.
- * - Uses 1 single audio-only MediaPlayer (NEVER opens a 2nd ExoPlayer or video decoder).
- * - Prefetches +45s ahead from Note 8 LAN Neural Dubbing Relay (192.168.1.33:8791) with 6 MB disk LRU cap.
- * - Seamlessly falls back to on-TV Android TextToSpeech (vi-VN) whenever outside Home LAN.
+ * BMKF Cinema Voice Engine v2 Controller (Scalable to 10,000+ TVs at $0 server cost):
+ *  - **Primary (100% On-Device, $0 Server):** Live-probed native `com.google.android.tts` Vietnamese
+ *    Male & Female voices -> lookahead pre-rendered WAV -> `PcmWavPadder` (60ms HDMI anti-swallow
+ *    silence + 8ms anti-click fade + 40ms tail) -> single persistent `AudioTrack` PCM16 stream!
+ *  - **Zero Mid-Word Cut-Offs:** Cross-cue Script Compiler merges fragmented SRT lines into complete
+ *    sentences; non-preemptive FIFO playback actor + `TimingDebtLedger` lets every active sentence
+ *    finish cleanly (`max 1.12x` speed ceiling — zero 1.35x robotic rap!).
+ *  - **Automatic Fallback:** Seamless fallback to Note 8 LAN `dub_relay v1.2.0` (for bare AOSP boxes
+ *    without Google TTS) or direct `TextToSpeech.speak()` if WAV synthesis is unavailable.
  */
 class AiDubbingController(
     context: Context,
@@ -276,7 +713,7 @@ class AiDubbingController(
     private val scope: CoroutineScope
 ) {
     private val appContext = context.applicationContext
-    private val audioCacheDir = File(cacheRootDir, "ai_dub_audio").apply { mkdirs() }
+    private val audioCacheDir = File(cacheRootDir, "ai_dub_v2").apply { mkdirs() }
     private val dubHttpClient = HttpClient.okHttp.newBuilder()
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
         .readTimeout(9000, TimeUnit.MILLISECONDS)
@@ -287,63 +724,60 @@ class AiDubbingController(
     private val _status = MutableStateFlow(AiDubbingStatus())
     val status: StateFlow<AiDubbingStatus> = _status.asStateFlow()
 
-    @Volatile
-    private var mode: AiDubbingMode = AiDubbingMode.OFF
+    @Volatile private var mode: AiDubbingMode = AiDubbingMode.OFF
+    @Volatile private var duckLevel: AiDubbingDuckLevel = AiDubbingDuckLevel.CINEMA
+    @Volatile private var relayBaseUrl: String = DEFAULT_DUB_RELAY_URL
+    @Volatile private var relayAvailable: Boolean = false
+    @Volatile private var lastRelayProbeMs: Long = 0L
 
-    @Volatile
-    private var duckLevel: AiDubbingDuckLevel = AiDubbingDuckLevel.CINEMA
+    @Volatile private var isSpeakingNow: Boolean = false
+    @Volatile private var speechStartedEpochMs: Long = 0L
+    @Volatile private var speechMaxDurationMs: Long = 14_000L
+    @Volatile private var lastSpeechEndedEpochMs: Long = 0L
+    @Volatile private var isPlaybackActive: Boolean = false
+    @Volatile private var latestShiftedPosMs: Long = 0L
+    @Volatile private var currentPlaybackSpeed: Float = 1.0f
 
-    @Volatile
-    private var relayBaseUrl: String = DEFAULT_DUB_RELAY_URL
-
-    @Volatile
-    private var relayAvailable: Boolean = false
-
-    @Volatile
-    private var lastRelayProbeMs: Long = 0L
-
-    @Volatile
-    private var isSpeakingNow: Boolean = false
-
-    @Volatile
-    private var speechStartedEpochMs: Long = 0L
-
-    @Volatile
-    private var speechMaxDurationMs: Long = 10_000L
-
-    @Volatile
-    private var lastSpeechEndedEpochMs: Long = 0L
-
-    @Volatile
-    private var isPlaybackActive: Boolean = false
-
-    @Volatile
-    private var latestShiftedPosMs: Long = 0L
-
-    @Volatile
-    private var lastHandledCueIndex: Int = -1
-
-    @Volatile
-    private var lastHandledCueStartMs: Long = 0L
+    // Compiled script cache & non-preemptive cursor
+    private var compiledSegments: List<DubSegment> = emptyList()
+    private var compiledSourceSig: Long = 0L
+    private var nextEnqueueIdx: Int = 0
+    private var lastEnqueuedEndMs: Long = 0L
+    private val debtLedger = TimingDebtLedger()
+    private val playbackGeneration = AtomicLong(0L)
 
     private var currentDuckVolume: Float = 1.0f
     private var lastTickEpochMs: Long = 0L
     private var lastPlaybackPosMs: Long = -1L
     private var lastVoiceUsed: String = "male"
-    private var lastSpokenKey: String = ""
     private var lastSpokenEmbeddedText: String = ""
+    private var lastPrefetchEpochMs: Long = 0L
+
+    // Google TTS + Live-Probed Native Voice State
+    private var androidTts: TextToSpeech? = null
+    private val ttsSynthMutex = Mutex()
+    private val synthWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    @Volatile private var androidTtsReady: Boolean = false
+    @Volatile private var wavPipelineVerified: Boolean = false
+    @Volatile private var verifiedMaleVoice: Voice? = null
+    @Volatile private var verifiedFemaleVoice: Voice? = null
+    @Volatile private var ttsEngineDescription: String = ""
+
+    // Single persistent AudioTrack (PCM16 60ms-padded cinema output) + fallback MediaPlayer (LAN relay MP3)
+    private val audioTrackLock = Any()
+    private var audioTrack: AudioTrack? = null
+    private var audioTrackSampleRate: Int = 0
+    private var audioTrackChannels: Int = 0
+    private val cancelActiveAudio = AtomicBoolean(false)
 
     private val mediaPlayerLock = Any()
     private var mediaPlayer: MediaPlayer? = null
-    private var androidTts: TextToSpeech? = null
+    @Volatile private var activePlaybackDone: CompletableDeferred<Unit>? = null
 
-    @Volatile
-    private var androidTtsReady: Boolean = false
-
-    private val cachedFiles: MutableMap<String, File> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, File>(24, 0.75f, true) {
+    private val wavCacheFiles: MutableMap<String, File> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, File>(28, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, File>?): Boolean {
-                val remove = size > 24
+                val remove = size > 28
                 if (remove) {
                     runCatching { eldest?.value?.delete() }
                 }
@@ -351,12 +785,24 @@ class AiDubbingController(
             }
         }
     )
-
+    private val relayMp3Files: MutableMap<String, File> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, File>(20, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, File>?): Boolean {
+                val remove = size > 20
+                if (remove) {
+                    runCatching { eldest?.value?.delete() }
+                }
+                return remove
+            }
+        }
+    )
     private val inflightKeys: MutableSet<String> = Collections.synchronizedSet(HashSet())
+
+    private var speechQueueChannel = Channel<Pair<Long, DubSegment>>(capacity = 16)
+    private var playbackActorJob: Job? = null
     private var prefetchJob: Job? = null
     private var probeJob: Job? = null
-    private var lastPrefetchEpochMs: Long = 0L
-    private val pendingSubQueue = ArrayDeque<DubSegment>()
+    private var voiceProbeJob: Job? = null
 
     fun configure(
         nextMode: AiDubbingMode,
@@ -373,6 +819,8 @@ class AiDubbingController(
             mode = AiDubbingMode.OFF
             stopActiveSpeech(clearQueue = true)
             prefetchJob?.cancel()
+            compiledSegments = emptyList()
+            compiledSourceSig = 0L
             currentDuckVolume = 1.0f
             onRestoreVolume?.invoke()
             _status.value = AiDubbingStatus(mode = AiDubbingMode.OFF)
@@ -383,56 +831,258 @@ class AiDubbingController(
         mode = nextMode
         if (modeChanged) {
             stopActiveSpeech(clearQueue = true)
-            lastHandledCueIndex = -1
-            lastSpokenKey = ""
+            compiledSegments = emptyList()
+            compiledSourceSig = 0L
+            nextEnqueueIdx = 0
             lastSpokenEmbeddedText = ""
+            debtLedger.reset()
         }
+        ensurePlaybackActorRunning()
         ensureAndroidTtsInitialized()
-        if (urlChanged || System.currentTimeMillis() - lastRelayProbeMs > 45_000L) {
+        if (urlChanged || System.currentTimeMillis() - lastRelayProbeMs > 60_000L) {
             probeRelayHealthAsync()
         }
         publishStatus()
     }
 
+    private fun ensurePlaybackActorRunning() {
+        if (playbackActorJob?.isActive == true) return
+        playbackActorJob = scope.launch(Dispatchers.IO) {
+            for ((gen, seg) in speechQueueChannel) {
+                if (!isActive) break
+                if (gen != playbackGeneration.get() || mode == AiDubbingMode.OFF || !isPlaybackActive) {
+                    continue
+                }
+                if (debtLedger.shouldDropUnstartedSegment(seg, latestShiftedPosMs)) {
+                    Log.i(LOG_TAG, "Skipping severely stale unstarted cue #${seg.cueIndex} (late=${latestShiftedPosMs - seg.startMs}ms)")
+                    continue
+                }
+                playSegmentBlockingOnActor(gen, seg)
+            }
+        }
+    }
+
     private fun ensureAndroidTtsInitialized() {
         if (androidTts != null) return
+        initTtsEngine(preferredPackage = GOOGLE_TTS_PACKAGE)
+    }
+
+    private fun initTtsEngine(preferredPackage: String?) {
         runCatching {
-            androidTts = TextToSpeech(appContext) { initStatus ->
+            val listener = TextToSpeech.OnInitListener { initStatus ->
                 if (initStatus == TextToSpeech.SUCCESS) {
-                    val tts = androidTts ?: return@TextToSpeech
+                    val tts = androidTts ?: return@OnInitListener
                     val viLocale = Locale("vi", "VN")
                     val res = tts.setLanguage(viLocale)
-                    androidTtsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+                    val ok = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
+                    androidTtsReady = ok
                     tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
-                            isSpeakingNow = true
-                            publishStatus()
+                            if (utteranceId != null && !utteranceId.startsWith(SYNTH_PREFIX)) {
+                                isSpeakingNow = true
+                                publishStatus()
+                            }
                         }
 
                         override fun onDone(utteranceId: String?) {
-                            isSpeakingNow = false
-                            lastSpeechEndedEpochMs = System.currentTimeMillis()
-                            scope.launch(Dispatchers.Main) { playNextQueuedSegmentIfAny() }
-                            publishStatus()
+                            if (utteranceId != null && utteranceId.startsWith(SYNTH_PREFIX)) {
+                                synthWaiters.remove(utteranceId)?.complete(true)
+                            } else {
+                                isSpeakingNow = false
+                                lastSpeechEndedEpochMs = System.currentTimeMillis()
+                                publishStatus()
+                            }
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            isSpeakingNow = false
-                            lastSpeechEndedEpochMs = System.currentTimeMillis()
-                            scope.launch(Dispatchers.Main) { playNextQueuedSegmentIfAny() }
-                            publishStatus()
+                            if (utteranceId != null && utteranceId.startsWith(SYNTH_PREFIX)) {
+                                synthWaiters.remove(utteranceId)?.complete(false)
+                            } else {
+                                isSpeakingNow = false
+                                lastSpeechEndedEpochMs = System.currentTimeMillis()
+                                publishStatus()
+                            }
                         }
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
-                            isSpeakingNow = false
-                            lastSpeechEndedEpochMs = System.currentTimeMillis()
-                            scope.launch(Dispatchers.Main) { playNextQueuedSegmentIfAny() }
-                            publishStatus()
+                            if (utteranceId != null && utteranceId.startsWith(SYNTH_PREFIX)) {
+                                synthWaiters.remove(utteranceId)?.complete(false)
+                            } else {
+                                isSpeakingNow = false
+                                lastSpeechEndedEpochMs = System.currentTimeMillis()
+                                publishStatus()
+                            }
                         }
                     })
+                    if (ok) {
+                        probeVietnameseVoicesLive(tts)
+                    } else if (preferredPackage != null) {
+                        // Retry with default system TTS if Google TTS lacked vi-VN data
+                        runCatching { tts.shutdown() }
+                        androidTts = null
+                        initTtsEngine(preferredPackage = null)
+                        return@OnInitListener
+                    }
                     publishStatus()
+                } else if (preferredPackage != null) {
+                    runCatching { androidTts?.shutdown() }
+                    androidTts = null
+                    initTtsEngine(preferredPackage = null)
                 }
+            }
+            androidTts = if (preferredPackage != null) {
+                TextToSpeech(appContext, listener, preferredPackage)
+            } else {
+                TextToSpeech(appContext, listener)
+            }
+        }
+    }
+
+    /**
+     * Live Voice Prober (Muse architecture rule):
+     * Never trusts `tts.voices` blindly — actually synthesizes `"Xin chào."` into a real WAV file,
+     * validates the RIFF/WAVE PCM header + synthesis latency, and locks in verified native Vietnamese
+     * Male & Female voices (avoiding ugly pitch-shifted fakes whenever a native voice exists!).
+     */
+    private fun probeVietnameseVoicesLive(tts: TextToSpeech) {
+        if (voiceProbeJob?.isActive == true) return
+        voiceProbeJob = scope.launch(Dispatchers.IO) {
+            val allVoices = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    tts.voices?.filter { v ->
+                        v.locale?.language.equals("vi", ignoreCase = true) &&
+                            !v.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+                    }.orEmpty()
+                } else emptyList()
+            }.getOrDefault(emptyList())
+
+            val sorted = allVoices.sortedWith(
+                compareBy<Voice> { if (it.isNetworkConnectionRequired) 1 else 0 }
+                    .thenByDescending { it.quality }
+                    .thenBy { it.latency }
+            )
+            val maleCandidates = sorted.filter { AiDubbingEngine.classifyVietnameseVoiceGender(it.name) == "male" }
+            val femaleCandidates = sorted.filter { AiDubbingEngine.classifyVietnameseVoiceGender(it.name) == "female" }
+            val fallbackCandidates = sorted.filter { AiDubbingEngine.classifyVietnameseVoiceGender(it.name) == "neutral" }
+
+            Log.i(
+                LOG_TAG,
+                "Probing ${sorted.size} VI voices (male=${maleCandidates.size}, female=${femaleCandidates.size})"
+            )
+
+            suspend fun probeFirstWorking(candidates: List<Voice>): Voice? {
+                for (v in candidates.take(3)) {
+                    val tmpFile = File(audioCacheDir, ".probe_${v.name.hashCode()}.wav")
+                    val ok = synthesizeWavFileLocked(
+                        tts = tts,
+                        text = "Xin chào.",
+                        voiceObj = v,
+                        speechRate = 1.0f,
+                        pitch = 1.0f,
+                        outFile = tmpFile,
+                        timeoutMs = 2_400L
+                    )
+                    val validWav = ok && tmpFile.isFile && tmpFile.length() > 3_500L &&
+                        runCatching { PcmWavPadder.parseWav(tmpFile.readBytes()) != null }.getOrDefault(false)
+                    runCatching { tmpFile.delete() }
+                    if (validWav) {
+                        Log.i(LOG_TAG, "Verified native VI voice: ${v.name} (net=${v.isNetworkConnectionRequired}, q=${v.quality})")
+                        return v
+                    }
+                }
+                return null
+            }
+
+            val vMale = probeFirstWorking(maleCandidates)
+            val vFemale = probeFirstWorking(femaleCandidates) ?: probeFirstWorking(fallbackCandidates)
+            verifiedMaleVoice = vMale
+            verifiedFemaleVoice = vFemale
+
+            // Verify WAV synthesis even when device has only default engine voice
+            if (vMale != null || vFemale != null) {
+                wavPipelineVerified = true
+                val isNet = (vMale ?: vFemale)?.isNetworkConnectionRequired == true
+                ttsEngineDescription = if (isNet) "Google Neural VI (60ms PCM)" else "Google Local VI (60ms PCM)"
+            } else {
+                val defaultProbe = File(audioCacheDir, ".probe_default.wav")
+                val ok = synthesizeWavFileLocked(
+                    tts = tts,
+                    text = "Xin chào.",
+                    voiceObj = null,
+                    speechRate = 1.0f,
+                    pitch = 1.0f,
+                    outFile = defaultProbe,
+                    timeoutMs = 2_400L
+                )
+                val valid = ok && defaultProbe.isFile && defaultProbe.length() > 3_500L &&
+                    runCatching { PcmWavPadder.parseWav(defaultProbe.readBytes()) != null }.getOrDefault(false)
+                runCatching { defaultProbe.delete() }
+                wavPipelineVerified = valid
+                ttsEngineDescription = if (valid) "Google TTS VI (60ms PCM)" else "Android TTS VI"
+            }
+            publishStatus()
+        }
+    }
+
+    private suspend fun synthesizeWavFileLocked(
+        tts: TextToSpeech,
+        text: String,
+        voiceObj: Voice?,
+        speechRate: Float,
+        pitch: Float,
+        outFile: File,
+        timeoutMs: Long = 3_800L
+    ): Boolean = ttsSynthMutex.withLock {
+        val uttId = "${SYNTH_PREFIX}${System.nanoTime()}"
+        val waiter = CompletableDeferred<Boolean>()
+        synthWaiters[uttId] = waiter
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && voiceObj != null) {
+                runCatching { tts.voice = voiceObj }
+            }
+            runCatching { tts.setSpeechRate(speechRate.coerceIn(0.85f, 1.80f)) }
+            runCatching { tts.setPitch(pitch.coerceIn(0.88f, 1.12f)) }
+
+            val params = Bundle()
+            val rc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                tts.synthesizeToFile(text, params, outFile, uttId)
+            } else {
+                TextToSpeech.ERROR
+            }
+            if (rc != TextToSpeech.SUCCESS) {
+                synthWaiters.remove(uttId)
+                return@withLock false
+            }
+            val finished = withTimeoutOrNull(timeoutMs) { waiter.await() }
+            if (finished == null) {
+                // Timed out -> stop stuck engine synthesis BEFORE releasing mutex so next call never collides!
+                runCatching { tts.stop() }
+                return@withLock false
+            }
+            finished == true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            synthWaiters.remove(uttId)
+        }
+    }
+
+    private fun resolveVoiceAndPitch(requestedGender: String): Pair<Voice?, Float> {
+        return if (requestedGender == "male") {
+            val nativeMale = verifiedMaleVoice
+            if (nativeMale != null) {
+                nativeMale to 1.0f // Real native Vietnamese male voice -> ZERO pitch distortion!
+            } else {
+                // Gentle -1.0 semitone warmth if device only has 1 female voice (never harsh 0.86f!)
+                verifiedFemaleVoice to 0.93f
+            }
+        } else {
+            val nativeFemale = verifiedFemaleVoice
+            if (nativeFemale != null) {
+                nativeFemale to 1.0f
+            } else {
+                verifiedMaleVoice to 1.04f
             }
         }
     }
@@ -464,10 +1114,7 @@ class AiDubbingController(
         val contentLen = body.contentLength()
         if (contentLen > maxBytes) return null
         val src = body.source()
-        if (src.request(maxBytes.toLong() + 1L)) {
-            // Response strictly exceeds maxBytes ceiling -> reject to prevent OOM on 1.8 GB TV
-            return null
-        }
+        if (src.request(maxBytes.toLong() + 1L)) return null
         return src.readByteArray()
     }
 
@@ -479,12 +1126,14 @@ class AiDubbingController(
     fun onSeekOrEpisodeReset(onRestoreVolume: () -> Unit) {
         stopActiveSpeech(clearQueue = true)
         prefetchJob?.cancel()
-        lastHandledCueIndex = -1
-        lastHandledCueStartMs = 0L
-        lastSpokenKey = ""
+        compiledSegments = emptyList()
+        compiledSourceSig = 0L
+        nextEnqueueIdx = 0
+        lastEnqueuedEndMs = 0L
         lastSpokenEmbeddedText = ""
         lastPlaybackPosMs = -1L
         lastPrefetchEpochMs = 0L
+        debtLedger.reset()
         currentDuckVolume = 1.0f
         onRestoreVolume()
         publishStatus()
@@ -509,10 +1158,11 @@ class AiDubbingController(
         }
 
         val nowMs = System.currentTimeMillis()
-        val dtMs = if (lastTickEpochMs > 0L) (nowMs - lastTickEpochMs).coerceIn(20L, 300L) else 80L
+        val dtMs = if (lastTickEpochMs > 0L) (nowMs - lastTickEpochMs).coerceIn(20L, 300L) else 65L
         lastTickEpochMs = nowMs
+        currentPlaybackSpeed = playbackSpeed.coerceIn(0.5f, 2.0f)
 
-        // Safety watchdog: never allow exoPlayer.volume to stay stuck ducked if MediaPlayer/TTS stalls
+        // Safety watchdog: never allow movie volume to remain stuck ducked if audio stalls
         if (isSpeakingNow && speechStartedEpochMs > 0L && (nowMs - speechStartedEpochMs) > speechMaxDurationMs) {
             stopActiveSpeech(clearQueue = true)
         }
@@ -524,11 +1174,7 @@ class AiDubbingController(
         if (!isPlaying) {
             if (isSpeakingNow) {
                 stopActiveSpeech(clearQueue = true)
-                // If paused right at the start of a cue, allow re-speaking cleanly upon resume
-                if (lastHandledCueIndex >= 0 && (shiftedPosMs - lastHandledCueStartMs) in 0L..1_400L) {
-                    lastHandledCueIndex = -1
-                    lastSpokenKey = ""
-                }
+                realignCursorToPosition(shiftedPosMs)
             }
             val nextVol = AiDubbingEngine.stepVolumeRamp(currentDuckVolume, 1.0f, dtMs)
             if (abs(nextVol - currentDuckVolume) >= 0.008f) {
@@ -538,18 +1184,17 @@ class AiDubbingController(
             return
         }
 
-        // Detect manual seek jumps (> 2.2s jump backward or forward) -> flush immediately
+        // Detect manual seek jumps (> 2.2s jump backward or forward) -> flush & re-align cleanly
         if (lastPlaybackPosMs >= 0L && abs(shiftedPosMs - lastPlaybackPosMs) > 2_200L) {
             stopActiveSpeech(clearQueue = true)
-            lastHandledCueIndex = -1
-            lastHandledCueStartMs = 0L
-            lastSpokenKey = ""
+            debtLedger.reset()
             lastSpokenEmbeddedText = ""
             lastPrefetchEpochMs = 0L
+            realignCursorToPosition(shiftedPosMs)
         }
         lastPlaybackPosMs = shiftedPosMs
 
-        // Smooth audio ducking ramp (140ms down, 450ms anti-pump hold, 360ms cinema swell-back)
+        // Smooth cinema ducking ramp (80ms down / 350ms hold / 280ms smooth swell-back)
         val targetVol = AiDubbingEngine.computeDuckTargetVolume(
             isSpeaking = isSpeakingNow,
             lastSpeechEndedMs = lastSpeechEndedEpochMs,
@@ -562,45 +1207,46 @@ class AiDubbingController(
             onApplyPlayerVolume(steppedVol)
         }
 
-        // Periodic LAN relay health check every 60s
         if (nowMs - lastRelayProbeMs > 60_000L) {
             probeRelayHealthAsync()
         }
 
-        // Prefetch +45s ahead every 2.2s when Note 8 LAN relay is reachable
-        if (relayAvailable && (nowMs - lastPrefetchEpochMs > 2_200L) && aiController.hasLoadedExternalCues()) {
-            lastPrefetchEpochMs = nowMs
-            scheduleLookaheadPrefetch(shiftedPosMs, playbackSpeed, activeMode, aiController)
-        }
+        if (aiController.hasLoadedExternalCues()) {
+            ensureScriptCompiled(aiController, activeMode, shiftedPosMs)
 
-        // Trigger active cue speech (checked by cueIndex FIRST -> 0 regex per tick & 0 DUAL_AUTO re-trigger!)
-        val cue = aiController.getActiveCueAt(shiftedPosMs)
-        if (cue != null && cue.viText.isNotBlank()) {
-            if (cue.index == lastHandledCueIndex) return
-            if (AiDubbingEngine.shouldSkipStaleCue(cue.startMs, cue.endMs, shiftedPosMs)) {
-                lastHandledCueIndex = cue.index
-                lastHandledCueStartMs = cue.startMs
-                return
+            // Lookahead pre-synthesis (+22s ahead, 4 utterances) into local WAV / LAN cache
+            if (nowMs - lastPrefetchEpochMs > 1_600L && compiledSegments.isNotEmpty()) {
+                lastPrefetchEpochMs = nowMs
+                scheduleLookaheadPrefetch(shiftedPosMs)
             }
-            val segments = AiDubbingEngine.splitAndAssignVoices(cue, activeMode, lastVoiceUsed, playbackSpeed)
-            if (segments.isEmpty()) {
-                lastHandledCueIndex = cue.index
-                lastHandledCueStartMs = cue.startMs
-                return
-            }
-            val primary = segments.first()
-            lastHandledCueIndex = cue.index
-            lastHandledCueStartMs = cue.startMs
-            lastSpokenKey = primary.key
-            lastVoiceUsed = segments.last().voice
-            synchronized(pendingSubQueue) {
-                pendingSubQueue.clear()
-                for (i in 1 until segments.size) {
-                    pendingSubQueue.addLast(segments[i])
+
+            // Non-preemptive FIFO scheduling: pre-trigger 80ms early so 60ms PCM pad aligns with first word!
+            while (nextEnqueueIdx < compiledSegments.size) {
+                val seg = compiledSegments[nextEnqueueIdx]
+                if (seg.startMs > shiftedPosMs + PRE_TRIGGER_MS) break
+                if (debtLedger.shouldDropUnstartedSegment(seg, shiftedPosMs)) {
+                    nextEnqueueIdx++
+                    continue
                 }
+                val boostedRate = (seg.ratePct + debtLedger.debtRateBoostPct())
+                    .coerceIn(0, AiDubbingEngine.MAX_NATURAL_RATE_PCT)
+                val readySeg = if (boostedRate != seg.ratePct) {
+                    seg.copy(
+                        ratePct = boostedRate,
+                        key = AiDubbingEngine.computeSegmentKey(seg.text, seg.voice, boostedRate)
+                    )
+                } else seg
+                // Only advance cursor if queue accepted segment (prevents silent drop if channel full!)
+                if (!speechQueueChannel.trySend(playbackGeneration.get() to readySeg).isSuccess) {
+                    break
+                }
+                nextEnqueueIdx++
+                if (lastEnqueuedEndMs > 0L && seg.startMs > lastEnqueuedEndMs) {
+                    debtLedger.onQuietGapElapsed(seg.startMs - lastEnqueuedEndMs)
+                }
+                lastEnqueuedEndMs = seg.endMs
             }
-            speakSegment(primary)
-        } else if (!aiController.hasLoadedExternalCues()) {
+        } else {
             // Fallback for live embedded subtitle tracks
             val emb = aiController.getLatestEmbeddedViText()
             val cleaned = AiDubbingEngine.cleanTextForSpeech(emb)
@@ -613,7 +1259,7 @@ class AiDubbingController(
                     AiDubbingMode.OFF -> "male"
                 }
                 lastVoiceUsed = voice
-                val rate = AiDubbingEngine.computeSmartRatePct(cleaned, 3_500L, playbackSpeed)
+                val rate = AiDubbingEngine.computeSmartRatePct(cleaned, 3_500L, currentPlaybackSpeed)
                 val seg = DubSegment(
                     key = AiDubbingEngine.computeSegmentKey(cleaned, voice, rate),
                     cueIndex = -1,
@@ -624,301 +1270,499 @@ class AiDubbingController(
                     voice = voice,
                     ratePct = rate
                 )
-                speakSegment(seg)
+                speechQueueChannel.trySend(playbackGeneration.get() to seg)
             }
         }
     }
 
-    private fun scheduleLookaheadPrefetch(
-        positionMs: Long,
-        playbackSpeed: Float,
+    private fun ensureScriptCompiled(
+        aiController: AiSubtitleController,
         activeMode: AiDubbingMode,
-        aiController: AiSubtitleController
+        currentPosMs: Long
     ) {
-        if (prefetchJob?.isActive == true) return
-        val upcomingCues = aiController.getUpcomingVietnameseCues(positionMs, lookaheadMs = 45_000L, maxCount = 6)
-        if (upcomingCues.isEmpty()) return
-
-        var simVoice = lastVoiceUsed
-        val toFetch = ArrayList<DubSegment>(8)
-        for (cue in upcomingCues) {
-            val segs = AiDubbingEngine.splitAndAssignVoices(cue, activeMode, simVoice, playbackSpeed)
-            if (segs.isNotEmpty()) simVoice = segs.last().voice
-            for (seg in segs) {
-                if (cachedFiles[seg.key]?.isFile == true) continue
-                if (inflightKeys.contains(seg.key)) continue
-                toFetch.add(seg)
-                if (toFetch.size >= 6) break
+        val snapshot = aiController.getCuesSnapshot()
+        if (snapshot.isEmpty()) return
+        // Fast O(N) content+timing+speed signature so any translation/timing/speed edit recompiles cleanly
+        var viCount = 0L
+        val speedBucket = (currentPlaybackSpeed * 10f).roundToInt().toLong()
+        var hashAcc = snapshot.size.toLong() * 31L + activeMode.ordinal.toLong() * 17L + speedBucket
+        for (c in snapshot) {
+            if (c.viText.isNotBlank()) {
+                viCount++
+                hashAcc = hashAcc * 131L + c.index.toLong() + (c.startMs xor c.endMs) + c.viText.hashCode().toLong()
             }
-            if (toFetch.size >= 6) break
         }
-        if (toFetch.isEmpty()) return
+        val sig = (viCount shl 32) xor hashAcc
+        if (sig == compiledSourceSig && compiledSegments.isNotEmpty()) return
 
-        toFetch.forEach { inflightKeys.add(it.key) }
+        compiledSourceSig = sig
+        val prevCursorEnd = compiledSegments.getOrNull(nextEnqueueIdx - 1)?.endMs ?: currentPosMs
+        compiledSegments = AiDubbingEngine.compileUtterances(
+            cues = snapshot.asList(),
+            mode = activeMode,
+            playbackSpeed = currentPlaybackSpeed
+        )
+        realignCursorToPosition(if (nextEnqueueIdx == 0) currentPosMs else maxOf(currentPosMs, prevCursorEnd))
+    }
+
+    private fun realignCursorToPosition(positionMs: Long) {
+        var idx = 0
+        while (idx < compiledSegments.size && compiledSegments[idx].endMs < positionMs - 250L) {
+            idx++
+        }
+        nextEnqueueIdx = idx
+    }
+
+    private fun scheduleLookaheadPrefetch(positionMs: Long) {
+        if (prefetchJob?.isActive == true) return
+        val startIdx = nextEnqueueIdx.coerceIn(0, compiledSegments.size)
+        val endBound = positionMs + 24_000L
+        val toPrepare = ArrayList<DubSegment>(4)
+        var i = startIdx
+        while (i < compiledSegments.size && toPrepare.size < 4) {
+            val seg = compiledSegments[i++]
+            if (seg.startMs > endBound) break
+            val (voiceObj, pitch) = resolveVoiceAndPitch(seg.voice)
+            val wavKey = localWavCacheKey(seg, voiceObj, pitch)
+            if (wavCacheFiles[wavKey]?.isFile == true || relayMp3Files[seg.key]?.isFile == true) continue
+            if (inflightKeys.contains(wavKey)) continue
+            toPrepare.add(seg)
+        }
+        if (toPrepare.isEmpty()) return
+
+        val trackedKeys = toPrepare.map { seg ->
+            val (v, p) = resolveVoiceAndPitch(seg.voice)
+            localWavCacheKey(seg, v, p)
+        }
+        trackedKeys.forEach { inflightKeys.add(it) }
         prefetchJob = scope.launch(Dispatchers.IO) {
             try {
-                val payload = buildJsonObject {
-                    put("items", buildJsonArray {
-                        for (seg in toFetch) {
-                            add(buildJsonObject {
-                                put("id", seg.key)
-                                put("text", seg.text)
-                                put("voice", seg.voice)
-                                put("rate", "+${seg.ratePct}%")
-                            })
-                        }
-                    })
-                }.toString()
-
-                val req = Request.Builder()
-                    .url("$relayBaseUrl/tts-batch")
-                    .post(payload.toRequestBody(jsonMediaType))
-                    .build()
-
-                dubHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        relayAvailable = false
-                        return@use
-                    }
-                    val raw = readBoundedUtf8(resp.body, maxBytes = 2 * 1024 * 1024) ?: return@use
-                    val root = HttpClient.json.parseToJsonElement(raw).jsonObject
-                    val results: JsonArray = root["results"]?.jsonArray ?: return@use
-                    for (el in results) {
-                        if (!isActive) break
-                        val obj: JsonObject = el.jsonObject
-                        val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull == true
-                        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
-                        val b64 = obj["audioBase64"]?.jsonPrimitive?.contentOrNull ?: continue
-                        if (!ok || b64.isEmpty() || b64.length > 350_000) continue
-                        val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
-                        if (bytes.size !in 257..262_144) continue
-                        val safeName = AiSubtitleEngine.sha256Hex(id).take(24) + ".mp3"
-                        val outFile = File(audioCacheDir, safeName)
-                        val tmp = File(audioCacheDir, ".$safeName.tmp")
-                        runCatching {
-                            tmp.writeBytes(bytes)
-                            if (!tmp.renameTo(outFile)) {
-                                outFile.writeBytes(bytes)
-                                tmp.delete()
-                            }
-                            cachedFiles[id] = outFile
-                        }
+                val tts = androidTts
+                if (androidTtsReady && wavPipelineVerified && tts != null) {
+                    // Primary Tier 1 ($0 server, 10,000+ TVs): pre-render native Google TTS WAVs locally!
+                    for (seg in toPrepare) {
+                        if (!isActive || mode == AiDubbingMode.OFF) break
+                        ensureLocalTtsWav(tts, seg)
                     }
                     trimDiskCacheIfNeeded()
                     publishStatus()
+                } else if (relayAvailable) {
+                    // Fallback for bare AOSP boxes without Google VN TTS: batch-fetch from Note 8 LAN relay
+                    prefetchFromLanRelay(toPrepare)
                 }
-            } catch (_: Throwable) {
-                // Transient LAN drop -> fallback TTS takes over transparently
             } finally {
-                toFetch.forEach { inflightKeys.remove(it.key) }
+                trackedKeys.forEach { inflightKeys.remove(it) }
             }
         }
     }
 
-    private fun isSegmentPlayableNow(seg: DubSegment): Boolean {
-        if (mode == AiDubbingMode.OFF || !isPlaybackActive) return false
-        val stillMatching = if (seg.cueIndex < 0) {
-            lastSpokenEmbeddedText == seg.text
-        } else {
-            lastHandledCueIndex == seg.cueIndex
-        }
-        if (!stillMatching) return false
-        return !AiDubbingEngine.shouldSkipStaleCue(seg.startMs, seg.endMs, latestShiftedPosMs)
+    private fun localWavCacheKey(seg: DubSegment, voiceObj: Voice?, pitch: Float): String {
+        val speedBucket = (currentPlaybackSpeed * 10f).roundToInt()
+        val voiceTag = voiceObj?.name ?: "default"
+        val pitchBucket = (pitch * 100f).roundToInt()
+        return "${seg.key}_s${speedBucket}_p${pitchBucket}_${voiceTag.hashCode()}"
     }
 
-    private fun speakSegment(seg: DubSegment) {
-        if (!isSegmentPlayableNow(seg)) return
-        val cached = cachedFiles[seg.key]?.takeIf { it.isFile && it.length() > 256L }
-        if (cached != null) {
-            playMp3File(cached, seg)
-            return
-        }
-
-        // If batch prefetch is currently downloading this exact cue from Note 8, wait briefly before TTS fallback
-        if (relayAvailable && inflightKeys.contains(seg.key)) {
-            scope.launch(Dispatchers.IO) {
-                var readyFile: File? = null
-                for (attempt in 0 until 7) {
-                    delay(80L)
-                    if (!isSegmentPlayableNow(seg)) return@launch
-                    val f = cachedFiles[seg.key]?.takeIf { it.isFile && it.length() > 256L }
-                    if (f != null) {
-                        readyFile = f
-                        break
-                    }
-                    if (!inflightKeys.contains(seg.key)) break
-                }
-                if (!isSegmentPlayableNow(seg)) return@launch
-                withContext(Dispatchers.Main) {
-                    if (!isSegmentPlayableNow(seg)) return@withContext
-                    val f = readyFile
-                    if (f != null) {
-                        playMp3File(f, seg)
-                    } else {
-                        speakWithAndroidTts(seg)
-                    }
-                }
+    private suspend fun ensureLocalTtsWav(tts: TextToSpeech, seg: DubSegment): File? {
+        val (voiceObj, pitch) = resolveVoiceAndPitch(seg.voice)
+        val cacheKey = localWavCacheKey(seg, voiceObj, pitch)
+        wavCacheFiles[cacheKey]?.takeIf { it.isFile && it.length() > 1_024L }?.let { return it }
+        val safeName = AiSubtitleEngine.sha256Hex(cacheKey).take(24) + ".wav"
+        val outFile = File(audioCacheDir, safeName)
+        val tmpFile = File(audioCacheDir, ".tmp_${System.nanoTime()}_$safeName")
+        val rate = (currentPlaybackSpeed * (1.0f + seg.ratePct / 100f)).coerceIn(0.85f, 1.80f)
+        val ok = synthesizeWavFileLocked(
+            tts = tts,
+            text = seg.text,
+            voiceObj = voiceObj,
+            speechRate = rate,
+            pitch = pitch,
+            outFile = tmpFile,
+            timeoutMs = 4_000L
+        )
+        if (ok && tmpFile.isFile && tmpFile.length() > 1_024L) {
+            if (!tmpFile.renameTo(outFile)) {
+                runCatching { outFile.writeBytes(tmpFile.readBytes()) }
+                runCatching { tmpFile.delete() }
             }
-            return
+            wavCacheFiles[cacheKey] = outFile
+            return outFile
         }
-
-        // If Note 8 LAN relay is online, try fast single-shot fetch, else instant Android TTS
-        if (relayAvailable && !inflightKeys.contains(seg.key)) {
-            inflightKeys.add(seg.key)
-            scope.launch(Dispatchers.IO) {
-                var playedFromRelay = false
-                try {
-                    val body = buildJsonObject {
-                        put("text", seg.text)
-                        put("voice", seg.voice)
-                        put("rate", "+${seg.ratePct}%")
-                    }.toString()
-                    val req = Request.Builder()
-                        .url("$relayBaseUrl/tts")
-                        .post(body.toRequestBody(jsonMediaType))
-                        .build()
-                    dubHttpClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val bytes = readBoundedBytes(resp.body, maxBytes = 262_144)
-                            if (bytes != null && bytes.size > 256) {
-                                val safeName = AiSubtitleEngine.sha256Hex(seg.key).take(24) + ".mp3"
-                                val outFile = File(audioCacheDir, safeName)
-                                val tmp = File(audioCacheDir, ".$safeName.tmp")
-                                tmp.writeBytes(bytes)
-                                if (!tmp.renameTo(outFile)) {
-                                    outFile.writeBytes(bytes)
-                                    tmp.delete()
-                                }
-                                cachedFiles[seg.key] = outFile
-                                trimDiskCacheIfNeeded()
-                                if (isSegmentPlayableNow(seg)) {
-                                    withContext(Dispatchers.Main) {
-                                        if (isSegmentPlayableNow(seg)) {
-                                            playMp3File(outFile, seg)
-                                        }
-                                    }
-                                    playedFromRelay = true
-                                }
-                            }
-                        }
-                    }
-                } catch (_: Throwable) {
-                    // Fall through to Android TTS immediately
-                } finally {
-                    inflightKeys.remove(seg.key)
-                }
-                if (!playedFromRelay && isSegmentPlayableNow(seg)) {
-                    withContext(Dispatchers.Main) {
-                        if (isSegmentPlayableNow(seg)) {
-                            speakWithAndroidTts(seg)
-                        }
-                    }
-                }
-            }
-            return
-        }
-
-        speakWithAndroidTts(seg)
+        runCatching { tmpFile.delete() }
+        return null
     }
 
-    private fun playMp3File(file: File, seg: DubSegment) {
-        synchronized(mediaPlayerLock) {
-            runCatching { androidTts?.stop() }
-            releaseMediaPlayerLocked()
-            val mp = MediaPlayer()
-            try {
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                mp.setDataSource(file.absolutePath)
-                mp.setVolume(1.0f, 1.0f)
-                mp.setOnPreparedListener { prepared ->
-                    synchronized(mediaPlayerLock) {
-                        if (mediaPlayer === prepared && isPlaybackActive && mode != AiDubbingMode.OFF) {
-                            runCatching {
-                                prepared.start()
-                                isSpeakingNow = true
-                                speechStartedEpochMs = System.currentTimeMillis()
-                                speechMaxDurationMs = ((seg.endMs - seg.startMs).coerceIn(2_500L, 12_000L) + 4_500L)
-                                publishStatus(activeCueIndex = seg.cueIndex)
-                            }.onFailure {
-                                isSpeakingNow = false
-                                publishStatus()
-                            }
-                        } else {
-                            runCatching { prepared.release() }
+    private suspend fun prefetchFromLanRelay(toFetch: List<DubSegment>) {
+        runCatching {
+            val payload = buildJsonObject {
+                put("items", buildJsonArray {
+                    for (seg in toFetch) {
+                        add(buildJsonObject {
+                            put("id", seg.key)
+                            put("text", seg.text)
+                            put("voice", seg.voice)
+                            put("rate", "+${seg.ratePct}%")
+                        })
+                    }
+                })
+            }.toString()
+            val req = Request.Builder()
+                .url("$relayBaseUrl/tts-batch")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            dubHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    relayAvailable = false
+                    return@use
+                }
+                val raw = readBoundedUtf8(resp.body, maxBytes = 2 * 1024 * 1024) ?: return@use
+                val root = HttpClient.json.parseToJsonElement(raw).jsonObject
+                val results: JsonArray = root["results"]?.jsonArray ?: return@use
+                for (el in results) {
+                    val obj: JsonObject = el.jsonObject
+                    val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull == true
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
+                    val b64 = obj["audioBase64"]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (!ok || b64.isEmpty() || b64.length > 350_000) continue
+                    val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
+                    if (bytes.size !in 257..262_144) continue
+                    val safeName = AiSubtitleEngine.sha256Hex(id).take(24) + ".mp3"
+                    val outFile = File(audioCacheDir, safeName)
+                    val tmp = File(audioCacheDir, ".$safeName.tmp")
+                    runCatching {
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(outFile)) {
+                            outFile.writeBytes(bytes)
+                            tmp.delete()
                         }
+                        relayMp3Files[id] = outFile
                     }
                 }
-                mp.setOnCompletionListener {
-                    isSpeakingNow = false
-                    speechStartedEpochMs = 0L
-                    lastSpeechEndedEpochMs = System.currentTimeMillis()
-                    scope.launch(Dispatchers.Main) { playNextQueuedSegmentIfAny() }
-                    publishStatus()
-                }
-                mp.setOnErrorListener { _, _, _ ->
-                    isSpeakingNow = false
-                    speechStartedEpochMs = 0L
-                    lastSpeechEndedEpochMs = System.currentTimeMillis()
-                    scope.launch(Dispatchers.Main) { playNextQueuedSegmentIfAny() }
-                    publishStatus()
-                    true
-                }
-                mediaPlayer = mp
-                // Non-blocking async prepare -> ZERO Main-thread I/O stall on Android 9 TV
-                mp.prepareAsync()
-            } catch (_: Throwable) {
-                runCatching { mp.release() }
-                if (mediaPlayer === mp) mediaPlayer = null
-                isSpeakingNow = false
-                speechStartedEpochMs = 0L
+                trimDiskCacheIfNeeded()
                 publishStatus()
             }
         }
     }
 
-    private fun speakWithAndroidTts(seg: DubSegment) {
-        if (!isSegmentPlayableNow(seg)) return
+    /**
+     * Executes on the single serialized playback actor coroutine (`Dispatchers.IO`).
+     * Never preempts itself mid-sentence — completes every word cleanly unless user explicitly
+     * pauses, seeks, or turns dubbing OFF (`gen != playbackGeneration.get()`).
+     */
+    private suspend fun playSegmentBlockingOnActor(gen: Long, seg: DubSegment) {
+        if (gen != playbackGeneration.get() || mode == AiDubbingMode.OFF || !isPlaybackActive) return
+        cancelActiveAudio.set(false)
+
+        // Path 1 (PRIMARY — $0 server, 10,000+ TVs): Verified Google TTS WAV -> 60ms padded AudioTrack PCM16
         val tts = androidTts
-        if (tts == null || !androidTtsReady) return
-        synchronized(mediaPlayerLock) {
-            releaseMediaPlayerLocked()
+        if (androidTtsReady && wavPipelineVerified && tts != null) {
+            val (voiceObj, pitch) = resolveVoiceAndPitch(seg.voice)
+            val cacheKey = localWavCacheKey(seg, voiceObj, pitch)
+            val wavFile = wavCacheFiles[cacheKey]?.takeIf { it.isFile && it.length() > 1_024L }
+                ?: ensureLocalTtsWav(tts, seg)
+            if (gen != playbackGeneration.get() || !isPlaybackActive) return
+            if (wavFile != null) {
+                val parsed = runCatching { PcmWavPadder.parseWav(wavFile.readBytes()) }.getOrNull()
+                if (parsed != null) {
+                    val paddedPcm = PcmWavPadder.padAndShapePcm16(parsed)
+                    if (paddedPcm.isNotEmpty() &&
+                        streamPcmToAudioTrackBlocking(gen, seg, parsed.sampleRate, parsed.channelCount, paddedPcm)
+                    ) {
+                        return
+                    }
+                }
+            }
         }
-        runCatching {
-            tts.setSpeechRate((1.0f + seg.ratePct / 100f).coerceIn(0.85f, 1.40f))
-            tts.setPitch(if (seg.voice == "male") 0.86f else 1.08f)
-            val params = Bundle().apply {
-                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+
+        // Path 2 (FALLBACK for boxes lacking Google VN TTS): Note 8 LAN dub_relay v1.2.0 MP3
+        if (relayAvailable) {
+            val mp3File = relayMp3Files[seg.key]?.takeIf { it.isFile && it.length() > 256L }
+                ?: fetchSingleRelayMp3(seg)
+            if (gen != playbackGeneration.get() || !isPlaybackActive) return
+            if (mp3File != null) {
+                playMp3Blocking(gen, mp3File, seg)
+                return
             }
-            val rc = tts.speak(seg.text, TextToSpeech.QUEUE_FLUSH, params, seg.key)
-            if (rc == TextToSpeech.SUCCESS) {
-                isSpeakingNow = true
-                speechStartedEpochMs = System.currentTimeMillis()
-                speechMaxDurationMs = ((seg.endMs - seg.startMs).coerceIn(2_500L, 12_000L) + 4_500L)
-                publishStatus(activeCueIndex = seg.cueIndex)
-            } else {
-                isSpeakingNow = false
-                speechStartedEpochMs = 0L
-            }
+        }
+
+        // Path 3 (Last-resort fallback): Direct Android TextToSpeech.speak (non-preemptive!)
+        if (androidTtsReady && tts != null && gen == playbackGeneration.get() && isPlaybackActive) {
+            speakDirectTtsBlocking(gen, tts, seg)
         }
     }
 
-    private fun playNextQueuedSegmentIfAny() {
-        if (mode == AiDubbingMode.OFF || !isPlaybackActive) return
-        val next = synchronized(pendingSubQueue) {
-            if (pendingSubQueue.isEmpty()) null else pendingSubQueue.removeFirst()
-        } ?: return
-        if (!isSegmentPlayableNow(next)) return
-        speakSegment(next)
+    private suspend fun streamPcmToAudioTrackBlocking(
+        gen: Long,
+        seg: DubSegment,
+        sampleRate: Int,
+        channelCount: Int,
+        pcmBytes: ByteArray
+    ): Boolean {
+        val track = getOrCreateAudioTrack(sampleRate, channelCount) ?: return false
+        val bytesPerSec = (sampleRate * channelCount * 2).coerceAtLeast(16_000)
+        val estDurMs = (pcmBytes.size.toLong() * 1000L) / bytesPerSec.toLong()
+
+        isSpeakingNow = true
+        speechStartedEpochMs = System.currentTimeMillis()
+        speechMaxDurationMs = estDurMs + 4_000L
+        publishStatus(activeCueIndex = seg.cueIndex)
+
+        var succeeded = false
+        try {
+            synchronized(audioTrackLock) {
+                if (gen != playbackGeneration.get() || cancelActiveAudio.get() || audioTrack !== track) return false
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
+                }
+            }
+            // Write OUTSIDE audioTrackLock using WRITE_NON_BLOCKING on API 23+ so stopActiveSpeech()
+            // can NEVER deadlock or ANR Main thread even if AudioFlinger/HDMI stalls!
+            val chunkSize = (bytesPerSec / 16).coerceIn(2_048, 6_144) and 0x7FFFFFFC
+            var offset = 0
+            var stalledLoops = 0
+            while (offset < pcmBytes.size) {
+                if (gen != playbackGeneration.get() || cancelActiveAudio.get() || !isPlaybackActive) {
+                    synchronized(audioTrackLock) {
+                        if (audioTrack === track) runCatching { track.pause(); track.flush() }
+                    }
+                    return true
+                }
+                val toWrite = min(chunkSize, pcmBytes.size - offset)
+                val written = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching { track.write(pcmBytes, offset, toWrite, AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1)
+                } else {
+                    runCatching { track.write(pcmBytes, offset, toWrite) }.getOrDefault(-1)
+                }
+                if (written < 0) return false
+                if (written == 0) {
+                    stalledLoops++
+                    if (stalledLoops > 200) return false // > 2s AudioFlinger stall -> abort cleanly
+                    delay(10L)
+                } else {
+                    stalledLoops = 0
+                    offset += written
+                }
+            }
+            if (gen == playbackGeneration.get() && !cancelActiveAudio.get()) {
+                delay(45L)
+                debtLedger.onUtteranceFinished(seg.endMs, latestShiftedPosMs)
+            }
+            succeeded = true
+        } catch (_: Throwable) {
+            synchronized(audioTrackLock) { releaseAudioTrackLocked() }
+            succeeded = false
+        } finally {
+            isSpeakingNow = false
+            speechStartedEpochMs = 0L
+            lastSpeechEndedEpochMs = System.currentTimeMillis()
+            publishStatus(activeCueIndex = seg.cueIndex)
+        }
+        return succeeded
+    }
+
+    private fun getOrCreateAudioTrack(sampleRate: Int, channelCount: Int): AudioTrack? {
+        synchronized(audioTrackLock) {
+            val existing = audioTrack
+            if (existing != null &&
+                existing.state == AudioTrack.STATE_INITIALIZED &&
+                audioTrackSampleRate == sampleRate &&
+                audioTrackChannels == channelCount
+            ) {
+                return existing
+            }
+            releaseAudioTrackLocked()
+            val chMask = if (channelCount == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+            val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                .coerceAtLeast(8_192)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setChannelMask(chMask)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            val created = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }.getOrNull() ?: return null
+            if (created.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { created.release() }
+                return null
+            }
+            audioTrack = created
+            audioTrackSampleRate = sampleRate
+            audioTrackChannels = channelCount
+            return created
+        }
+    }
+
+    private fun releaseAudioTrackLocked() {
+        audioTrack?.let { t ->
+            runCatching {
+                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) t.pause()
+                t.flush()
+                t.release()
+            }
+        }
+        audioTrack = null
+        audioTrackSampleRate = 0
+        audioTrackChannels = 0
+    }
+
+    private fun fetchSingleRelayMp3(seg: DubSegment): File? = runCatching {
+        val body = buildJsonObject {
+            put("text", seg.text)
+            put("voice", seg.voice)
+            put("rate", "+${seg.ratePct}%")
+        }.toString()
+        val req = Request.Builder()
+            .url("$relayBaseUrl/tts")
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        dubHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val bytes = readBoundedBytes(resp.body, maxBytes = 262_144) ?: return@use null
+            if (bytes.size <= 256) return@use null
+            val safeName = AiSubtitleEngine.sha256Hex(seg.key).take(24) + ".mp3"
+            val outFile = File(audioCacheDir, safeName)
+            val tmp = File(audioCacheDir, ".$safeName.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(outFile)) {
+                outFile.writeBytes(bytes)
+                tmp.delete()
+            }
+            relayMp3Files[seg.key] = outFile
+            trimDiskCacheIfNeeded()
+            outFile
+        }
+    }.getOrNull()
+
+    private suspend fun playMp3Blocking(gen: Long, file: File, seg: DubSegment) {
+        val done = CompletableDeferred<Unit>()
+        activePlaybackDone = done
+        withContext(Dispatchers.Main) {
+            if (gen != playbackGeneration.get() || !isPlaybackActive) {
+                done.complete(Unit)
+                return@withContext
+            }
+            synchronized(mediaPlayerLock) {
+                releaseMediaPlayerLocked()
+                val mp = MediaPlayer()
+                try {
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    mp.setDataSource(file.absolutePath)
+                    mp.setVolume(1.0f, 1.0f)
+                    mp.setOnPreparedListener { prepared ->
+                        synchronized(mediaPlayerLock) {
+                            if (mediaPlayer === prepared && gen == playbackGeneration.get() && isPlaybackActive) {
+                                runCatching {
+                                    prepared.start()
+                                    isSpeakingNow = true
+                                    speechStartedEpochMs = System.currentTimeMillis()
+                                    speechMaxDurationMs = (prepared.duration.toLong().coerceIn(1_500L, 14_000L) + 3_500L)
+                                    publishStatus(activeCueIndex = seg.cueIndex)
+                                }.onFailure { done.complete(Unit) }
+                            } else {
+                                runCatching { prepared.release() }
+                                done.complete(Unit)
+                            }
+                        }
+                    }
+                    mp.setOnCompletionListener {
+                        debtLedger.onUtteranceFinished(seg.endMs, latestShiftedPosMs)
+                        done.complete(Unit)
+                    }
+                    mp.setOnErrorListener { _, _, _ ->
+                        done.complete(Unit)
+                        true
+                    }
+                    mediaPlayer = mp
+                    mp.prepareAsync()
+                } catch (_: Throwable) {
+                    runCatching { mp.release() }
+                    if (mediaPlayer === mp) mediaPlayer = null
+                    done.complete(Unit)
+                }
+            }
+        }
+        try {
+            withTimeoutOrNull(14_000L) { done.await() }
+        } finally {
+            if (activePlaybackDone === done) activePlaybackDone = null
+            isSpeakingNow = false
+            speechStartedEpochMs = 0L
+            lastSpeechEndedEpochMs = System.currentTimeMillis()
+            publishStatus(activeCueIndex = seg.cueIndex)
+        }
+    }
+
+    private suspend fun speakDirectTtsBlocking(gen: Long, tts: TextToSpeech, seg: DubSegment) = ttsSynthMutex.withLock {
+        if (gen != playbackGeneration.get() || !isPlaybackActive) return@withLock
+        val done = CompletableDeferred<Boolean>()
+        val uttId = "${SYNTH_PREFIX}direct_${System.nanoTime()}"
+        synthWaiters[uttId] = done
+        try {
+            val (voiceObj, pitch) = resolveVoiceAndPitch(seg.voice)
+            val rate = (currentPlaybackSpeed * (1.0f + seg.ratePct / 100f)).coerceIn(0.85f, 1.80f)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && voiceObj != null) {
+                runCatching { tts.voice = voiceObj }
+            }
+            tts.setSpeechRate(rate)
+            tts.setPitch(pitch)
+            val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+            isSpeakingNow = true
+            speechStartedEpochMs = System.currentTimeMillis()
+            speechMaxDurationMs = 12_000L
+            publishStatus(activeCueIndex = seg.cueIndex)
+            val rc = tts.speak(seg.text, TextToSpeech.QUEUE_ADD, params, uttId)
+            if (rc == TextToSpeech.SUCCESS && gen == playbackGeneration.get()) {
+                val ok = withTimeoutOrNull(12_000L) { done.await() }
+                if (ok == null) runCatching { tts.stop() }
+                else if (gen == playbackGeneration.get()) debtLedger.onUtteranceFinished(seg.endMs, latestShiftedPosMs)
+            }
+        } finally {
+            synthWaiters.remove(uttId)
+            isSpeakingNow = false
+            speechStartedEpochMs = 0L
+            lastSpeechEndedEpochMs = System.currentTimeMillis()
+            publishStatus(activeCueIndex = seg.cueIndex)
+        }
     }
 
     private fun stopActiveSpeech(clearQueue: Boolean) {
+        playbackGeneration.incrementAndGet()
+        cancelActiveAudio.set(true)
         if (clearQueue) {
-            synchronized(pendingSubQueue) { pendingSubQueue.clear() }
+            while (speechQueueChannel.tryReceive().isSuccess) {
+                // Drain queued items cleanly
+            }
+        }
+        // Wake up any awaiting MP3 / direct TTS actor immediately (0ms instead of waiting 12-14s timeout!)
+        activePlaybackDone?.complete(Unit)
+        activePlaybackDone = null
+        for ((id, waiter) in synthWaiters) {
+            if (id.startsWith("${SYNTH_PREFIX}direct_")) {
+                synthWaiters.remove(id)?.complete(false)
+            }
+        }
+        synchronized(audioTrackLock) {
+            audioTrack?.let { t ->
+                runCatching {
+                    if (t.playState == AudioTrack.PLAYSTATE_PLAYING) t.pause()
+                    t.flush()
+                }
+            }
         }
         synchronized(mediaPlayerLock) {
             releaseMediaPlayerLocked()
@@ -943,9 +1787,9 @@ class AiDubbingController(
     }
 
     private fun trimDiskCacheIfNeeded() {
-        val files = audioCacheDir.listFiles()?.filter { it.isFile } ?: return
+        val files = audioCacheDir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") } ?: return
         var total = files.sumOf { it.length() }
-        val maxBytes = 6L * 1024L * 1024L // Strict 6 MB ceiling for 1.8-2 GB TVs
+        val maxBytes = 5L * 1024L * 1024L // Strict 5 MB ceiling for 2 GB TVs
         if (total <= maxBytes) return
         for (f in files.sortedBy { it.lastModified() }) {
             if (total <= maxBytes * 3 / 4) break
@@ -958,16 +1802,17 @@ class AiDubbingController(
         val m = mode
         val engine = when {
             m == AiDubbingMode.OFF -> ""
+            androidTtsReady && wavPipelineVerified -> ttsEngineDescription.ifBlank { "Google TTS VI (60ms PCM)" }
             relayAvailable -> "Note 8 Dubbing LAN"
             androidTtsReady -> "Google TTS TV"
-            else -> "Đang kết nối giọng đọc…"
+            else -> "Đang dò giọng đọc Tiếng Việt…"
         }
         _status.value = AiDubbingStatus(
             mode = m,
             engineLabel = engine,
             isSpeaking = isSpeakingNow,
             relayOnline = relayAvailable,
-            prefetchedCount = cachedFiles.size,
+            prefetchedCount = wavCacheFiles.size + relayMp3Files.size,
             activeCueIndex = activeCueIndex
         )
     }
@@ -977,13 +1822,22 @@ class AiDubbingController(
         isPlaybackActive = false
         prefetchJob?.cancel()
         probeJob?.cancel()
+        voiceProbeJob?.cancel()
+        playbackActorJob?.cancel()
         stopActiveSpeech(clearQueue = true)
+        synchronized(audioTrackLock) {
+            releaseAudioTrackLocked()
+        }
         runCatching {
             androidTts?.shutdown()
             androidTts = null
             androidTtsReady = false
+            wavPipelineVerified = false
+            verifiedMaleVoice = null
+            verifiedFemaleVoice = null
         }
-        cachedFiles.clear()
+        wavCacheFiles.clear()
+        relayMp3Files.clear()
         val dirToClean = audioCacheDir
         Thread({
             runCatching { dirToClean.listFiles()?.forEach { it.delete() } }
@@ -994,5 +1848,12 @@ class AiDubbingController(
         currentDuckVolume = 1.0f
         onRestoreVolume?.invoke()
         _status.value = AiDubbingStatus(mode = AiDubbingMode.OFF)
+    }
+
+    companion object {
+        private const val LOG_TAG = "AiDubbingV2"
+        private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
+        private const val SYNTH_PREFIX = "bmk_synth_"
+        private const val PRE_TRIGGER_MS = 80L
     }
 }

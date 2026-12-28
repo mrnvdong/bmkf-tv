@@ -143,6 +143,8 @@ class AiSubtitleController(
 
     fun hasLoadedExternalCues(): Boolean = synchronized(cuesLock) { cues.isNotEmpty() }
 
+    fun getCuesSnapshot(): Array<TimedSubtitleCue> = synchronized(cuesLock) { cues.copyOf() }
+
     fun getLatestEmbeddedViText(): String = latestEmbeddedViText
 
     fun getActiveCueAt(positionMs: Long): TimedSubtitleCue? {
