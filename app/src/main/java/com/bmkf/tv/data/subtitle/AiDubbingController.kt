@@ -34,9 +34,12 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -56,6 +59,65 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+@Immutable
+data class CinemaStemChapter(
+    val index: Int,
+    val startMs: Long,
+    val durationMs: Long,
+    val url: String,
+    val fallbackUrl: String = ""
+)
+
+@Immutable
+data class CinemaStemManifest(
+    val imdbId: String,
+    val episode: Int,
+    val voice: String,
+    val voiceLabel: String,
+    val chapterDurationSec: Int,
+    val qcScorePct: Float,
+    val chapters: List<CinemaStemChapter>,
+    val speechWindows: LongArray
+) {
+    /**
+     * Zero-allocation O(log N) binary search over flattened `[start0, end0, ...]` narrator windows.
+     * Uses [leadAnticipationMs] (90ms) so the 80ms cinema duck-down finishes RIGHT before syllable #1!
+     */
+    fun isSpeakingAt(posMs: Long, leadAnticipationMs: Long = 90L): Boolean {
+        val count = speechWindows.size / 2
+        if (count == 0) return false
+        val probe = posMs + leadAnticipationMs
+        var lo = 0
+        var hi = count - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val s = speechWindows[mid * 2]
+            val e = speechWindows[mid * 2 + 1]
+            when {
+                probe < s -> hi = mid - 1
+                posMs > e -> lo = mid + 1
+                else -> return true
+            }
+        }
+        return false
+    }
+
+    fun chapterForPosition(posMs: Long): CinemaStemChapter? {
+        if (chapters.isEmpty()) return null
+        val chLenMs = chapterDurationSec.coerceAtLeast(30).toLong() * 1_000L
+        val idx = (posMs.coerceAtLeast(0L) / chLenMs).toInt()
+        return chapters.firstOrNull { it.index == idx } ?: chapters.getOrNull(idx)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CinemaStemManifest) return false
+        return imdbId == other.imdbId && episode == other.episode && voice == other.voice && chapters == other.chapters
+    }
+
+    override fun hashCode(): Int = (imdbId.hashCode() * 31 + episode) * 31 + voice.hashCode()
+}
 
 @Immutable
 data class AiDubbingStatus(
@@ -774,6 +836,32 @@ class AiDubbingController(
     private var mediaPlayer: MediaPlayer? = null
     @Volatile private var activePlaybackDone: CompletableDeferred<Unit>? = null
 
+    // Tier-2 Cinema Stem ("★ Thuyết Minh Rạp 48kHz Opus" from Cloudflare Edge / R2)
+    @Volatile private var boundImdbId: String = ""
+    @Volatile private var boundEpisodeNumber: Int = 1
+    @Volatile private var activeCinemaManifest: CinemaStemManifest? = null
+    @Volatile private var cinemaChapterIndexLoaded: Int = -1
+    @Volatile private var cinemaMediaPlayerPrepared: Boolean = false
+    @Volatile private var cinemaChapterLoadingIdx: Int = -1
+    private var cinemaMediaPlayer: MediaPlayer? = null
+    private val cinemaPlayerLock = Any()
+    private var cinemaProbeJob: Job? = null
+    private var cinemaChapterJob: Job? = null
+    private var cinemaPrefetchJob: Job? = null
+    private var lastCinemaSeekCorrectionMs: Long = 0L
+    private var lastCinemaSpeedApplied: Float = 1.0f
+    @Volatile private var cinemaChapterRetryAfterMs: Long = 0L
+    @Volatile private var cinemaChapterConsecutiveFails: Int = 0
+    private val cinemaChapterCache: MutableMap<String, File> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, File>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, File>?): Boolean {
+                val remove = size > 3
+                if (remove) runCatching { eldest?.value?.delete() }
+                return remove
+            }
+        }
+    )
+
     private val wavCacheFiles: MutableMap<String, File> = Collections.synchronizedMap(
         object : LinkedHashMap<String, File>(28, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, File>?): Boolean {
@@ -808,16 +896,24 @@ class AiDubbingController(
         nextMode: AiDubbingMode,
         nextDuckLevel: AiDubbingDuckLevel = duckLevel,
         nextRelayUrl: String = relayBaseUrl,
+        imdbId: String = boundImdbId,
+        episodeNumber: Int = boundEpisodeNumber,
         onRestoreVolume: (() -> Unit)? = null
     ) {
         val cleanedUrl = nextRelayUrl.trim().trimEnd('/').ifBlank { DEFAULT_DUB_RELAY_URL }
+        val cleanImdb = imdbId.trim().lowercase(Locale.ROOT)
+        val cleanEp = episodeNumber.coerceAtLeast(1)
         val urlChanged = cleanedUrl != relayBaseUrl
+        val mediaChanged = cleanImdb != boundImdbId || cleanEp != boundEpisodeNumber
         relayBaseUrl = cleanedUrl
         duckLevel = nextDuckLevel
+        boundImdbId = cleanImdb
+        boundEpisodeNumber = cleanEp
 
         if (nextMode == AiDubbingMode.OFF) {
             mode = AiDubbingMode.OFF
             stopActiveSpeech(clearQueue = true)
+            stopCinemaStemPlayer(clearManifest = true)
             prefetchJob?.cancel()
             compiledSegments = emptyList()
             compiledSourceSig = 0L
@@ -829,8 +925,9 @@ class AiDubbingController(
 
         val modeChanged = nextMode != mode
         mode = nextMode
-        if (modeChanged) {
+        if (modeChanged || mediaChanged) {
             stopActiveSpeech(clearQueue = true)
+            stopCinemaStemPlayer(clearManifest = true)
             compiledSegments = emptyList()
             compiledSourceSig = 0L
             nextEnqueueIdx = 0
@@ -842,7 +939,341 @@ class AiDubbingController(
         if (urlChanged || System.currentTimeMillis() - lastRelayProbeMs > 60_000L) {
             probeRelayHealthAsync()
         }
+        if (cleanImdb.startsWith("tt") && (activeCinemaManifest == null || modeChanged || mediaChanged)) {
+            probeTier2CinemaStemAsync(cleanImdb, cleanEp, nextMode)
+        }
         publishStatus()
+    }
+
+    private fun probeTier2CinemaStemAsync(imdbId: String, ep: Int, activeMode: AiDubbingMode) {
+        cinemaProbeJob?.cancel()
+        val voice = if (activeMode == AiDubbingMode.FEMALE) "female" else "male"
+        cinemaProbeJob = scope.launch(Dispatchers.IO) {
+            val urls = listOf(
+                "$CINEMA_DUB_PRIMARY_BASE?imdb=$imdbId&ep=$ep&voice=$voice",
+                "$CINEMA_DUB_FALLBACK_BASE?imdb=$imdbId&ep=$ep&voice=$voice"
+            )
+            var manifest: CinemaStemManifest? = null
+            for (u in urls) {
+                manifest = runCatching { fetchCinemaManifest(u) }.getOrNull()
+                if (manifest != null) break
+            }
+            if (mode == AiDubbingMode.OFF || boundImdbId != imdbId || boundEpisodeNumber != ep) return@launch
+            if (manifest != null && manifest.chapters.isNotEmpty()) {
+                Log.i(LOG_TAG, "Tier-2 Cinema Stem ACTIVE: ${manifest.voiceLabel} (${manifest.chapters.size} chapters, QC=${manifest.qcScorePct}%)")
+                activeCinemaManifest = manifest
+                // Stop Tier-1 on-device TTS cleanly so Tier-2 studio stem takes exclusive audio output!
+                stopActiveSpeech(clearQueue = true)
+                publishStatus()
+            }
+        }
+    }
+
+    private fun fetchCinemaManifest(url: String): CinemaStemManifest? {
+        val req = Request.Builder().url(url).get().build()
+        dubHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = readBoundedUtf8(resp.body, maxBytes = 512 * 1024) ?: return null
+            val obj = HttpClient.json.parseToJsonElement(raw).jsonObject
+            if (obj["available"]?.jsonPrimitive?.booleanOrNull != true) return null
+            val imdb = obj["imdbId"]?.jsonPrimitive?.contentOrNull ?: return null
+            val ep = obj["episode"]?.jsonPrimitive?.intOrNull ?: 1
+            val voice = obj["voice"]?.jsonPrimitive?.contentOrNull ?: "male"
+            val label = obj["voiceLabel"]?.jsonPrimitive?.contentOrNull?.ifBlank { "★ Thuyết Minh Rạp (48kHz)" }
+                ?: "★ Thuyết Minh Rạp (48kHz)"
+            val chSec = obj["chapterDurationSec"]?.jsonPrimitive?.intOrNull ?: 300
+            val qc = obj["qcScorePct"]?.jsonPrimitive?.floatOrNull ?: 99f
+            val chArr = obj["chapters"]?.jsonArray ?: return null
+            val chapters = chArr.mapNotNull { el ->
+                val c = el.jsonObject
+                val idx = c["index"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+                val start = c["startMs"]?.jsonPrimitive?.longOrNull ?: (idx.toLong() * chSec * 1_000L)
+                val dur = c["durationMs"]?.jsonPrimitive?.longOrNull ?: (chSec * 1_000L)
+                val chUrl = c["url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val fbUrl = c["fallbackUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                CinemaStemChapter(idx, start, dur, chUrl, fbUrl)
+            }
+            if (chapters.isEmpty()) return null
+            val winArr = obj["speechWindows"]?.jsonArray
+            val flatWins = if (winArr != null && winArr.isNotEmpty()) {
+                LongArray(winArr.size * 2).also { arr ->
+                    for (i in winArr.indices) {
+                        val pair = winArr[i].jsonArray
+                        arr[i * 2] = pair.getOrNull(0)?.jsonPrimitive?.longOrNull ?: 0L
+                        arr[i * 2 + 1] = pair.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
+                    }
+                }
+            } else LongArray(0)
+            return CinemaStemManifest(imdb, ep, voice, label, chSec, qc, chapters, flatWins)
+        }
+    }
+
+    private fun tickTier2CinemaStem(
+        manifest: CinemaStemManifest,
+        shiftedPosMs: Long,
+        isPlaying: Boolean,
+        playbackSpeed: Float,
+        nowMs: Long,
+        dtMs: Long,
+        onApplyPlayerVolume: (Float) -> Unit
+    ) {
+        val targetCh = manifest.chapterForPosition(shiftedPosMs)
+        val speakingWindow = isPlaying && manifest.isSpeakingAt(shiftedPosMs)
+        if (speakingWindow) {
+            isSpeakingNow = true
+            speechStartedEpochMs = nowMs
+        } else if (isSpeakingNow) {
+            isSpeakingNow = false
+            lastSpeechEndedEpochMs = nowMs
+        }
+
+        val targetVol = if (!isPlaying) {
+            1.0f
+        } else {
+            AiDubbingEngine.computeDuckTargetVolume(
+                isSpeaking = speakingWindow,
+                lastSpeechEndedMs = lastSpeechEndedEpochMs,
+                nowMs = nowMs,
+                duckFloor = duckLevel.duckVolume
+            )
+        }
+        val steppedVol = AiDubbingEngine.stepVolumeRamp(currentDuckVolume, targetVol, dtMs)
+        if (abs(steppedVol - currentDuckVolume) >= 0.008f) {
+            currentDuckVolume = steppedVol
+            onApplyPlayerVolume(steppedVol)
+        }
+
+        if (targetCh == null) {
+            pauseCinemaPlayerOnly()
+            return
+        }
+
+        val targetLocalMs = (shiftedPosMs - targetCh.startMs).coerceIn(0L, targetCh.durationMs)
+
+        // Prefetch next 5-minute chapter when within 60 seconds of chapter boundary -> gapless transition!
+        val remainInChMs = (targetCh.startMs + targetCh.durationMs) - shiftedPosMs
+        if (remainInChMs in 1L..60_000L) {
+            val nextCh = manifest.chapters.firstOrNull { it.index == targetCh.index + 1 }
+            if (nextCh != null) prefetchCinemaChapterAsync(manifest, nextCh)
+        }
+
+        if (cinemaChapterIndexLoaded != targetCh.index) {
+            if (cinemaChapterLoadingIdx != targetCh.index && nowMs >= cinemaChapterRetryAfterMs) {
+                loadAndPlayCinemaChapter(manifest, targetCh, targetLocalMs, isPlaying, playbackSpeed)
+            } else if (nowMs < cinemaChapterRetryAfterMs && currentDuckVolume < 0.99f) {
+                onApplyPlayerVolume(1.0f)
+                currentDuckVolume = 1.0f
+            }
+            return
+        }
+
+        synchronized(cinemaPlayerLock) {
+            val mp = cinemaMediaPlayer ?: return
+            if (!cinemaMediaPlayerPrepared) return
+            if (!isPlaying) {
+                if (runCatching { mp.isPlaying }.getOrDefault(false)) {
+                    runCatching { mp.pause() }
+                }
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && abs(playbackSpeed - lastCinemaSpeedApplied) > 0.03f) {
+                runCatching {
+                    mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed.coerceIn(0.5f, 2.0f))
+                    lastCinemaSpeedApplied = playbackSpeed
+                }
+            }
+            val mpDur = runCatching { mp.duration.toLong() }.getOrDefault(targetCh.durationMs)
+            val nearChapterEnd = mpDur > 1_000L && targetLocalMs >= (mpDur - 650L)
+            if (!runCatching { mp.isPlaying }.getOrDefault(false)) {
+                if (!nearChapterEnd && (nowMs - lastCinemaSeekCorrectionMs) > 600L) {
+                    runCatching {
+                        mp.seekTo(targetLocalMs.toInt())
+                        mp.start()
+                        lastCinemaSeekCorrectionMs = nowMs
+                    }
+                }
+                return
+            }
+            val mpPos = runCatching { mp.currentPosition.toLong() }.getOrDefault(targetLocalMs)
+            if (abs(mpPos - targetLocalMs) > 280L && (nowMs - lastCinemaSeekCorrectionMs) > 1_200L) {
+                runCatching { mp.seekTo(targetLocalMs.toInt()) }
+                lastCinemaSeekCorrectionMs = nowMs
+            }
+        }
+    }
+
+    private fun cinemaCacheKey(manifest: CinemaStemManifest, ch: CinemaStemChapter): String =
+        "${manifest.imdbId}_ep${manifest.episode}_${manifest.voice}_ch${ch.index}"
+
+    private fun downloadCinemaChapterFile(manifest: CinemaStemManifest, ch: CinemaStemChapter): File? {
+        val key = cinemaCacheKey(manifest, ch)
+        cinemaChapterCache[key]?.takeIf { it.isFile && it.length() > 1_024L }?.let { return it }
+        val outFile = File(audioCacheDir, "cinema_$key.ogg")
+        if (outFile.isFile && outFile.length() > 1_024L) {
+            cinemaChapterCache[key] = outFile
+            return outFile
+        }
+        val urls = listOf(ch.url, ch.fallbackUrl).filter { it.isNotBlank() }
+        for (u in urls) {
+            val bytes = runCatching {
+                val req = Request.Builder().url(u).get().build()
+                dubHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else readBoundedBytes(resp.body, maxBytes = 8 * 1024 * 1024)
+                }
+            }.getOrNull()
+            if (bytes != null && bytes.size > 1_024) {
+                val tmp = File(audioCacheDir, ".tmp_cinema_${System.nanoTime()}.ogg")
+                runCatching {
+                    tmp.writeBytes(bytes)
+                    if (!tmp.renameTo(outFile)) {
+                        outFile.writeBytes(bytes)
+                        tmp.delete()
+                    }
+                    cinemaChapterCache[key] = outFile
+                    return outFile
+                }
+            }
+        }
+        return null
+    }
+
+    private fun prefetchCinemaChapterAsync(manifest: CinemaStemManifest, ch: CinemaStemChapter) {
+        val key = cinemaCacheKey(manifest, ch)
+        if (cinemaChapterCache[key]?.isFile == true) return
+        if (cinemaPrefetchJob?.isActive == true) return
+        cinemaPrefetchJob = scope.launch(Dispatchers.IO) {
+            downloadCinemaChapterFile(manifest, ch)
+        }
+    }
+
+    private fun loadAndPlayCinemaChapter(
+        manifest: CinemaStemManifest,
+        ch: CinemaStemChapter,
+        initialSeekMs: Long,
+        shouldPlay: Boolean,
+        playbackSpeed: Float
+    ) {
+        cinemaChapterLoadingIdx = ch.index
+        cinemaChapterJob?.cancel()
+        cinemaChapterJob = scope.launch(Dispatchers.IO) {
+            val file = downloadCinemaChapterFile(manifest, ch)
+            if (file == null || activeCinemaManifest !== manifest || mode == AiDubbingMode.OFF) {
+                if (file == null && activeCinemaManifest === manifest) {
+                    cinemaChapterConsecutiveFails++
+                    cinemaChapterRetryAfterMs = System.currentTimeMillis() + 8_000L
+                    Log.w(LOG_TAG, "Tier-2 chapter #${ch.index} fetch failed (count=$cinemaChapterConsecutiveFails)")
+                    if (cinemaChapterConsecutiveFails >= 3) {
+                        // Graceful fallback to Tier-1 on-device dubbing if edge is unreachable
+                        Log.w(LOG_TAG, "Tier-2 failed 3x -> falling back cleanly to Tier-1 on-device dubbing")
+                        stopCinemaStemPlayer(clearManifest = true)
+                        publishStatus()
+                    }
+                }
+                if (cinemaChapterLoadingIdx == ch.index) cinemaChapterLoadingIdx = -1
+                return@launch
+            }
+            cinemaChapterConsecutiveFails = 0
+            cinemaChapterRetryAfterMs = 0L
+            withContext(Dispatchers.Main) {
+                if (activeCinemaManifest !== manifest || mode == AiDubbingMode.OFF) {
+                    cinemaChapterLoadingIdx = -1
+                    return@withContext
+                }
+                synchronized(cinemaPlayerLock) {
+                    releaseCinemaPlayerLocked()
+                    val mp = MediaPlayer()
+                    try {
+                        mp.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        mp.setDataSource(file.absolutePath)
+                        mp.setVolume(1.0f, 1.0f)
+                        mp.setOnPreparedListener { prepared ->
+                            synchronized(cinemaPlayerLock) {
+                                if (cinemaMediaPlayer !== prepared || activeCinemaManifest !== manifest || mode == AiDubbingMode.OFF) {
+                                    runCatching { prepared.release() }
+                                    return@setOnPreparedListener
+                                }
+                                cinemaMediaPlayerPrepared = true
+                                cinemaChapterIndexLoaded = ch.index
+                                cinemaChapterLoadingIdx = -1
+                                val liveTarget = (latestShiftedPosMs - ch.startMs).coerceIn(0L, ch.durationMs)
+                                runCatching { prepared.seekTo(liveTarget.toInt()) }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && abs(playbackSpeed - 1.0f) > 0.03f) {
+                                    runCatching {
+                                        prepared.playbackParams = prepared.playbackParams.setSpeed(playbackSpeed.coerceIn(0.5f, 2.0f))
+                                        lastCinemaSpeedApplied = playbackSpeed
+                                    }
+                                }
+                                if (shouldPlay && isPlaybackActive) {
+                                    runCatching { prepared.start() }
+                                }
+                                lastCinemaSeekCorrectionMs = System.currentTimeMillis()
+                                publishStatus()
+                            }
+                        }
+                        mp.setOnErrorListener { _, _, _ ->
+                            synchronized(cinemaPlayerLock) {
+                                cinemaMediaPlayerPrepared = false
+                                cinemaChapterIndexLoaded = -1
+                                cinemaChapterLoadingIdx = -1
+                            }
+                            true
+                        }
+                        cinemaMediaPlayer = mp
+                        mp.prepareAsync()
+                    } catch (_: Throwable) {
+                        runCatching { mp.release() }
+                        cinemaMediaPlayer = null
+                        cinemaChapterLoadingIdx = -1
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pauseCinemaPlayerOnly() {
+        synchronized(cinemaPlayerLock) {
+            cinemaMediaPlayer?.let { mp ->
+                if (cinemaMediaPlayerPrepared && runCatching { mp.isPlaying }.getOrDefault(false)) {
+                    runCatching { mp.pause() }
+                }
+            }
+        }
+    }
+
+    private fun stopCinemaStemPlayer(clearManifest: Boolean) {
+        if (clearManifest) {
+            cinemaProbeJob?.cancel()
+            cinemaChapterConsecutiveFails = 0
+            cinemaChapterRetryAfterMs = 0L
+        }
+        cinemaChapterJob?.cancel()
+        cinemaPrefetchJob?.cancel()
+        synchronized(cinemaPlayerLock) {
+            releaseCinemaPlayerLocked()
+        }
+        cinemaChapterIndexLoaded = -1
+        cinemaChapterLoadingIdx = -1
+        cinemaMediaPlayerPrepared = false
+        if (clearManifest) {
+            activeCinemaManifest = null
+        }
+    }
+
+    private fun releaseCinemaPlayerLocked() {
+        cinemaMediaPlayer?.let { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+                mp.reset()
+                mp.release()
+            }
+        }
+        cinemaMediaPlayer = null
+        cinemaMediaPlayerPrepared = false
     }
 
     private fun ensurePlaybackActorRunning() {
@@ -1125,6 +1556,7 @@ class AiDubbingController(
 
     fun onSeekOrEpisodeReset(onRestoreVolume: () -> Unit) {
         stopActiveSpeech(clearQueue = true)
+        stopCinemaStemPlayer(clearManifest = false)
         prefetchJob?.cancel()
         compiledSegments = emptyList()
         compiledSourceSig = 0L
@@ -1170,6 +1602,21 @@ class AiDubbingController(
         val shiftedPosMs = (rawPositionMs - subtitleOffsetMs).coerceAtLeast(0L)
         latestShiftedPosMs = shiftedPosMs
         isPlaybackActive = isPlaying
+
+        // Tier-2 ★ Thuyết Minh Rạp 48kHz Opus Stem takes priority when available for this movie!
+        val cinemaManifest = activeCinemaManifest
+        if (cinemaManifest != null) {
+            tickTier2CinemaStem(
+                manifest = cinemaManifest,
+                shiftedPosMs = shiftedPosMs,
+                isPlaying = isPlaying,
+                playbackSpeed = currentPlaybackSpeed,
+                nowMs = nowMs,
+                dtMs = dtMs,
+                onApplyPlayerVolume = onApplyPlayerVolume
+            )
+            return
+        }
 
         if (!isPlaying) {
             if (isSpeakingNow) {
@@ -1800,8 +2247,10 @@ class AiDubbingController(
 
     private fun publishStatus(activeCueIndex: Int = _status.value.activeCueIndex) {
         val m = mode
+        val cinema = activeCinemaManifest
         val engine = when {
             m == AiDubbingMode.OFF -> ""
+            cinema != null -> cinema.voiceLabel
             androidTtsReady && wavPipelineVerified -> ttsEngineDescription.ifBlank { "Google TTS VI (60ms PCM)" }
             relayAvailable -> "Note 8 Dubbing LAN"
             androidTtsReady -> "Google TTS TV"
@@ -1811,8 +2260,8 @@ class AiDubbingController(
             mode = m,
             engineLabel = engine,
             isSpeaking = isSpeakingNow,
-            relayOnline = relayAvailable,
-            prefetchedCount = wavCacheFiles.size + relayMp3Files.size,
+            relayOnline = relayAvailable || cinema != null,
+            prefetchedCount = wavCacheFiles.size + relayMp3Files.size + cinemaChapterCache.size,
             activeCueIndex = activeCueIndex
         )
     }
@@ -1825,6 +2274,8 @@ class AiDubbingController(
         voiceProbeJob?.cancel()
         playbackActorJob?.cancel()
         stopActiveSpeech(clearQueue = true)
+        stopCinemaStemPlayer(clearManifest = true)
+        cinemaChapterCache.clear()
         synchronized(audioTrackLock) {
             releaseAudioTrackLocked()
         }
@@ -1855,5 +2306,7 @@ class AiDubbingController(
         private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
         private const val SYNTH_PREFIX = "bmk_synth_"
         private const val PRE_TRIGGER_MS = 80L
+        private const val CINEMA_DUB_PRIMARY_BASE = "https://car.nguyendong.cv/api/cinema-dub"
+        private const val CINEMA_DUB_FALLBACK_BASE = "https://carhub-vf5.pages.dev/api/cinema-dub"
     }
 }

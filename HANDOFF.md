@@ -1,11 +1,11 @@
 # HANDOFF — BMKF TV (`com.bmkf.tv` — Ứng dụng Android TV độc lập chia sẻ, Tự cập nhật OTA, Giọng nói, AI Dịch Phụ đề & Thuyết minh AI)
 
 ## 1. Trạng thái hiện tại
-- **Cập nhật:** `2026-12-28` — **Phiên bản:** `v5.1.0` (`versionCode = 41`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **THUYẾT MINH RẠP AI v2 (`BMKF Cinema Voice Engine v2` — `$0` SERVER CHO 10.000+ TV: SCRIPT COMPILER GOM CÂU XUYÊN RANH GIỚI SRT + SỔ NỢ THỜI GIAN `0%` CẮT CHỮ + TRẦN TỐC ĐỘ `1.12x` + `AudioTrack` PCM ĐỆM ĐẦU `60ms` CHỐNG NUỐT CHỮ HDMI + LIVE PROBE GIỌNG NAM/NỮ TIẾNG VIỆT GỐC TRÊN `com.google.android.tts` + DUCKING `80ms/350ms/280ms`), ĐÃ QUA `muse_review` & OTA LIVE**.
+- **Cập nhật:** `2026-12-28` — **Phiên bản:** `v5.1.1` (`versionCode = 42`), `schemaVersion = 13`, `minSdk = 21` / `targetSdk = 34` — **HOÀN THIỆN TRỌN GÓI 2 TẦNG THUYẾT MINH RẠP: TẦNG 1 `$0` SERVER TRÊN MỌI TV + TẦNG 2 `★ THUYẾT MINH RẠP 48kHz OPUS` (`VieNeu-TTS v3 Turbo` + `Muse AI` biên tập + `Whisper` ASR QC) PHÁT TRỰC TIẾP TỪ `https://car.nguyendong.cv/api/cinema-dub` (`Dune: Part Two` LIVE `32` chương `19.72 MB`), CÀI LIVE TRÊN VINATV 4K & OTA LIVE**.
 - **Kiểm thử, Build & OTA:**
-  - `muse_review` độc lập: sửa sạch mọi P0/P1 gồm `WRITE_NON_BLOCKING` `AudioTrack` chống deadlock/ANR khi dừng, đánh thức actor 0ms khi Pause/Seek, khóa `ttsSynthMutex` + stop khi timeout, `TimingDebtLedger` đồng bộ `@Synchronized`, WAV RIFF `Long` bounds + `data`-before-`fmt`, cache key theo tốc độ & giọng thật.
-  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34` / `Media3 1.4.1`): **`./gradlew testDebugUnitTest lintVitalRelease assembleRelease` PASS 100%**, ký khóa `fc875114...` (`dist_builds/bmkf-tv-v5.1.0-release.apk`, `14.8 MB` ARM-only).
-  - **OTA Live:** `https://car.nguyendong.cv/downloads/BMKF-TV.apk` (`versionCode = 41`, `versionName = 5.1.0`).
+  - Google Colab Pro CPU High-RAM (`Gradle 8.9` / `AGP 8.7.2` / `compileSdk 34` / `Media3 1.4.1`): **`./gradlew testDebugUnitTest lintVitalRelease assembleRelease` PASS 100%** (`CinemaStemManifest` binary search `90ms` lead-anticipation ducking & chapter boundary tests), ký khóa `fc875114...` (`dist_builds/bmkf-tv-v5.1.1-release.apk`, `15 MB` ARM-only).
+  - **Tier-2 Live Demo:** `Dune: Part Two (tt15239678)` — giọng bản quyền sạch **`Thiện Minh`**, `1,132` câu (`846` đạt ngay + `145` tự sửa bằng Whisper ASR QC), `32` chương Opus 5 phút = `19.72 MB`, tự fallback mượt về Tầng 1 nếu lỗi mạng 3 lần.
+  - **OTA Live:** `https://car.nguyendong.cv/downloads/BMKF-TV.apk` (`versionCode = 42`, `versionName = 5.1.1`).
 - **Remote GitHub:** `https://github.com/mrnvdong/bmkf-tv.git` (private, nhánh `main`). Note 8 đã giữ sẵn keystore `fc875114...`, `local.properties` và Wrangler auth để tự build/cài/OTA không cần Mac.
 
 ## 2. Đã hoàn thành (`v4.9.0` — Tách Hình & Tiếng BLV Thể thao)

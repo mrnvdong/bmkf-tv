@@ -8,6 +8,8 @@ import org.junit.Test
 import com.bmkf.tv.data.model.AiDubbingDuckLevel
 import com.bmkf.tv.data.model.AiDubbingMode
 import com.bmkf.tv.data.subtitle.AiDubbingEngine
+import com.bmkf.tv.data.subtitle.CinemaStemChapter
+import com.bmkf.tv.data.subtitle.CinemaStemManifest
 import com.bmkf.tv.data.subtitle.DubSegment
 import com.bmkf.tv.data.subtitle.PcmWavPadder
 import com.bmkf.tv.data.subtitle.TimedSubtitleCue
@@ -218,5 +220,33 @@ class AiDubbingEngineTest {
         assertEquals(AiDubbingDuckLevel.LOW, duck)
         duck = duck.next()
         assertEquals(AiDubbingDuckLevel.CINEMA, duck)
+    }
+
+    @Test
+    fun cinemaStemManifest_binarySearchAndChapterSelectionHandleBoundariesCleanly() {
+        val manifest = CinemaStemManifest(
+            imdbId = "tt15239678",
+            episode = 1,
+            voice = "male",
+            voiceLabel = "★ Thuyết Minh Rạp (Binh · VieNeu 48kHz)",
+            chapterDurationSec = 300,
+            qcScorePct = 98.5f,
+            chapters = listOf(
+                CinemaStemChapter(0, 0L, 300_000L, "https://car.nguyendong.cv/ch0"),
+                CinemaStemChapter(1, 300_000L, 300_000L, "https://car.nguyendong.cv/ch1")
+            ),
+            speechWindows = longArrayOf(3_840L, 11_300L, 52_310L, 56_850L)
+        )
+        // 90ms lead anticipation triggers duck-down right BEFORE syllable #1
+        assertFalse(manifest.isSpeakingAt(3_700L))
+        assertTrue(manifest.isSpeakingAt(3_760L))
+        assertTrue(manifest.isSpeakingAt(7_500L))
+        assertFalse(manifest.isSpeakingAt(11_400L))
+        assertTrue(manifest.isSpeakingAt(52_250L))
+        assertFalse(manifest.isSpeakingAt(90_000L))
+
+        assertEquals(0, manifest.chapterForPosition(0L)?.index)
+        assertEquals(0, manifest.chapterForPosition(299_999L)?.index)
+        assertEquals(1, manifest.chapterForPosition(300_000L)?.index)
     }
 }

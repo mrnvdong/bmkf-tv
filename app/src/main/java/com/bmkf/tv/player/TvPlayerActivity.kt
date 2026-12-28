@@ -1840,12 +1840,14 @@ private fun TvPlayerHudOverlay(
         }
     }
 
-    LaunchedEffect(aiDubbingMode, aiDubbingDuckLevel, isLiveSport) {
+    LaunchedEffect(aiDubbingMode, aiDubbingDuckLevel, isLiveSport, payload.imdbId, episodeIndex) {
         val effectiveMode = if (isLiveSport) AiDubbingMode.OFF else aiDubbingMode
         dubbingController.configure(
             nextMode = effectiveMode,
             nextDuckLevel = aiDubbingDuckLevel,
             nextRelayUrl = settings.dubRelayUrl,
+            imdbId = payload.imdbId,
+            episodeNumber = episodeIndex + 1,
             onRestoreVolume = {
                 companionAudioController.onDubbingVolumeRequest(dubbingActive = false, requestedMainVolume = 1.0f)
             }
