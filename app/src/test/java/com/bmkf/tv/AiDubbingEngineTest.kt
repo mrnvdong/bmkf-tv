@@ -11,6 +11,8 @@ import com.bmkf.tv.data.subtitle.AiDubbingEngine
 import com.bmkf.tv.data.subtitle.CinemaStemChapter
 import com.bmkf.tv.data.subtitle.CinemaStemManifest
 import com.bmkf.tv.data.subtitle.DubSegment
+import com.bmkf.tv.data.subtitle.JitGatewayState
+import com.bmkf.tv.data.subtitle.JitProtocolParser
 import com.bmkf.tv.data.subtitle.PcmWavPadder
 import com.bmkf.tv.data.subtitle.TimedSubtitleCue
 import com.bmkf.tv.data.subtitle.TimingDebtLedger
@@ -248,5 +250,43 @@ class AiDubbingEngineTest {
         assertEquals(0, manifest.chapterForPosition(0L)?.index)
         assertEquals(0, manifest.chapterForPosition(299_999L)?.index)
         assertEquals(1, manifest.chapterForPosition(300_000L)?.index)
+    }
+
+    @Test
+    fun deriveJitGatewayUrl_allowsOnlyRfc1918AndMapsPort8791To8792() {
+        assertEquals("http://192.168.1.33:8792", AiDubbingEngine.deriveJitGatewayUrl("http://192.168.1.33:8791"))
+        assertEquals("http://192.168.1.33:8792", AiDubbingEngine.deriveJitGatewayUrl("http://192.168.1.33:8791/"))
+        assertEquals("http://10.0.0.5:8792", AiDubbingEngine.deriveJitGatewayUrl("http://10.0.0.5:8791"))
+        assertEquals("http://172.16.4.2:8792", AiDubbingEngine.deriveJitGatewayUrl("http://172.16.4.2:8791"))
+        assertEquals("http://127.0.0.1:8792", AiDubbingEngine.deriveJitGatewayUrl("http://127.0.0.1:8791"))
+        // External / HTTPS / arbitrary ports rejected for LAN security
+        assertEquals("", AiDubbingEngine.deriveJitGatewayUrl("https://evil.example.com:8791"))
+        assertEquals("", AiDubbingEngine.deriveJitGatewayUrl("http://8.8.8.8:8791"))
+        assertEquals("", AiDubbingEngine.deriveJitGatewayUrl("http://192.168.1.33:9999"))
+    }
+
+    @Test
+    fun jitProtocolParser_handlesWarmWakingAndErrorPayloadsCleanly() {
+        val warm = JitProtocolParser.parseWarmResponse(
+            200,
+            """{"ok":true,"status":"warm","warm":true,"voices":{"male":"Thiện Minh","female":"Trúc Ly"}}"""
+        )
+        assertEquals(JitGatewayState.WARM, warm.state)
+        assertEquals("Thiện Minh", warm.maleVoice)
+        assertEquals("Trúc Ly", warm.femaleVoice)
+
+        val waking = JitProtocolParser.parseWarmResponse(
+            202,
+            """{"ok":true,"status":"waking","warm":false,"etaSec":48}"""
+        )
+        assertEquals(JitGatewayState.WAKING, waking.state)
+        assertEquals(48, waking.etaSec)
+
+        val err = JitProtocolParser.parseWarmResponse(
+            200,
+            """{"ok":true,"status":"error","lastError":"colab_exec_failed"}"""
+        )
+        assertEquals(JitGatewayState.ERROR, err.state)
+        assertEquals("colab_exec_failed", err.error)
     }
 }

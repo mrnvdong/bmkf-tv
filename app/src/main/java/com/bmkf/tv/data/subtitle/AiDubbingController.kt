@@ -756,6 +756,82 @@ object AiDubbingEngine {
             else -> "neutral"
         }
     }
+
+    /**
+     * Derives the Note 8 Realtime Colab T4 JIT gateway URL (`:8792`) from the LAN relay URL (`:8791`).
+     * Enforces RFC1918 / loopback hosts only so movie dialogue is never sent to arbitrary external URLs.
+     */
+    fun deriveJitGatewayUrl(relayBaseUrl: String): String {
+        val raw = relayBaseUrl.trim().trimEnd('/')
+        if (!raw.startsWith("http://")) return ""
+        val afterScheme = raw.removePrefix("http://")
+        val hostPort = afterScheme.substringBefore('/')
+        val host = hostPort.substringBefore(':').lowercase(Locale.ROOT)
+        if (!isPrivateLanHost(host)) return ""
+        val port = hostPort.substringAfter(':', "")
+        return if (port == "8791" || port.isEmpty()) {
+            "http://$host:8792"
+        } else if (port == "8792") {
+            "http://$host:8792"
+        } else {
+            ""
+        }
+    }
+
+    private fun isPrivateLanHost(host: String): Boolean {
+        if (host == "localhost" || host == "127.0.0.1") return true
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        val c = parts[2].toIntOrNull() ?: return false
+        val d = parts[3].toIntOrNull() ?: return false
+        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+        return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || a == 127
+    }
+}
+
+enum class JitGatewayState {
+    UNKNOWN,
+    COLD,
+    WAKING,
+    WARM,
+    UNREACHABLE,
+    ERROR
+}
+
+data class JitWarmInfo(
+    val state: JitGatewayState,
+    val etaSec: Int = 90,
+    val maleVoice: String = "Thiện Minh",
+    val femaleVoice: String = "Trúc Ly",
+    val error: String = ""
+)
+
+object JitProtocolParser {
+    fun parseWarmResponse(httpCode: Int, rawJson: String): JitWarmInfo {
+        return runCatching {
+            val obj = HttpClient.json.parseToJsonElement(rawJson).jsonObject
+            val st = obj["status"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.ROOT).orEmpty()
+            val warm = obj["warm"]?.jsonPrimitive?.booleanOrNull == true || st == "warm"
+            val voicesObj = obj["voices"] as? JsonObject
+            val male = voicesObj?.get("male")?.jsonPrimitive?.contentOrNull?.ifBlank { "Thiện Minh" } ?: "Thiện Minh"
+            val female = voicesObj?.get("female")?.jsonPrimitive?.contentOrNull?.ifBlank { "Trúc Ly" } ?: "Trúc Ly"
+            val eta = obj["etaSec"]?.jsonPrimitive?.intOrNull ?: 85
+            val err = obj["lastError"]?.jsonPrimitive?.contentOrNull
+                ?: obj["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            when {
+                warm && httpCode in 200..299 -> JitWarmInfo(JitGatewayState.WARM, 0, male, female)
+                st == "waking" || httpCode == 202 -> JitWarmInfo(JitGatewayState.WAKING, eta.coerceIn(5, 180), male, female)
+                st == "error" -> JitWarmInfo(JitGatewayState.ERROR, 0, male, female, err)
+                st == "cold" -> JitWarmInfo(JitGatewayState.COLD, eta.coerceIn(10, 180), male, female)
+                else -> JitWarmInfo(JitGatewayState.UNKNOWN, 0, male, female, err)
+            }
+        }.getOrElse {
+            if (httpCode == 202) JitWarmInfo(JitGatewayState.WAKING, 80)
+            else JitWarmInfo(JitGatewayState.ERROR, 0, error = "parse_error")
+        }
+    }
 }
 
 /**
@@ -781,6 +857,11 @@ class AiDubbingController(
         .readTimeout(9000, TimeUnit.MILLISECONDS)
         .writeTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
+    private val jitBatchHttpClient = HttpClient.okHttp.newBuilder()
+        .connectTimeout(1800, TimeUnit.MILLISECONDS)
+        .readTimeout(24000, TimeUnit.MILLISECONDS)
+        .writeTimeout(4000, TimeUnit.MILLISECONDS)
+        .build()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val _status = MutableStateFlow(AiDubbingStatus())
@@ -789,8 +870,30 @@ class AiDubbingController(
     @Volatile private var mode: AiDubbingMode = AiDubbingMode.OFF
     @Volatile private var duckLevel: AiDubbingDuckLevel = AiDubbingDuckLevel.CINEMA
     @Volatile private var relayBaseUrl: String = DEFAULT_DUB_RELAY_URL
+    @Volatile private var jitBaseUrl: String = AiDubbingEngine.deriveJitGatewayUrl(DEFAULT_DUB_RELAY_URL)
     @Volatile private var relayAvailable: Boolean = false
     @Volatile private var lastRelayProbeMs: Long = 0L
+
+    // Tier-0 Realtime Colab T4 JIT state (`VieNeu-TTS v3 Turbo` 48kHz behind Note 8 `:8792`)
+    @Volatile private var jitState: JitGatewayState = JitGatewayState.UNKNOWN
+    @Volatile private var jitEtaSec: Int = 90
+    @Volatile private var jitMaleVoiceLabel: String = "Thiện Minh"
+    @Volatile private var jitFemaleVoiceLabel: String = "Trúc Ly"
+    @Volatile private var jitWakeStartedMs: Long = 0L
+    @Volatile private var jitErrorCount: Int = 0
+    @Volatile private var jitLastPollMs: Long = 0L
+    @Volatile private var tier2ProbeInFlight: Boolean = false
+    private var jitProbeJob: Job? = null
+    private var jitPrefetchJob: Job? = null
+    private val jitOpusFiles: MutableMap<String, File> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, File>(36, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, File>?): Boolean {
+                val remove = size > 36
+                if (remove) runCatching { eldest?.value?.delete() }
+                return remove
+            }
+        }
+    )
 
     @Volatile private var isSpeakingNow: Boolean = false
     @Volatile private var speechStartedEpochMs: Long = 0L
@@ -906,6 +1009,7 @@ class AiDubbingController(
         val urlChanged = cleanedUrl != relayBaseUrl
         val mediaChanged = cleanImdb != boundImdbId || cleanEp != boundEpisodeNumber
         relayBaseUrl = cleanedUrl
+        jitBaseUrl = AiDubbingEngine.deriveJitGatewayUrl(cleanedUrl)
         duckLevel = nextDuckLevel
         boundImdbId = cleanImdb
         boundEpisodeNumber = cleanEp
@@ -914,6 +1018,8 @@ class AiDubbingController(
             mode = AiDubbingMode.OFF
             stopActiveSpeech(clearQueue = true)
             stopCinemaStemPlayer(clearManifest = true)
+            jitProbeJob?.cancel()
+            jitPrefetchJob?.cancel()
             prefetchJob?.cancel()
             compiledSegments = emptyList()
             compiledSourceSig = 0L
@@ -928,11 +1034,17 @@ class AiDubbingController(
         if (modeChanged || mediaChanged) {
             stopActiveSpeech(clearQueue = true)
             stopCinemaStemPlayer(clearManifest = true)
+            jitPrefetchJob?.cancel()
             compiledSegments = emptyList()
             compiledSourceSig = 0L
             nextEnqueueIdx = 0
             lastSpokenEmbeddedText = ""
             debtLedger.reset()
+        }
+        if (urlChanged) {
+            jitState = JitGatewayState.UNKNOWN
+            jitErrorCount = 0
+            jitWakeStartedMs = 0L
         }
         ensurePlaybackActorRunning()
         ensureAndroidTtsInitialized()
@@ -941,31 +1053,115 @@ class AiDubbingController(
         }
         if (cleanImdb.startsWith("tt") && (activeCinemaManifest == null || modeChanged || mediaChanged)) {
             probeTier2CinemaStemAsync(cleanImdb, cleanEp, nextMode)
+        } else if (activeCinemaManifest == null && jitBaseUrl.isNotEmpty() &&
+            (jitState == JitGatewayState.UNKNOWN || jitState == JitGatewayState.COLD || urlChanged)
+        ) {
+            probeOrWarmJitGatewayAsync(forceWarm = true)
         }
         publishStatus()
     }
 
     private fun probeTier2CinemaStemAsync(imdbId: String, ep: Int, activeMode: AiDubbingMode) {
         cinemaProbeJob?.cancel()
+        tier2ProbeInFlight = true
         val voice = if (activeMode == AiDubbingMode.FEMALE) "female" else "male"
         cinemaProbeJob = scope.launch(Dispatchers.IO) {
-            val urls = listOf(
-                "$CINEMA_DUB_PRIMARY_BASE?imdb=$imdbId&ep=$ep&voice=$voice",
-                "$CINEMA_DUB_FALLBACK_BASE?imdb=$imdbId&ep=$ep&voice=$voice"
-            )
-            var manifest: CinemaStemManifest? = null
-            for (u in urls) {
-                manifest = runCatching { fetchCinemaManifest(u) }.getOrNull()
-                if (manifest != null) break
+            try {
+                val urls = listOf(
+                    "$CINEMA_DUB_PRIMARY_BASE?imdb=$imdbId&ep=$ep&voice=$voice",
+                    "$CINEMA_DUB_FALLBACK_BASE?imdb=$imdbId&ep=$ep&voice=$voice"
+                )
+                var manifest: CinemaStemManifest? = null
+                for (u in urls) {
+                    manifest = runCatching { fetchCinemaManifest(u) }.getOrNull()
+                    if (manifest != null) break
+                }
+                if (mode == AiDubbingMode.OFF || boundImdbId != imdbId || boundEpisodeNumber != ep) return@launch
+                if (manifest != null && manifest.chapters.isNotEmpty()) {
+                    Log.i(LOG_TAG, "Tier-2 Cinema Stem ACTIVE: ${manifest.voiceLabel} (${manifest.chapters.size} chapters, QC=${manifest.qcScorePct}%)")
+                    activeCinemaManifest = manifest
+                    jitProbeJob?.cancel()
+                    jitPrefetchJob?.cancel()
+                    // Stop Tier-1 on-device TTS cleanly so Tier-2 studio stem takes exclusive audio output!
+                    stopActiveSpeech(clearQueue = true)
+                    publishStatus()
+                } else if (jitBaseUrl.isNotEmpty() && activeCinemaManifest == null) {
+                    // No pre-rendered Tier-2 stem for this movie -> auto-wake Colab T4 Realtime JIT!
+                    probeOrWarmJitGatewayAsync(forceWarm = true)
+                }
+            } finally {
+                tier2ProbeInFlight = false
             }
-            if (mode == AiDubbingMode.OFF || boundImdbId != imdbId || boundEpisodeNumber != ep) return@launch
-            if (manifest != null && manifest.chapters.isNotEmpty()) {
-                Log.i(LOG_TAG, "Tier-2 Cinema Stem ACTIVE: ${manifest.voiceLabel} (${manifest.chapters.size} chapters, QC=${manifest.qcScorePct}%)")
-                activeCinemaManifest = manifest
-                // Stop Tier-1 on-device TTS cleanly so Tier-2 studio stem takes exclusive audio output!
-                stopActiveSpeech(clearQueue = true)
-                publishStatus()
+        }
+    }
+
+    private fun probeOrWarmJitGatewayAsync(forceWarm: Boolean) {
+        val base = jitBaseUrl
+        if (base.isEmpty() || activeCinemaManifest != null || mode == AiDubbingMode.OFF) return
+        if (jitProbeJob?.isActive == true) return
+        jitLastPollMs = System.currentTimeMillis()
+        jitProbeJob = scope.launch(Dispatchers.IO) {
+            val endpoint = if (forceWarm) "$base/warm" else "$base/health"
+            val req = if (forceWarm) {
+                Request.Builder().url(endpoint).post("".toRequestBody(jsonMediaType)).build()
+            } else {
+                Request.Builder().url(endpoint).get().build()
             }
+            val parsed = runCatching {
+                dubHttpClient.newCall(req).execute().use { resp ->
+                    val raw = readBoundedUtf8(resp.body, maxBytes = 32 * 1024).orEmpty()
+                    JitProtocolParser.parseWarmResponse(resp.code, raw)
+                }
+            }.getOrNull()
+            if (mode == AiDubbingMode.OFF || activeCinemaManifest != null) return@launch
+            if (parsed == null) {
+                // Unreachable (e.g., outside Home LAN or gateway down) -> fall back silently to Tier-1
+                if (jitState != JitGatewayState.WARM) {
+                    jitState = JitGatewayState.UNREACHABLE
+                    jitWakeStartedMs = 0L
+                    publishStatus()
+                }
+                return@launch
+            }
+            jitMaleVoiceLabel = parsed.maleVoice
+            jitFemaleVoiceLabel = parsed.femaleVoice
+            when (parsed.state) {
+                JitGatewayState.WARM -> {
+                    val wasNotWarm = jitState != JitGatewayState.WARM
+                    jitState = JitGatewayState.WARM
+                    jitEtaSec = 0
+                    jitWakeStartedMs = 0L
+                    jitErrorCount = 0
+                    if (wasNotWarm) {
+                        Log.i(LOG_TAG, "Tier-0 Realtime GPU JIT WARM -> ${parsed.maleVoice}/${parsed.femaleVoice} 48kHz!")
+                        stopActiveSpeech(clearQueue = true)
+                        realignCursorToPosition(latestShiftedPosMs)
+                    }
+                }
+                JitGatewayState.WAKING -> {
+                    if (jitWakeStartedMs == 0L) jitWakeStartedMs = System.currentTimeMillis()
+                    val elapsedSec = ((System.currentTimeMillis() - jitWakeStartedMs) / 1000L).toInt()
+                    if (elapsedSec > JIT_WAKE_TIMEOUT_SEC) {
+                        Log.w(LOG_TAG, "JIT wake exceeded ${JIT_WAKE_TIMEOUT_SEC}s -> falling back cleanly to Tier-1")
+                        jitState = JitGatewayState.ERROR
+                    } else {
+                        jitState = JitGatewayState.WAKING
+                        jitEtaSec = parsed.etaSec
+                    }
+                }
+                JitGatewayState.ERROR -> {
+                    jitErrorCount++
+                    Log.w(LOG_TAG, "JIT gateway error #$jitErrorCount: ${parsed.error}")
+                    jitState = if (jitErrorCount >= 2) JitGatewayState.ERROR else JitGatewayState.COLD
+                    jitWakeStartedMs = 0L
+                }
+                JitGatewayState.COLD -> {
+                    jitState = JitGatewayState.COLD
+                    jitEtaSec = parsed.etaSec
+                }
+                else -> Unit
+            }
+            publishStatus()
         }
     }
 
@@ -1557,6 +1753,7 @@ class AiDubbingController(
     fun onSeekOrEpisodeReset(onRestoreVolume: () -> Unit) {
         stopActiveSpeech(clearQueue = true)
         stopCinemaStemPlayer(clearManifest = false)
+        jitPrefetchJob?.cancel()
         prefetchJob?.cancel()
         compiledSegments = emptyList()
         compiledSourceSig = 0L
@@ -1656,6 +1853,31 @@ class AiDubbingController(
 
         if (nowMs - lastRelayProbeMs > 60_000L) {
             probeRelayHealthAsync()
+        }
+        if (jitBaseUrl.isNotEmpty()) {
+            when (jitState) {
+                JitGatewayState.WAKING -> {
+                    if (nowMs - jitLastPollMs > 4_500L) probeOrWarmJitGatewayAsync(forceWarm = true)
+                    // Anti-Mood-Drop UX: keep original movie audio + subtitles playing cleanly while
+                    // Colab T4 wakes — NEVER flash robotic Google TTS and swap voices mid-movie!
+                    if (currentDuckVolume < 0.99f) {
+                        currentDuckVolume = 1.0f
+                        onApplyPlayerVolume(1.0f)
+                    }
+                    return
+                }
+                JitGatewayState.UNKNOWN -> {
+                    if (!tier2ProbeInFlight && nowMs - jitLastPollMs > 8_000L) probeOrWarmJitGatewayAsync(forceWarm = true)
+                }
+                JitGatewayState.UNREACHABLE, JitGatewayState.ERROR -> {
+                    // Retry silently every 90s in case user returns to LAN or Colab recovers
+                    if (!tier2ProbeInFlight && nowMs - jitLastPollMs > 90_000L) probeOrWarmJitGatewayAsync(forceWarm = false)
+                }
+                JitGatewayState.COLD -> {
+                    if (!tier2ProbeInFlight && nowMs - jitLastPollMs > 12_000L) probeOrWarmJitGatewayAsync(forceWarm = true)
+                }
+                JitGatewayState.WARM -> Unit
+            }
         }
 
         if (aiController.hasLoadedExternalCues()) {
@@ -1761,6 +1983,34 @@ class AiDubbingController(
     }
 
     private fun scheduleLookaheadPrefetch(positionMs: Long) {
+        // Tier-0 Realtime Colab T4 JIT batch prefetch (+28s ahead, up to 10 Opus 48kHz clips!)
+        if (jitState == JitGatewayState.WARM && jitBaseUrl.isNotEmpty()) {
+            if (jitPrefetchJob?.isActive == true) return
+            val startIdx = nextEnqueueIdx.coerceIn(0, compiledSegments.size)
+            val endBound = positionMs + 28_000L
+            val toFetch = ArrayList<DubSegment>(10)
+            var idx = startIdx
+            while (idx < compiledSegments.size && toFetch.size < 10) {
+                val seg = compiledSegments[idx++]
+                if (seg.startMs > endBound) break
+                val jitKey = "jit_${seg.key}"
+                if (jitOpusFiles[seg.key]?.isFile == true || inflightKeys.contains(jitKey)) continue
+                toFetch.add(seg)
+            }
+            if (toFetch.isNotEmpty()) {
+                val tracked = toFetch.map { "jit_${it.key}" }
+                tracked.forEach { inflightKeys.add(it) }
+                jitPrefetchJob = scope.launch(Dispatchers.IO) {
+                    try {
+                        fetchJitBatch(toFetch)
+                    } finally {
+                        tracked.forEach { inflightKeys.remove(it) }
+                    }
+                }
+            }
+            return
+        }
+
         if (prefetchJob?.isActive == true) return
         val startIdx = nextEnqueueIdx.coerceIn(0, compiledSegments.size)
         val endBound = positionMs + 24_000L
@@ -1801,6 +2051,67 @@ class AiDubbingController(
                 trackedKeys.forEach { inflightKeys.remove(it) }
             }
         }
+    }
+
+    private fun fetchJitBatch(toFetch: List<DubSegment>): Boolean {
+        val base = jitBaseUrl
+        if (base.isEmpty() || toFetch.isEmpty()) return false
+        return runCatching {
+            val payload = buildJsonObject {
+                put("items", buildJsonArray {
+                    for (seg in toFetch) {
+                        add(buildJsonObject {
+                            put("id", seg.key)
+                            put("text", seg.text)
+                            put("voice", seg.voice)
+                        })
+                    }
+                })
+            }.toString()
+            val req = Request.Builder()
+                .url("$base/dub-jit")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            jitBatchHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 202) {
+                    jitState = JitGatewayState.WAKING
+                    if (jitWakeStartedMs == 0L) jitWakeStartedMs = System.currentTimeMillis()
+                    publishStatus()
+                    return@use false
+                }
+                if (!resp.isSuccessful) return@use false
+                val raw = readBoundedUtf8(resp.body, maxBytes = 4 * 1024 * 1024) ?: return@use false
+                val root = HttpClient.json.parseToJsonElement(raw).jsonObject
+                val results: JsonArray = root["results"]?.jsonArray ?: return@use false
+                var saved = 0
+                for (el in results) {
+                    val obj: JsonObject = el.jsonObject
+                    val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull == true
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
+                    val b64 = obj["audioBase64"]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (!ok || b64.isEmpty() || b64.length > 400_000) continue
+                    val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: continue
+                    if (bytes.size !in 65..290_000) continue
+                    val safeName = "jit_" + AiSubtitleEngine.sha256Hex(id).take(24) + ".ogg"
+                    val outFile = File(audioCacheDir, safeName)
+                    val tmp = File(audioCacheDir, ".$safeName.tmp")
+                    runCatching {
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(outFile)) {
+                            outFile.writeBytes(bytes)
+                            tmp.delete()
+                        }
+                        jitOpusFiles[id] = outFile
+                        saved++
+                    }
+                }
+                if (saved > 0) {
+                    trimDiskCacheIfNeeded()
+                    publishStatus()
+                }
+                saved > 0
+            }
+        }.getOrDefault(false)
     }
 
     private fun localWavCacheKey(seg: DubSegment, voiceObj: Voice?, pitch: Float): String {
@@ -1899,6 +2210,22 @@ class AiDubbingController(
     private suspend fun playSegmentBlockingOnActor(gen: Long, seg: DubSegment) {
         if (gen != playbackGeneration.get() || mode == AiDubbingMode.OFF || !isPlaybackActive) return
         cancelActiveAudio.set(false)
+
+        // Path 0 (REALTIME GPU JIT — Colab Pro T4 VieNeu-TTS v3 Turbo 48kHz Opus via Note 8 :8792)
+        if (jitState == JitGatewayState.WARM) {
+            val cachedJit = jitOpusFiles[seg.key]?.takeIf { it.isFile && it.length() > 64L }
+            val jitFile = cachedJit ?: run {
+                fetchJitBatch(listOf(seg))
+                jitOpusFiles[seg.key]?.takeIf { it.isFile && it.length() > 64L }
+            }
+            if (gen != playbackGeneration.get() || !isPlaybackActive) return
+            if (jitFile != null) {
+                playMp3Blocking(gen, jitFile, seg)
+                return
+            }
+            // If gateway just transitioned back to WAKING, keep mood intact (skip flashing Google TTS)
+            if (jitState == JitGatewayState.WAKING) return
+        }
 
         // Path 1 (PRIMARY — $0 server, 10,000+ TVs): Verified Google TTS WAV -> 60ms padded AudioTrack PCM16
         val tts = androidTts
@@ -2236,7 +2563,7 @@ class AiDubbingController(
     private fun trimDiskCacheIfNeeded() {
         val files = audioCacheDir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") } ?: return
         var total = files.sumOf { it.length() }
-        val maxBytes = 5L * 1024L * 1024L // Strict 5 MB ceiling for 2 GB TVs
+        val maxBytes = 8L * 1024L * 1024L // Strict 8 MB ceiling for 2 GB TVs (holds 36 JIT Opus + stems)
         if (total <= maxBytes) return
         for (f in files.sortedBy { it.lastModified() }) {
             if (total <= maxBytes * 3 / 4) break
@@ -2248,9 +2575,12 @@ class AiDubbingController(
     private fun publishStatus(activeCueIndex: Int = _status.value.activeCueIndex) {
         val m = mode
         val cinema = activeCinemaManifest
+        val jitVoiceName = if (m == AiDubbingMode.FEMALE) jitFemaleVoiceLabel else jitMaleVoiceLabel
         val engine = when {
             m == AiDubbingMode.OFF -> ""
             cinema != null -> cinema.voiceLabel
+            jitState == JitGatewayState.WARM -> "★ Rạp Realtime ($jitVoiceName · 48kHz)"
+            jitState == JitGatewayState.WAKING -> "Đang đánh thức giọng Rạp 48kHz (~${jitEtaSec}s)…"
             androidTtsReady && wavPipelineVerified -> ttsEngineDescription.ifBlank { "Google TTS VI (60ms PCM)" }
             relayAvailable -> "Note 8 Dubbing LAN"
             androidTtsReady -> "Google TTS TV"
@@ -2260,8 +2590,8 @@ class AiDubbingController(
             mode = m,
             engineLabel = engine,
             isSpeaking = isSpeakingNow,
-            relayOnline = relayAvailable || cinema != null,
-            prefetchedCount = wavCacheFiles.size + relayMp3Files.size + cinemaChapterCache.size,
+            relayOnline = relayAvailable || cinema != null || jitState == JitGatewayState.WARM,
+            prefetchedCount = wavCacheFiles.size + relayMp3Files.size + jitOpusFiles.size + cinemaChapterCache.size,
             activeCueIndex = activeCueIndex
         )
     }
@@ -2270,12 +2600,15 @@ class AiDubbingController(
         mode = AiDubbingMode.OFF
         isPlaybackActive = false
         prefetchJob?.cancel()
+        jitProbeJob?.cancel()
+        jitPrefetchJob?.cancel()
         probeJob?.cancel()
         voiceProbeJob?.cancel()
         playbackActorJob?.cancel()
         stopActiveSpeech(clearQueue = true)
         stopCinemaStemPlayer(clearManifest = true)
         cinemaChapterCache.clear()
+        jitOpusFiles.clear()
         synchronized(audioTrackLock) {
             releaseAudioTrackLocked()
         }
@@ -2308,5 +2641,6 @@ class AiDubbingController(
         private const val PRE_TRIGGER_MS = 80L
         private const val CINEMA_DUB_PRIMARY_BASE = "https://car.nguyendong.cv/api/cinema-dub"
         private const val CINEMA_DUB_FALLBACK_BASE = "https://carhub-vf5.pages.dev/api/cinema-dub"
+        private const val JIT_WAKE_TIMEOUT_SEC = 220
     }
 }
